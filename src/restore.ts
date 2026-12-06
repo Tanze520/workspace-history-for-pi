@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { Store } from "./store.ts";
 import type { Conflict, FileChange, FileOp, PlanStep, Project, RestoreJournal, RestoreSummary, Scope, TurnRecord } from "./types.ts";
+import { getLang, t } from "./i18n.ts";
 import { atomicWrite, mkdirp, readContent, safeJoin, sha256 } from "./util.ts";
 
 /** 分支（根→叶）上所有 entry id */
@@ -96,12 +97,12 @@ export async function checkSteps(steps: PlanStep[], scope: Scope): Promise<Confl
     const first = ops[0];
     const cur = await currentHash(first.abs);
     if (cur !== first.expected) {
-      conflicts.push({ project: first.project, path: first.path, reason: cur === null ? "文件已不存在" : "当前内容与记录不一致（轮次之后被改动）" });
+      conflicts.push({ project: first.project, path: first.path, reason: cur === null ? t("conflict.deleted") : t("conflict.modified") });
       continue;
     }
     for (let i = 0; i + 1 < ops.length; i++) {
       if (ops[i].writeHash !== ops[i + 1].expected) {
-        conflicts.push({ project: first.project, path: first.path, reason: "连续轮次之间内容不一致，无法链式回退" });
+        conflicts.push({ project: first.project, path: first.path, reason: t("conflict.chain") });
         break;
       }
     }
@@ -111,8 +112,8 @@ export async function checkSteps(steps: PlanStep[], scope: Scope): Promise<Confl
 
 export function describeConflicts(conflicts: Conflict[], limit = 10): string {
   const lines = conflicts.slice(0, limit).map((c) => `  ${c.project === "." ? "" : `${c.project}/`}${c.path}：${c.reason}`);
-  if (conflicts.length > limit) lines.push(`  … 还有 ${conflicts.length - limit} 个`);
-  return `有 ${conflicts.length} 个文件与记录不一致，未做任何修改：\n${lines.join("\n")}`;
+  if (conflicts.length > limit) lines.push(`  ${t("conflicts.more", { n: conflicts.length - limit })}`);
+  return t("conflicts.header", { n: conflicts.length, lines: lines.join("\n") });
 }
 
 async function applyOp(store: Store, op: FileOp): Promise<"restored" | "created" | "deleted" | "noop"> {
@@ -155,8 +156,7 @@ export async function applySteps(steps: PlanStep[], scope: Scope, store: Store):
 }
 
 export function describeSummary(s: RestoreSummary): string {
-  const parts = [`${s.restored} 个文件恢复`, `${s.created} 个新建`, `${s.deleted} 个删除`];
-  return parts.join("，");
+  return [t("summary.restored", { n: s.restored }), t("summary.created", { n: s.created }), t("summary.deleted", { n: s.deleted })].join(getLang() === "en" ? ", " : "，");
 }
 
 /** 重启时续做残留的恢复 journal（幂等） */
@@ -180,8 +180,8 @@ export function summarizeFileChanges(files: FileChange[]): string {
   const added = files.filter((f) => !f.before && f.after).length;
   const deleted = files.filter((f) => f.before && !f.after).length;
   const out: string[] = [];
-  if (modified) out.push(`${modified} 修改`);
-  if (added) out.push(`${added} 新建`);
-  if (deleted) out.push(`${deleted} 删除`);
-  return out.join("，") || "无文件变化";
+  if (modified) out.push(t("changes.modified", { n: modified }));
+  if (added) out.push(t("changes.added", { n: added }));
+  if (deleted) out.push(t("changes.deleted", { n: deleted }));
+  return out.join(getLang() === "en" ? ", " : "，") || t("changes.none");
 }

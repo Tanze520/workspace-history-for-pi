@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { Runtime, type PiCtx, type PiLike, type SessionEntry } from "../../src/controller.ts";
 import { DEFAULT_SETTINGS } from "../../src/config.ts";
+import { setLang } from "../../src/i18n.ts";
 import type { RedoItem, Scope, TurnRecord } from "../../src/types.ts";
 import type { Store } from "../../src/store.ts";
 
@@ -39,6 +40,7 @@ export class Harness {
   readonly opts: HarnessOptions;
 
   constructor(opts: HarnessOptions) {
+    setLang("zh"); // 测试默认中文；i18n 用例自行切换
     this.opts = opts;
     this.choices = [...(opts.choices ?? [])];
     this.confirms = [...(opts.confirms ?? [])];

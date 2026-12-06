@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { GitRunner } from "./git.ts";
 import type { Store } from "./store.ts";
+import { t } from "./i18n.ts";
 import type { FileChange, ProjectTurn } from "./types.ts";
 
 export interface FileDiffSummary {
@@ -78,18 +79,18 @@ export async function summarizeTurn(store: Store, git: GitRunner, turn: { id: st
   return { turnId: turn.id, prompt: turn.prompt, files };
 }
 
-const STATUS_LABEL: Record<FileDiffSummary["status"], string> = {
-  added: "新增",
-  deleted: "删除",
-  modified: "修改",
-  binary: "二进制",
+const STATUS_KEY: Record<FileDiffSummary["status"], "diff.status.added" | "diff.status.deleted" | "diff.status.modified" | "diff.status.binary"> = {
+  added: "diff.status.added",
+  deleted: "diff.status.deleted",
+  modified: "diff.status.modified",
+  binary: "diff.status.binary",
 };
 
 export function fileLabel(entry: TurnDiff["files"][number], index: number): string {
   const s = entry.summary;
   const where = entry.project === "." ? "" : `${entry.project}/`;
   const stat = s.status === "binary" ? "" : s.added === null ? "" : ` (+${s.added} -${s.removed})`;
-  return `${index + 1}. ${where}${entry.file.path}  [${STATUS_LABEL[s.status]}]${stat}`;
+  return `${index + 1}. ${where}${entry.file.path}  [${t(STATUS_KEY[s.status])}]${stat}`;
 }
 
 /** 生成单个文件的补丁行（表头改写为 a/<path> b/<path>） */
@@ -97,18 +98,18 @@ export async function renderFilePatch(store: Store, git: GitRunner, entry: TurnD
   const f = entry.file;
   if (f.beforeType === "symlink" || f.afterType === "symlink") {
     return [
-      `软链接：${f.path}`,
-      `--- 目标：${f.before ? (await store.getBlob(f.before)).toString("utf8") : "(不存在)"}`,
-      `+++ 目标：${f.after ? (await store.getBlob(f.after)).toString("utf8") : "(不存在)"}`,
+      t("diff.symlink", { path: f.path }),
+      t("diff.linkBefore", { target: f.before ? (await store.getBlob(f.before)).toString("utf8") : t("diff.absent") }),
+      t("diff.linkAfter", { target: f.after ? (await store.getBlob(f.after)).toString("utf8") : t("diff.absent") }),
     ];
   }
   return withTempDir(async (dir) => {
     const a = await materialize(store, dir, "a", f.path, f.before);
     const b = await materialize(store, dir, "b", f.path, f.after);
     const r = await git.diffNoIndex(dir, ["-U3", "--no-renames", "--", a, b]);
-    if (r.code !== 0) return [`无法生成差异：${r.stderr.toString("utf8").trim()}`];
+    if (r.code !== 0) return [t("diff.failed", { msg: r.stderr.toString("utf8").trim() })];
     const lines = r.stdout.toString("utf8").split("\n");
     if (lines[lines.length - 1] === "") lines.pop();
-    return lines.length > MAX_PATCH_LINES ? [...lines.slice(0, MAX_PATCH_LINES), `… 已截断，共 ${lines.length} 行`] : lines;
+    return lines.length > MAX_PATCH_LINES ? [...lines.slice(0, MAX_PATCH_LINES), t("diff.truncated", { n: lines.length })] : lines;
   });
 }

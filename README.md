@@ -15,7 +15,7 @@
 | `/undo [--files-only\|--conv-only] [--git]` | 撤销最近一轮有变化的 agent 操作。TUI 下弹选择：**文件 + 对话 / 仅对话 / 仅文件**；若该轮改过 HEAD / 提交 / 暂存区，再追加 **[4] 文件 + 对话 + 回退 git 状态** |
 | `/redo` | 重做上一次撤销（沿用当时的模式；不重做 git 动作） |
 | `/diff [n]` | 查看第 n 个（默认 1）agent 操作的文件差异：先列文件与 +/- 行数，TUI 下可选文件进入滚动查看器 |
-| `/workspace-history on\|off\|status` | **本项目**开关（无参 = status）。`off` 停止记录并禁用 `/undo` `/redo` 与 `/tree` 文件联动，`/diff` 仍可看历史 |
+| `/workspace-history on\|off\|lang zh\|en\|status` | **本项目**开关与语言（无参 = status）。`off` 停止记录并禁用 `/undo` `/redo` 与 `/tree` 文件联动，`/diff` 仍可看历史；`lang zh\|en` 立即切换界面语言 |
 
 非 TUI（print / rpc）：`/undo` 默认"文件 + 对话"；不带 `--git` 时**永不**执行 git 动作。`/tree` 导航对话时文件跟随（有变化才询问：文件 + 对话 / 仅对话 / 取消；脏冲突降级为仅对话）。
 
@@ -40,8 +40,16 @@
 └── logs/workspace-history.log # settings.log=true 时才写
 ```
 
-设置项（`.pi/settings.json` → `workspaceHistoryForPi`）：`enabled`、`gitActions`（默认 true）、`untrackedFiles`（`all`|`normal`）、`gitTimeoutMs`（30000）、`retainSessions`（3）、`maxConcurrency`（8）、`log`（false）、`stateDir`。
-优先级：`config.json`（命令写入） > `settings.json` > 默认开启。
+设置项（`.pi/settings.json` → `workspaceHistoryForPi`）：`enabled`、`gitActions`（默认 true）、`untrackedFiles`（`all`|`normal`）、`gitTimeoutMs`（30000）、`retainSessions`（3）、`maxConcurrency`（8）、`log`（false）、`stateDir`、`language`（`zh`|`en`）。
+开关优先级：`config.json`（命令写入） > `settings.json` > 默认开启。
+
+## 语言（中文 / English）
+
+- 界面文案支持中英文，`/workspace-history lang zh|en`（别名 `language`）**立即切换**，写入项目本地的 `config.json`，重启后保持
+- 语言优先级：`config.json`（命令） > `.pi/settings.json` 的 `language` > 系统区域（`LC_ALL` / `LC_MESSAGES` / `LANG`，`zh_*` → 中文，其它 → 英文） > 默认中文
+- `/diff` 查看器按终端显示宽度折行与截断（CJK / 全角占 2 列）
+- 唯一不随运行时切换的是命令**描述**（`/help` 里的说明），它在扩展加载时确定；需要时 `/reload` 重新加载即可
+- git 命令、文件路径、diff 内容本身不受语言影响
 
 ## 记录了什么
 
@@ -80,8 +88,9 @@ src/config.ts         存储目录、开关、设置
 src/store.ts          blob 库、turns.jsonl、journal、rescue、清理
 src/diff.ts           /diff 统计与补丁
 src/ui.ts             三选一 / [4] / confirm / 状态栏 / 查看器
+src/i18n.ts            中英文案表 t()，语言检测与切换
 src/types.ts util.ts logging.ts
-tests/                node --test，零依赖；含 context-guard（静态扫描禁用 API 与写命令位置）
+tests/                node --test，零依赖；含 context-guard（静态扫描禁用 API 与写命令位置）、i18n（切换/宽度）
 scripts/probe.ts      只读探测真实树：作用域、存储路径、耗时
 ```
 
@@ -95,7 +104,7 @@ scripts/probe.ts      只读探测真实树：作用域、存储路径、耗时
 - `/tree` 导航不执行 git 动作（跨多轮重放 git 状态过于复杂），只恢复文件
 - 轮次之间你自己改过同一文件 → `/undo` 拒绝（脏检查），不会覆盖你的改动
 - 纯 git 项目的存储目录在 worktree 内（自隐），但 `git clean -fdx` 会删掉它；可用 `stateDir` 改到别处
-- 非 UTF-8 文件名不保证；pi < 1.2 不支持
+- 非 UTF-8 文件名不保证；pi < 1.2 不支持；命令描述在加载时按当时语言固定
 - 与 `pi-undo-redo` / `pi-workspace-history` 同装会产生 `/undo:1` `/undo:2` 后缀，安装前建议移除
 
 ## 试用与安装（审核后）

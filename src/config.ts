@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { Settings, Storage } from "./types.ts";
+import { detectLang, isLang, type Lang } from "./i18n.ts";
 import { exists, mkdirp } from "./util.ts";
 
 export const STATE_DIR_NAME = "workspace-history-for-pi";
@@ -27,6 +28,7 @@ function mergeSettings(raw: unknown): Settings {
   if (typeof o.retainSessions === "number" && o.retainSessions >= 1) out.retainSessions = Math.floor(o.retainSessions);
   if (typeof o.maxConcurrency === "number" && o.maxConcurrency >= 1) out.maxConcurrency = Math.floor(o.maxConcurrency);
   if (typeof o.log === "boolean") out.log = o.log;
+  if (isLang(o.language)) out.language = o.language;
   return out;
 }
 
@@ -86,10 +88,36 @@ export async function ensureStateDir(stateDir: string): Promise<void> {
   }
 }
 
+async function readConfig(configPath: string): Promise<Record<string, unknown>> {
+  if (!(await exists(configPath))) return {};
+  return readJson(configPath);
+}
+
 export async function readEnabledFlag(configPath: string): Promise<boolean | undefined> {
-  if (!(await exists(configPath))) return undefined;
-  const data = await readJson(configPath);
+  const data = await readConfig(configPath);
   return typeof data.enabled === "boolean" ? data.enabled : undefined;
+}
+
+export async function readLanguageFlag(configPath: string): Promise<Lang | undefined> {
+  const data = await readConfig(configPath);
+  return isLang(data.language) ? data.language : undefined;
+}
+
+/** 语言优先级：config.json（命令） > settings.json > 系统区域 > 默认中文 */
+export async function resolveLanguage(storage: Storage): Promise<Lang> {
+  const flag = await readLanguageFlag(storage.configPath);
+  if (flag) return flag;
+  if (storage.settings.language) return storage.settings.language;
+  return detectLang();
+}
+
+async function writeConfig(storage: Storage, patch: Record<string, unknown>): Promise<void> {
+  await ensureStateDir(storage.stateDir);
+  const data = await readConfig(storage.configPath);
+  const next = { ...data, ...patch, updatedAt: new Date().toISOString() };
+  const tmp = `${storage.configPath}.tmp-${process.pid}`;
+  await fs.writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+  await fs.rename(tmp, storage.configPath);
 }
 
 export async function isFeatureEnabled(storage: Storage): Promise<boolean> {
@@ -98,8 +126,9 @@ export async function isFeatureEnabled(storage: Storage): Promise<boolean> {
 }
 
 export async function setEnabledFlag(storage: Storage, enabled: boolean): Promise<void> {
-  await ensureStateDir(storage.stateDir);
-  const tmp = `${storage.configPath}.tmp-${process.pid}`;
-  await fs.writeFile(tmp, `${JSON.stringify({ enabled, updatedAt: new Date().toISOString() }, null, 2)}\n`, "utf8");
-  await fs.rename(tmp, storage.configPath);
+  await writeConfig(storage, { enabled });
+}
+
+export async function setLanguageFlag(storage: Storage, language: Lang): Promise<void> {
+  await writeConfig(storage, { language });
 }

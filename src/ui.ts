@@ -1,3 +1,4 @@
+import { t } from "./i18n.ts";
 import { truncateWidth, wrapPlain } from "./util.ts";
 
 export const STATUS_KEY = "workspace-history-for-pi";
@@ -59,14 +60,28 @@ export function setStatus(ctx: CtxLike, text: string | undefined): void {
   }
 }
 
+/** 选项 id（与语言无关）；显示文案用 undoLabels() 取当前语言 */
 export const UNDO_OPTIONS = {
-  filesConv: "文件 + 对话",
-  conv: "仅对话",
-  files: "仅文件",
-  filesConvGit: "文件 + 对话 + 回退 git 状态",
-  cancel: "取消",
-  back: "返回",
+  filesConv: "filesConv",
+  conv: "conv",
+  files: "files",
+  filesConvGit: "filesConvGit",
+  cancel: "cancel",
+  back: "back",
 } as const;
+
+export type UndoOptionId = (typeof UNDO_OPTIONS)[keyof typeof UNDO_OPTIONS];
+
+export function undoLabels(): Record<UndoOptionId, string> {
+  return {
+    filesConv: t("undo.filesConv"),
+    conv: t("undo.conv"),
+    files: t("undo.files"),
+    filesConvGit: t("undo.filesConvGit"),
+    cancel: t("undo.cancel"),
+    back: t("undo.back"),
+  };
+}
 
 const KEYS = {
   up: "\x1b[A",
@@ -79,22 +94,22 @@ const KEYS = {
   escape: "\x1b",
 };
 
-/** 滚动查看器：先按可视宽度折行，再按前缀着色 */
+/** 滚动查看器：先按可视宽度折行（CJK 占 2 列），再按前缀着色 */
 export async function showPatch(ctx: CtxLike, title: string, subtitle: string, lines: string[]): Promise<void> {
   if (!hasUI(ctx)) return;
   try {
     await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
-      const t = theme as {
+      const th = theme as {
         fg(color: string, s: string): string;
         bold(s: string): string;
       };
       const kb = keybindings as { matches(data: string, action: string): boolean };
       const term = tui as { terminal: { rows: number }; requestRender(): void };
       const styleLine = (line: string): string => {
-        if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git") || line.startsWith("index ")) return t.fg("muted", line);
-        if (line.startsWith("+")) return t.fg("success", line);
-        if (line.startsWith("-")) return t.fg("error", line);
-        if (line.startsWith("@@")) return t.fg("accent", line);
+        if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git") || line.startsWith("index ")) return th.fg("muted", line);
+        if (line.startsWith("+")) return th.fg("success", line);
+        if (line.startsWith("-")) return th.fg("error", line);
+        if (line.startsWith("@@")) return th.fg("accent", line);
         return line;
       };
       let rows: string[] = lines;
@@ -117,12 +132,14 @@ export async function showPatch(ctx: CtxLike, title: string, subtitle: string, l
           build(width);
           const page = pageSize();
           const shown = Math.min(rows.length, offset + page);
+          // 先按可视宽度截断纯文本，再着色（ANSI 序列不占宽度）
+          const half = Math.max(8, Math.floor((width - 4) / 2));
           return [
-            t.fg("accent", "─".repeat(width)),
-            truncateWidth(` ${t.bold(title)}  ${t.fg("muted", subtitle)}`, width),
-            ...rows.slice(offset, offset + page).map((line) => truncateWidth(` ${styleLine(line)}`, width)),
-            t.fg("dim", truncateWidth(` ↑↓/j k 滚动 • Space/b 翻页 • Esc 关闭  (${shown}/${rows.length})`, width)),
-            t.fg("accent", "─".repeat(width)),
+            th.fg("accent", "─".repeat(width)),
+            truncateWidth(` ${th.bold(truncateWidth(title, half))}  ${th.fg("muted", truncateWidth(subtitle, half))}`, width + 64),
+            ...rows.slice(offset, offset + page).map((line) => styleLine(truncateWidth(` ${line}`, width))),
+            th.fg("dim", truncateWidth(` ${t("viewer.help", { shown, total: rows.length })}`, width)),
+            th.fg("accent", "─".repeat(width)),
           ];
         },
         handleInput(data: string): void {

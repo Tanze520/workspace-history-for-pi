@@ -96,6 +96,8 @@ export interface Settings {
   retainSessions: number;
   maxConcurrency: number;
   log: boolean;
+  /** 界面语言；未设置时按系统区域 */
+  language?: import("./i18n.ts").Lang;
 }
 
 export interface Storage {

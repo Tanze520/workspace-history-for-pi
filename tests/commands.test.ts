@@ -4,7 +4,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { makeNonGit, makeRepoWorkspace, write } from "./helpers/fixture.ts";
 import { Harness, createHarness, type Harness as H } from "./helpers/harness.ts";
-import { UNDO_OPTIONS } from "../src/ui.ts";
+import { undoLabels } from "../src/ui.ts";
 
 async function setup(hasUI = false): Promise<{ root: string; core: string; h: H }> {
   const ws = await makeRepoWorkspace(["app/core", "app/tools"]);
@@ -113,14 +113,14 @@ test("/workspace-history off：停止记录、/undo 禁用、/diff 仍可看；o
 test("/workspace-history 非法参数给出用法", async () => {
   const { h } = await setup();
   await h.command("workspace-history", "enable");
-  assert.match(logs(h), /用法：\/workspace-history on\|off\|status/);
+  assert.match(logs(h), /用法：\/workspace-history on\|off\|lang zh\|en\|status/);
 });
 
 test("TUI 下 /undo 弹三选一；取消则什么都不做", async () => {
   const { core, h } = await setup(true);
   await h.runTurn("edit", () => write(core, "main.c", "changed\n"));
   const turn = h.state()!.turns[0];
-  h.choices.push(UNDO_OPTIONS.cancel);
+  h.choices.push(undoLabels().cancel);
   await h.command("undo");
   assert.equal(h.branch(h.leafId).some((e) => e.id === turn.userEntryId), true, "对话未回退");
   assert.equal(await read(core), "changed\n");

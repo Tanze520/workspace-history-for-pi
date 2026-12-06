@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { GitRunner } from "./git.ts";
 import type { Project, Scope } from "./types.ts";
+import { t } from "./i18n.ts";
 import { exists, realpathSafe, sha256, toPosix } from "./util.ts";
 
 /** 向上查找含 `.repo/project.list` 的目录 */
@@ -60,7 +61,7 @@ export async function resolveScope(cwd: string, git: GitRunner): Promise<Scope> 
       projects.push({ root, rel: toPosix(rel), key: projectKey(toPosix(rel)) });
     }
     if (projects.length === 0) {
-      return { kind: "none", workspaceRoot: repoRoot, projects: [], reason: ".repo/project.list 中没有可用的 git 项目", skipped };
+      return { kind: "none", workspaceRoot: repoRoot, projects: [], reason: t("scope.noProjects"), skipped };
     }
     const inside = projects.find((p) => cwdReal === p.root || cwdReal.startsWith(p.root + path.sep));
     if (inside) return { kind: "repo", workspaceRoot: repoRoot, projects: [inside], skipped };
@@ -69,15 +70,15 @@ export async function resolveScope(cwd: string, git: GitRunner): Promise<Scope> 
 
   const top = await git.topLevel(cwdReal);
   if (!top) {
-    return { kind: "none", workspaceRoot: cwdReal, projects: [], reason: "当前目录不是 git 仓库（也没有 .repo/project.list）", skipped: [] };
+    return { kind: "none", workspaceRoot: cwdReal, projects: [], reason: t("scope.notGit"), skipped: [] };
   }
   const root = await realpathSafe(top);
   return { kind: "git", workspaceRoot: root, projects: [{ root, rel: ".", key: projectKey(".") }], skipped: [] };
 }
 
 export function describeScope(scope: Scope): string {
-  if (scope.kind === "none") return `不可用：${scope.reason ?? "未知原因"}`;
-  const where = scope.kind === "repo" ? "repo 工作区" : "git 仓库";
+  if (scope.kind === "none") return t("scope.unavailable", { reason: scope.reason ?? t("scope.unknownReason") });
+  const kind = scope.kind === "repo" ? t("scope.repoKind") : t("scope.gitKind");
   const list = scope.projects.map((p) => (p.rel === "." ? "." : p.rel)).join(", ");
-  return `${where} ${scope.workspaceRoot}；作用域 ${scope.projects.length} 个项目：${list}`;
+  return t("scope.describe", { kind, root: scope.workspaceRoot, n: scope.projects.length, list });
 }

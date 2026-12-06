@@ -170,20 +170,65 @@ export async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, in
   return out;
 }
 
+/** 单个码点的终端显示宽度：CJK / 全角 / emoji 记 2，组合记号与零宽字符记 0，其它 1 */
+export function charWidth(cp: number): number {
+  if (cp === 0 || (cp >= 0x0300 && cp <= 0x036f) || (cp >= 0x200b && cp <= 0x200f) || cp === 0xfeff) return 0;
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2e80 && cp <= 0x303e) ||
+    (cp >= 0x3041 && cp <= 0x33ff) ||
+    (cp >= 0x3400 && cp <= 0x4dbf) ||
+    (cp >= 0x4e00 && cp <= 0x9fff) ||
+    (cp >= 0xa000 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe30 && cp <= 0xfe4f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1f64f) ||
+    (cp >= 0x1f900 && cp <= 0x1f9ff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+export function displayWidth(s: string): number {
+  let w = 0;
+  for (const ch of s) w += charWidth(ch.codePointAt(0) ?? 0);
+  return w;
+}
+
 /** 按可视宽度折行（不处理 ANSI；调用方先折行再着色） */
 export function wrapPlain(line: string, width: number): string[] {
   if (width <= 0) return [line];
-  if (line.length <= width) return [line];
   const rows: string[] = [];
-  let rest = line;
-  while (rest.length > width) {
-    rows.push(rest.slice(0, width));
-    rest = rest.slice(width);
+  let row = "";
+  let rowWidth = 0;
+  for (const ch of line) {
+    const w = charWidth(ch.codePointAt(0) ?? 0);
+    if (rowWidth + w > width) {
+      rows.push(row);
+      row = "";
+      rowWidth = 0;
+    }
+    row += ch;
+    rowWidth += w;
   }
-  if (rest) rows.push(rest);
+  if (row) rows.push(row);
   return rows;
 }
 
 export function truncateWidth(line: string, width: number): string {
-  return line.length > width ? line.slice(0, Math.max(0, width - 1)) + "…" : line;
+  if (width <= 0) return "";
+  let out = "";
+  let w = 0;
+  for (const ch of line) {
+    const cw = charWidth(ch.codePointAt(0) ?? 0);
+    if (w + cw > width - 1) return out + "…";
+    out += ch;
+    w += cw;
+  }
+  return out;
 }

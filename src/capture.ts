@@ -1,6 +1,7 @@
 import { GitRunner, parseIndexEntries } from "./git.ts";
 import type { Store } from "./store.ts";
 import type { Content, FileChange, HeadInfo, Project, ProjectTurn, Scope, Settings, TurnRecord } from "./types.ts";
+import { t } from "./i18n.ts";
 import { isBinary, mapLimit, nowIso, randomId, readContent, safeJoin, sha256, type ReadContent } from "./util.ts";
 
 export interface ContentInfo {
@@ -85,7 +86,7 @@ export class Capture {
       (before) => ({ before }),
       (error) => {
         this.beforeFailed = true;
-        this.warn(`前观察失败，本轮改动可能无法完整回退：${(error as Error).message}`);
+        this.warn(t("capture.beforeFailed", { msg: (error as Error).message }));
         return null;
       },
     );

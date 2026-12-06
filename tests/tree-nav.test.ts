@@ -4,7 +4,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { git, makeRepoWorkspace, write } from "./helpers/fixture.ts";
 import { Harness, createHarness, type Harness as H } from "./helpers/harness.ts";
-import { UNDO_OPTIONS } from "../src/ui.ts";
+import { undoLabels } from "../src/ui.ts";
 
 async function setup(hasUI = true): Promise<{ root: string; core: string; h: H }> {
   const ws = await makeRepoWorkspace(["app/core", "app/tools"]);
@@ -22,11 +22,11 @@ test("/tree 向后导航：文件跟随回到轮前；向前导航：文件重�
   await h.runTurn("one", () => write(core, "main.c", "v1\n"));
   await h.runTurn("two", () => write(core, "main.c", "v2\n"));
   const [t1, t2] = h.state()!.turns;
-  h.choices.push(UNDO_OPTIONS.filesConv);
+  h.choices.push(undoLabels().filesConv);
   await h.ctx.navigateTree(t1.beforeLeafId);
   assert.equal(h.leafId, t1.beforeLeafId);
   assert.equal(await read(core), "int app_core;\n", "两轮都被撤销");
-  h.choices.push(UNDO_OPTIONS.filesConv);
+  h.choices.push(undoLabels().filesConv);
   await h.ctx.navigateTree(t2.finalLeafId);
   assert.equal(h.leafId, t2.finalLeafId);
   assert.equal(await read(core), "v2\n", "两轮重放");
@@ -48,7 +48,7 @@ test("/tree 脏冲突：降级为仅对话，文件不动", async () => {
   await h.runTurn("one", () => write(core, "main.c", "v1\n"));
   await write(core, "main.c", "user\n");
   const t1 = h.state()!.turns[0];
-  h.choices.push(UNDO_OPTIONS.filesConv, UNDO_OPTIONS.conv);
+  h.choices.push(undoLabels().filesConv, undoLabels().conv);
   await h.ctx.navigateTree(t1.beforeLeafId);
   assert.equal(h.leafId, t1.beforeLeafId);
   assert.equal(await read(core), "user\n");
@@ -61,7 +61,7 @@ test("/tree 取消：导航被取消", async () => {
   await h.runTurn("one", () => write(core, "main.c", "v1\n"));
   const t1 = h.state()!.turns[0];
   const leaf = h.leafId;
-  h.choices.push(UNDO_OPTIONS.cancel);
+  h.choices.push(undoLabels().cancel);
   await assert.rejects(h.ctx.navigateTree(t1.beforeLeafId), /cancelled/);
   assert.equal(h.leafId, leaf);
 });
@@ -73,7 +73,7 @@ test("/tree 涉及 git 变化的轮次：文件恢复但不执行 git 动作", a
     await write(core, "main.c", "on feature\n");
   });
   const t1 = h.state()!.turns[0];
-  h.choices.push(UNDO_OPTIONS.filesConv);
+  h.choices.push(undoLabels().filesConv);
   await h.ctx.navigateTree(t1.beforeLeafId);
   assert.equal(await read(core), "int app_core;\n");
   assert.equal((await git(core, "rev-parse", "--abbrev-ref", "HEAD")).trim(), "feature", "HEAD 不动");
