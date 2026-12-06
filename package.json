@@ -1,0 +1,26 @@
+{
+  "name": "workspace-history-for-pi",
+  "version": "0.1.0",
+  "description": "repo/git 工作区的每轮文件撤销、重做与 diff（pi 扩展）",
+  "type": "module",
+  "pi": {
+    "extensions": ["./extensions/index.ts"]
+  },
+  "engines": {
+    "node": ">=22.6"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=1.2.0"
+  },
+  "scripts": {
+    "test": "node --test \"tests/*.test.ts\"",
+    "probe": "node scripts/probe.ts"
+  },
+  "files": [
+    "extensions",
+    "src",
+    "scripts",
+    "README.md"
+  ],
+  "license": "MIT"
+}

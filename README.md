@@ -1,0 +1,108 @@
+# workspace-history-for-pi
+
+[pi](https://pi.dev) 扩展：在 **repo / git 工作区的任意目录**启动 pi，都能对 agent 的每一轮改动做 `/undo`、`/redo`、`/diff`。
+按子项目记录"每轮改了哪些文件的前后内容"，不做整树快照，所以：
+
+- 14GB / 6 万文件的 repo 工作区，每轮开销约 **30ms**（并行 `git status`），只哈希本轮改动的文件
+- 对 `repo` 布局（`.git` 是指向 `.repo/projects/*.git` 的软链）原生支持；纯 git 项目同样支持
+- **不进入模型上下文**（只注册命令，记录用 `appendEntry` 的 custom entry）
+- **只在 `/undo` 的 [4] 里逐项确认后才写仓库**，且只有三条写命令（见下）
+
+## 命令
+
+| 命令 | 作用 |
+|---|---|
+| `/undo [--files-only\|--conv-only] [--git]` | 撤销最近一轮有变化的 agent 操作。TUI 下弹选择：**文件 + 对话 / 仅对话 / 仅文件**；若该轮改过 HEAD / 提交 / 暂存区，再追加 **[4] 文件 + 对话 + 回退 git 状态** |
+| `/redo` | 重做上一次撤销（沿用当时的模式；不重做 git 动作） |
+| `/diff [n]` | 查看第 n 个（默认 1）agent 操作的文件差异：先列文件与 +/- 行数，TUI 下可选文件进入滚动查看器 |
+| `/workspace-history on\|off\|status` | **本项目**开关（无参 = status）。`off` 停止记录并禁用 `/undo` `/redo` 与 `/tree` 文件联动，`/diff` 仍可看历史 |
+
+非 TUI（print / rpc）：`/undo` 默认"文件 + 对话"；不带 `--git` 时**永不**执行 git 动作。`/tree` 导航对话时文件跟随（有变化才询问：文件 + 对话 / 仅对话 / 取消；脏冲突降级为仅对话）。
+
+底栏状态：`⟲ wh:<当前分支轮数>`、`⟲ wh:3 ⚠git`（最近一轮含 git 变化）、`⟲ wh:off`。
+
+## 作用域与存储
+
+- 向上找到 `.repo/project.list` → repo 工作区：在**子项目内**启动只管该子项目；在**根目录**启动管全部子项目。没有 `.repo` → 当前 git 仓库。都不是 → 功能不可用（`/workspace-history status` 给出原因）
+- 存储目录在**项目根目录**下：有 `.agents/` → `.agents/state/workspace-history-for-pi/`，否则 `.pi/agent/state/workspace-history-for-pi/`（可在 `.pi/settings.json` 的 `workspaceHistoryForPi.stateDir` 覆盖，仅项目受信任时读取）
+- 目录内自带 `.gitignore`（内容 `*`），项目自己的 `git status` 永远看不到它
+
+```
+<stateDir>/
+├── .gitignore                 # *
+├── config.json                # /workspace-history on|off 写入（项目本地）
+├── objects/<sha256[0:2]>/<sha256>   # 内容寻址：改过文件的前后内容、压缩的索引快照
+├── sessions/<sessionId>/
+│   ├── turns.jsonl            # 每轮记录（TurnRecord）
+│   ├── restore-journal.json   # 文件恢复进行中时存在，重启后续做
+│   ├── git-actions-journal.jsonl  # 每次写仓库动作的命令、预检、结果
+│   └── rescue/<时间>/<项目>/...    # 执行 git 动作前的救援副本（当前所有脏文件 + 索引列表）
+└── logs/workspace-history.log # settings.log=true 时才写
+```
+
+设置项（`.pi/settings.json` → `workspaceHistoryForPi`）：`enabled`、`gitActions`（默认 true）、`untrackedFiles`（`all`|`normal`）、`gitTimeoutMs`（30000）、`retainSessions`（3）、`maxConcurrency`（8）、`log`（false）、`stateDir`。
+优先级：`config.json`（命令写入） > `settings.json` > 默认开启。
+
+## 记录了什么
+
+每轮开始（后台，与模型思考并行，只有第一次工具调用等它，通常几毫秒）：对作用域内每个仓库跑 `git status --porcelain=v1 -z`，把**开始时就脏**的文件内容存入 blob 库；记录 HEAD、索引指纹、stash 指针。
+每轮结束：再 `status` 一次；候选 = 开始脏集 ∪ 结束脏集 ∪（HEAD 变化时 `diff --name-only <headBefore> <headAfter>`）；逐个比较内容哈希，只记有变化的。每个文件的 **before** 来源于：开始时的快照 → `headBefore:path` → 索引 blob（复制进 blob 库，不依赖源仓库 GC）→ 不存在。
+另外记录标志：`headMoved`、`commitsCreated`、`commitsPushed`、`mergesInRange`、`stagingChanged`（附索引快照）、`inProgressAfter`（MERGE_HEAD 等）、`stashChanged`。
+记录持久化到 `turns.jsonl`，会话里只追加一个 `wsfp:turn` 锚点（id、三个 entry id、标志位，不含路径列表）。
+
+## 安全边界
+
+**只读**：对源仓库只执行 `status`（`-c core.optionalLocks=false`，不刷新 index）、`ls-files -s`、`rev-parse`、`cat-file`、`diff --name-only`、`rev-list`、`merge-base`、`ls-tree`、`diff --no-index`。
+
+**唯一的写仓库路径**：`/undo` → [4]，对每一项 `ctx.ui.confirm` 显示**确切命令**后执行（`src/git-actions.ts`）：
+
+| 项 | 触发条件 | 预检（任一失败则该项拒绝，不影响其它项） | 命令 |
+|---|---|---|---|
+| 撤销提交 | 本轮新建提交 | headBefore 是 headAfter 祖先；区间无 merge；headAfter 仍是当前 HEAD；已推送则二次确认 | `git reset --soft <headBefore>` |
+| 切回原分支 | 本轮 HEAD 变化 | 轮前提交仍存在；当前脏文件都属于本轮待重写文件或轮前脏文件，否则拒绝并提示 `git stash` | `git checkout -f <ref\|sha>` |
+| 恢复暂存区 | 本轮暂存区变化 | 当前索引指纹 == 轮末指纹（轮后你没暂存过） | `git update-index -z --index-info` |
+
+执行顺序：救援副本 → 撤销提交 → 切回原分支 → 恢复文件 → 恢复暂存区 → 核验。任一项失败即停止后续并报告；每步写入 `git-actions-journal.jsonl`。`repo start` / `checkout -b` 新建的分支引用不会被删除。
+
+**文件恢复**（`src/restore.ts`）永不写 `.git`：临时文件 + rename、恢复权限位、软链、`unlink`（绝不递归删目录）；路径必须位于项目内且不含 `.git`；恢复前脏检查（当前内容必须等于记录，连续轮次链式一致），否则整体拒绝；先写 journal 再执行，重启时幂等续做。
+
+## 文件地图（便于审核）
+
+```
+extensions/index.ts   入口，只做接线（CONFIG_DIR_NAME 来自 pi 公开导出）
+src/controller.ts     hook + 命令协调；所有 hook 返回 undefined（input 返回 continue）
+src/capture.ts        每轮前/后观察 → TurnRecord
+src/restore.ts        计划、脏检查、文件恢复、恢复 journal
+src/git-actions.ts    ★ 唯一写仓库的模块（三条写命令）
+src/git.ts            只读 git 封装（child_process，Buffer 安全，-z 解析）
+src/workspace.ts      作用域解析（.repo/project.list、git toplevel）
+src/config.ts         存储目录、开关、设置
+src/store.ts          blob 库、turns.jsonl、journal、rescue、清理
+src/diff.ts           /diff 统计与补丁
+src/ui.ts             三选一 / [4] / confirm / 状态栏 / 查看器
+src/types.ts util.ts logging.ts
+tests/                node --test，零依赖；含 context-guard（静态扫描禁用 API 与写命令位置）
+scripts/probe.ts      只读探测真实树：作用域、存储路径、耗时
+```
+
+测试：`node --test "tests/*.test.ts"`（Node ≥ 22.6 原生类型剥离；源码只用可擦除 TS 语法，零第三方依赖）。
+探测：`node scripts/probe.ts /path/to/workspace`。
+
+## 已知边界
+
+- 覆盖 `git status` 看得见的改动：修改 / 新建 / 删除 / 重命名 / 权限位 / 软链，含 bash 与脚本产生的；**不含 `.gitignore` 忽略的构建产物**
+- agent 通过 bash 切分支 / `repo start` / `reset` / `commit`：默认只恢复文件并提示可复制的 git 命令；[4] 才回退 git 状态
+- `/tree` 导航不执行 git 动作（跨多轮重放 git 状态过于复杂），只恢复文件
+- 轮次之间你自己改过同一文件 → `/undo` 拒绝（脏检查），不会覆盖你的改动
+- 纯 git 项目的存储目录在 worktree 内（自隐），但 `git clean -fdx` 会删掉它；可用 `stateDir` 改到别处
+- 非 UTF-8 文件名不保证；pi < 1.2 不支持
+- 与 `pi-undo-redo` / `pi-workspace-history` 同装会产生 `/undo:1` `/undo:2` 后缀，安装前建议移除
+
+## 试用与安装（审核后）
+
+```bash
+# 不安装，只在本次运行中试用
+pi -e /path/to/@workspace-history-src/extensions/index.ts
+# 安装为本地包（写入 ~/.pi/agent/settings.json 的 packages）
+pi install /path/to/@workspace-history-src
+```

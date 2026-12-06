@@ -1,0 +1,156 @@
+import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import { test } from "node:test";
+import { makeNonGit, makeRepoWorkspace, write } from "./helpers/fixture.ts";
+import { Harness, createHarness, type Harness as H } from "./helpers/harness.ts";
+import { UNDO_OPTIONS } from "../src/ui.ts";
+
+async function setup(hasUI = false): Promise<{ root: string; core: string; h: H }> {
+  const ws = await makeRepoWorkspace(["app/core", "app/tools"]);
+  const core = path.join(ws.root, "app/core");
+  const h = await createHarness({ cwd: ws.root, hasUI });
+  assert.ok(h.state()!.ready, h.state()!.reason);
+  return { root: ws.root, core, h };
+}
+
+const read = (core: string, rel = "main.c") => fs.readFile(path.join(core, rel), "utf8");
+const logs = (h: H) => h.log.map((l) => l.message).join("\n");
+/** 分支上最后一个非 custom 的消息 entry（锚点会被追加为叶子） */
+function lastMessageLeaf(h: H): string {
+  const b = h.branch(h.leafId).filter((e) => e.type !== "custom");
+  return b.at(-1)?.id ?? "";
+}
+
+test("/undo 默认（非 TUI）= 文件 + 对话：叶子移到提示词前，原提示词回填，文件恢复", async () => {
+  const { core, h } = await setup();
+  await h.runTurn("edit", () => write(core, "main.c", "changed\n"));
+  const turn = h.state()!.turns[0];
+  await h.command("undo");
+  assert.equal(lastMessageLeaf(h), turn.beforeLeafId, "对话回退到提示词前（之后只挂了 wsfp:redo 锚点）");
+  assert.equal(h.branch(h.leafId).some((e) => e.id === turn.userEntryId), false);
+  assert.equal(h.editorText, "edit");
+  assert.equal(await read(core), "int app_core;\n");
+  assert.equal(h.state()!.redo[0].mode, "files+conv");
+});
+
+test("/undo --conv-only 只回退对话；/redo 回到轮末叶子", async () => {
+  const { core, h } = await setup();
+  await h.runTurn("edit", () => write(core, "main.c", "changed\n"));
+  const turn = h.state()!.turns[0];
+  await h.command("undo", "--conv-only");
+  assert.equal(lastMessageLeaf(h), turn.beforeLeafId);
+  assert.equal(await read(core), "changed\n", "文件未动");
+  await h.command("redo");
+  assert.equal(h.branch(h.leafId).some((e) => e.id === turn.userEntryId), true, "对话回到轮末");
+  assert.equal(await read(core), "changed\n");
+  assert.equal(h.state()!.redo.length, 0);
+});
+
+test("/undo --files-only：文件恢复、对话不动；再 /undo 跳过该轮；/redo 重做文件", async () => {
+  const { core, h } = await setup();
+  await h.runTurn("edit", () => write(core, "main.c", "changed\n"));
+  await h.command("undo", "--files-only");
+  assert.equal(h.branch(h.leafId).some((e) => e.id === h.state()!.turns[0].userEntryId), true, "对话不动");
+  assert.equal(await read(core), "int app_core;\n");
+  await h.command("undo", "--files-only");
+  assert.match(logs(h), /没有可撤销的 agent 操作/);
+  await h.command("redo");
+  assert.equal(await read(core), "changed\n");
+});
+
+test("/diff 显示文件列表与行数；/diff n 越界给出提示", async () => {
+  const { core, h } = await setup();
+  await h.runTurn("edit", async () => {
+    await write(core, "main.c", "changed\n");
+    await write(core, "new.txt", "n\n");
+  });
+  await h.command("diff");
+  assert.match(logs(h), /第 1 轮：edit/);
+  assert.match(logs(h), /app\/core\/main\.c\s+\[修改\] \(\+1 -1\)/);
+  assert.match(logs(h), /app\/core\/new\.txt\s+\[新增\] \(\+1 -0\)/);
+  await h.command("diff", "2");
+  assert.match(logs(h), /只有 1 个带文件改动的操作/);
+  await h.command("diff", "abc");
+  assert.match(logs(h), /用法：\/diff \[n\]/);
+});
+
+test("/diff 在 TUI 下可进入查看器（选择文件 → custom 被调用）", async () => {
+  const { core, h } = await setup(true);
+  await h.runTurn("edit", () => write(core, "main.c", "changed\n"));
+  let customCalled = 0;
+  h.ctx.ui.custom = async () => {
+    customCalled++;
+    return undefined;
+  };
+  h.choices.push("1. app/core/main.c  [修改] (+1 -1)");
+  await h.command("diff");
+  assert.equal(customCalled, 1);
+});
+
+test("/workspace-history off：停止记录、/undo 禁用、/diff 仍可看；on 恢复", async () => {
+  const { core, h } = await setup(true);
+  await h.runTurn("edit", () => write(core, "main.c", "changed\n"));
+  await h.command("workspace-history", "off");
+  assert.equal(h.state()!.enabled, false);
+  assert.equal(h.status, "⟲ wh:off");
+  await h.runTurn("second", () => write(core, "main.c", "changed2\n"));
+  assert.equal(h.state()!.turns.length, 1, "off 后不记录");
+  await h.command("undo");
+  assert.match(logs(h), /已关闭/);
+  assert.equal(await read(core), "changed2\n");
+  await h.command("diff");
+  assert.match(logs(h), /第 1 轮：edit/);
+  await h.command("workspace-history", "status");
+  assert.match(logs(h), /Workspace history：关闭（本项目）/);
+  assert.match(logs(h), new RegExp(`存储：${h.state()!.storage!.stateDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  await h.command("workspace-history", "on");
+  assert.equal(h.state()!.enabled, true);
+  await h.runTurn("third", () => write(core, "main.c", "changed3\n"));
+  assert.equal(h.state()!.turns.length, 2);
+});
+
+test("/workspace-history 非法参数给出用法", async () => {
+  const { h } = await setup();
+  await h.command("workspace-history", "enable");
+  assert.match(logs(h), /用法：\/workspace-history on\|off\|status/);
+});
+
+test("TUI 下 /undo 弹三选一；取消则什么都不做", async () => {
+  const { core, h } = await setup(true);
+  await h.runTurn("edit", () => write(core, "main.c", "changed\n"));
+  const turn = h.state()!.turns[0];
+  h.choices.push(UNDO_OPTIONS.cancel);
+  await h.command("undo");
+  assert.equal(h.branch(h.leafId).some((e) => e.id === turn.userEntryId), true, "对话未回退");
+  assert.equal(await read(core), "changed\n");
+  assert.equal(h.state()!.redo.length, 0);
+});
+
+test("非 git 目录：不可用提示，命令不崩溃", async () => {
+  const { root } = await makeNonGit();
+  const h = await createHarness({ cwd: root });
+  assert.equal(h.state()!.ready, false);
+  assert.match(h.state()!.reason!, /不是 git 仓库/);
+  await h.runTurn("edit");
+  await h.command("undo");
+  assert.match(logs(h), /不可用：.*不是 git 仓库/);
+  await h.command("diff");
+  await h.command("workspace-history", "status");
+  assert.match(logs(h), /不可用/);
+});
+
+test("重启后从 turns.jsonl 与锚点恢复历史与 redo 栈", async () => {
+  const { root, core, h } = await setup();
+  await h.runTurn("edit", () => write(core, "main.c", "changed\n"));
+  await h.command("undo", "--files-only");
+  const h2 = new Harness({ cwd: root });
+  h2.entries.push(...h.entries);
+  h2.leafId = h.leafId;
+  await h2.start();
+  assert.equal(h2.state()!.turns.length, 1);
+  assert.equal(h2.state()!.redo.length, 1, "redo 栈来自锚点");
+  await h2.command("redo");
+  assert.equal(await read(core), "changed\n");
+  assert.equal(h2.state()!.redo.length, 0);
+});

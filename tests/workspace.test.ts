@@ -1,0 +1,63 @@
+import assert from "node:assert/strict";
+import path from "node:path";
+import { promises as fs } from "node:fs";
+import { test } from "node:test";
+import { makeNonGit, makePlainGit, makeRepoWorkspace, write } from "./helpers/fixture.ts";
+import { GitRunner } from "../src/git.ts";
+import { describeScope, resolveScope } from "../src/workspace.ts";
+
+const g = new GitRunner(20000);
+
+test("repo 根目录启动：作用域为全部项目", async () => {
+  const ws = await makeRepoWorkspace(["app/core", "app/tools"]);
+  const scope = await resolveScope(ws.root, g);
+  assert.equal(scope.kind, "repo");
+  assert.equal(scope.workspaceRoot, ws.root);
+  assert.deepEqual(scope.projects.map((p) => p.rel).sort(), ["app/core", "app/tools"]);
+  assert.equal(scope.projects[0].root, path.join(ws.root, "app/core"));
+  assert.match(describeScope(scope), /repo 工作区/);
+  await fs.rm(ws.root, { recursive: true, force: true });
+});
+
+test("repo 子项目内启动：作用域只含该子项目（.git 是软链也行）", async () => {
+  const ws = await makeRepoWorkspace();
+  await write(path.join(ws.root, "app/core"), "src/deep.c", "x\n");
+  const scope = await resolveScope(path.join(ws.root, "app/core/src"), g);
+  assert.equal(scope.kind, "repo");
+  assert.equal(scope.workspaceRoot, ws.root);
+  assert.equal(scope.projects.length, 1);
+  assert.equal(scope.projects[0].rel, "app/core");
+  await fs.rm(ws.root, { recursive: true, force: true });
+});
+
+test("project.list 里坏掉的项目被跳过", async () => {
+  const ws = await makeRepoWorkspace();
+  await fs.mkdir(path.join(ws.root, "app/broken"), { recursive: true });
+  await fs.appendFile(path.join(ws.root, ".repo/project.list"), "app/broken\napp/missing\n", "utf8");
+  const scope = await resolveScope(ws.root, g);
+  assert.equal(scope.projects.length, 2);
+  assert.deepEqual(scope.skipped.sort(), ["app/broken", "app/missing"]);
+  await fs.rm(ws.root, { recursive: true, force: true });
+});
+
+test("纯 git 项目：单项目，rel 为 '.'", async () => {
+  const { root } = await makePlainGit();
+  const scope = await resolveScope(root, g);
+  assert.equal(scope.kind, "git");
+  assert.equal(scope.workspaceRoot, root);
+  assert.deepEqual(scope.projects.map((p) => [p.rel, p.key]), [[".", "_root"]]);
+  await fs.mkdir(path.join(root, "out"), { recursive: true });
+  const sub = await resolveScope(path.join(root, "out"), g);
+  assert.equal(sub.kind, "git");
+  assert.equal(sub.workspaceRoot, root);
+  await fs.rm(root, { recursive: true, force: true });
+});
+
+test("非 git 目录：不可用并给出原因", async () => {
+  const { root } = await makeNonGit();
+  const scope = await resolveScope(root, g);
+  assert.equal(scope.kind, "none");
+  assert.equal(scope.projects.length, 0);
+  assert.match(scope.reason!, /不是 git 仓库/);
+  await fs.rm(root, { recursive: true, force: true });
+});

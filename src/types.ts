@@ -1,0 +1,179 @@
+/** 全部共享类型。所有 interface/type 都是可擦除语法，便于 Node 原生类型剥离。 */
+
+export interface Ref {
+  sha256: string;
+  size: number;
+}
+
+/** null 表示文件不存在 */
+export type Content = Ref | null;
+
+export type BeforeSource = "snapshot" | "headBefore" | "index" | "absent";
+
+export interface FileChange {
+  /** 相对项目根的 POSIX 路径 */
+  path: string;
+  before: Content;
+  after: Content;
+  beforeSource: BeforeSource;
+  beforeType: "file" | "symlink";
+  afterType: "file" | "symlink";
+  modeBefore?: number;
+  modeAfter?: number;
+  binary: boolean;
+}
+
+export interface HeadInfo {
+  /** 分支名；detached 时为 "HEAD"；unborn 时为 "HEAD" */
+  ref: string;
+  sha: string | null;
+}
+
+export interface ProjectTurn {
+  /** 相对 workspace 根的路径；纯 git 项目为 "." */
+  project: string;
+  headBefore: HeadInfo;
+  headAfter: HeadInfo;
+  headMoved: boolean;
+  commitsCreated: number;
+  commitsPushed: boolean;
+  mergesInRange: number;
+  stagingChanged: boolean;
+  /** 压缩后的 `git ls-files -s -z` 快照；仅在 stagingChanged 时存在 */
+  indexBefore: Ref | null;
+  indexBeforeFp: string;
+  indexAfterFp: string;
+  inProgressAfter: string[];
+  stashChanged: boolean;
+  /** 轮次开始时的脏文件路径（切回原分支的预检用） */
+  d0Paths: string[];
+  files: FileChange[];
+  unavailablePaths: string[];
+}
+
+export interface TurnRecord {
+  id: string;
+  seq: number;
+  sessionId: string;
+  prompt: string;
+  userEntryId: string;
+  beforeLeafId: string;
+  finalLeafId: string;
+  startedAt: string;
+  settledAt: string;
+  projects: ProjectTurn[];
+}
+
+export function projectTurnHasGitChanges(pt: ProjectTurn): boolean {
+  return pt.headMoved || pt.commitsCreated > 0 || pt.stagingChanged;
+}
+
+export function turnHasChanges(t: TurnRecord): boolean {
+  return t.projects.some((pt) => pt.files.length > 0 || projectTurnHasGitChanges(pt) || pt.stashChanged || pt.inProgressAfter.length > 0);
+}
+
+export interface Project {
+  /** 绝对路径（realpath） */
+  root: string;
+  rel: string;
+  /** 存储目录用的键 */
+  key: string;
+}
+
+export interface Scope {
+  kind: "repo" | "git" | "none";
+  workspaceRoot: string;
+  projects: Project[];
+  reason?: string;
+  skipped: string[];
+}
+
+export interface Settings {
+  enabled: boolean;
+  gitActions: boolean;
+  untrackedFiles: "all" | "normal";
+  gitTimeoutMs: number;
+  retainSessions: number;
+  maxConcurrency: number;
+  log: boolean;
+}
+
+export interface Storage {
+  stateDir: string;
+  configPath: string;
+  settings: Settings;
+  /** false 表示工作区不是 git/repo 项目，功能不可用 */
+  available: boolean;
+}
+
+export type UndoMode = "files+conv" | "conv" | "files" | "files+conv+git";
+
+export interface RedoItem {
+  turnId: string;
+  mode: UndoMode;
+}
+
+export interface PlanStep {
+  turnId: string;
+  seq: number;
+  kind: "undo" | "redo";
+  project: Project;
+  files: FileChange[];
+}
+
+export interface Conflict {
+  project: string;
+  path: string;
+  reason: string;
+}
+
+export interface RestoreSummary {
+  restored: number;
+  created: number;
+  deleted: number;
+  modes: number;
+  conflicts: Conflict[];
+  unavailable: string[];
+}
+
+/** 恢复 journal 中的单个原子操作 */
+export interface FileOp {
+  project: string;
+  path: string;
+  abs: string;
+  write: Content;
+  type: "file" | "symlink";
+  mode?: number;
+}
+
+export interface RestoreJournal {
+  ops: FileOp[];
+  done: number;
+}
+
+export type GitActionKind = "reset-soft" | "checkout" | "restore-index";
+
+export interface GitActionResult {
+  kind: GitActionKind;
+  status: "done" | "refused" | "failed" | "skipped";
+  message: string;
+  cmd?: string;
+  /** 需要用户再次确认的警告（如“提交可能已推送”） */
+  warning?: string;
+}
+
+export interface StatusEntry {
+  x: string;
+  y: string;
+  path: string;
+  origPath?: string;
+  untracked: boolean;
+  unmerged: boolean;
+}
+
+export interface IndexEntry {
+  mode: string;
+  sha: string;
+  stage: number;
+  path: string;
+}
