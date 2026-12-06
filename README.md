@@ -16,10 +16,13 @@ It records *which files each turn changed and their before/after contents* per s
 |---|---|
 | `/undo [--files-only\|--conv-only] [--git]` | Undo the latest agent turn that changed something. In the TUI you choose: **Files + conversation / Conversation only / Files only**; if the turn touched HEAD / commits / the index, a fourth option **[4] Files + conversation + git state** is added |
 | `/redo` | Redo the last undo (same mode; git actions are not redone) |
-| `/diff [n]` | Show the file changes of the n-th most recent agent turn (default 1): file list with +/- line counts, then a scrollable viewer in the TUI |
-| `/workspace-history on\|off\|lang zh\|en\|status` | **Project-local** toggle and language (no argument = status). `off` stops recording and disables `/undo`, `/redo` and `/tree` file sync; `/diff` still works. `lang zh\|en` switches the UI language immediately |
+| `/diff [n]` | Show the file changes of the n-th most recent agent turn (default 1): file list with +/- line counts, then a scrollable viewer in the TUI (`↑↓`/`j k` scroll, `Space`/`b` page, `Esc`/`q` close) |
+| `/workspace-history on\|off\|lang zh\|en\|status` | **Project-local** toggle and language (no argument = status). `off` stops recording and disables `/undo`, `/redo` and `/tree` file sync; `/diff` still works. `lang zh\|en` (alias `language`) switches the UI language immediately |
+| `/tree` *(pi built-in, extended)* | Navigating the conversation also restores files. You are asked only if something changed: Files + conversation / Conversation only / Cancel; on a dirty conflict it degrades to conversation only. Never runs git actions |
 
-Non-TUI (print / rpc): `/undo` defaults to "files + conversation"; without `--git` it **never** runs git actions. When navigating with `/tree`, files follow the conversation (you are asked only if something changed: Files + conversation / Conversation only / Cancel; on a dirty conflict it degrades to conversation only).
+Tab completion is provided for `/undo` flags and `/workspace-history` subcommands (`on`, `off`, `status`, `lang zh`, `lang en`, `language zh`, `language en`).
+
+Non-TUI (print / rpc): `/undo` defaults to "files + conversation"; without `--git` it **never** runs git actions; `/tree` navigation follows files automatically and skips them with a notice on a dirty conflict.
 
 Footer status: `⟲ wh:<turns on this branch>`, `⟲ wh:3 ⚠git` (latest turn changed git state), `⟲ wh:off`.
 

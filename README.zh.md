@@ -16,10 +16,13 @@
 |---|---|
 | `/undo [--files-only\|--conv-only] [--git]` | 撤销最近一轮有变化的 agent 操作。TUI 下弹选择：**文件 + 对话 / 仅对话 / 仅文件**；若该轮改过 HEAD / 提交 / 暂存区，再追加 **[4] 文件 + 对话 + 回退 git 状态** |
 | `/redo` | 重做上一次撤销（沿用当时的模式；不重做 git 动作） |
-| `/diff [n]` | 查看第 n 个（默认 1）agent 操作的文件差异：先列文件与 +/- 行数，TUI 下可选文件进入滚动查看器 |
-| `/workspace-history on\|off\|lang zh\|en\|status` | **本项目**开关与语言（无参 = status）。`off` 停止记录并禁用 `/undo` `/redo` 与 `/tree` 文件联动，`/diff` 仍可看历史；`lang zh\|en` 立即切换界面语言 |
+| `/diff [n]` | 查看第 n 个（默认 1）agent 操作的文件差异：先列文件与 +/- 行数，TUI 下可选文件进入滚动查看器（`↑↓`/`j k` 滚动，`Space`/`b` 翻页，`Esc`/`q` 关闭） |
+| `/workspace-history on\|off\|lang zh\|en\|status` | **本项目**开关与语言（无参 = status）。`off` 停止记录并禁用 `/undo` `/redo` 与 `/tree` 文件联动，`/diff` 仍可看历史；`lang zh\|en`（别名 `language`）立即切换界面语言 |
+| `/tree`（pi 内置，本扩展增强） | 导航对话时同步恢复文件。有变化才询问：文件 + 对话 / 仅对话 / 取消；脏冲突降级为仅对话。不执行 git 动作 |
 
-非 TUI（print / rpc）：`/undo` 默认"文件 + 对话"；不带 `--git` 时**永不**执行 git 动作。`/tree` 导航对话时文件跟随（有变化才询问：文件 + 对话 / 仅对话 / 取消；脏冲突降级为仅对话）。
+`/undo` 的参数与 `/workspace-history` 的子命令（`on`、`off`、`status`、`lang zh`、`lang en`、`language zh`、`language en`）支持 Tab 补全。
+
+非 TUI（print / rpc）：`/undo` 默认"文件 + 对话"，不带 `--git` 时**永不**执行 git 动作；`/tree` 导航自动跟随文件，脏冲突时跳过并提示。
 
 底栏状态：`⟲ wh:<当前分支轮数>`、`⟲ wh:3 ⚠git`（最近一轮含 git 变化）、`⟲ wh:off`。
 
