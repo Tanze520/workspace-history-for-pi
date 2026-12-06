@@ -4,7 +4,9 @@
   "description": "repo/git 工作区的每轮文件撤销、重做与 diff（pi 扩展）",
   "type": "module",
   "pi": {
-    "extensions": ["./extensions/index.ts"]
+    "extensions": [
+      "./extensions/index.ts"
+    ]
   },
   "engines": {
     "node": ">=22.6"
@@ -20,7 +22,8 @@
     "extensions",
     "src",
     "scripts",
-    "README.md"
+    "README.md",
+    "README.en.md"
   ],
   "license": "MIT"
 }

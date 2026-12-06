@@ -1,12 +1,14 @@
 # workspace-history-for-pi
 
+[English](README.en.md) | **中文**
+
 [pi](https://pi.dev) 扩展：在 **repo / git 工作区的任意目录**启动 pi，都能对 agent 的每一轮改动做 `/undo`、`/redo`、`/diff`。
 按子项目记录"每轮改了哪些文件的前后内容"，不做整树快照，所以：
 
 - 14GB / 6 万文件的 repo 工作区，每轮开销约 **30ms**（并行 `git status`），只哈希本轮改动的文件
 - 对 `repo` 布局（`.git` 是指向 `.repo/projects/*.git` 的软链）原生支持；纯 git 项目同样支持
 - **不进入模型上下文**（只注册命令，记录用 `appendEntry` 的 custom entry）
-- **只在 `/undo` 的 [4] 里逐项确认后才写仓库**，且只有三条写命令（见下）
+- **唯一会写仓库的路径**是 `/undo` 的 [4]，逐项确认后执行，且只有三条写命令（见下）
 
 ## 命令
 
@@ -30,7 +32,7 @@
 ```
 <stateDir>/
 ├── .gitignore                 # *
-├── config.json                # /workspace-history on|off 写入（项目本地）
+├── config.json                # /workspace-history on|off|lang 写入（项目本地）
 ├── objects/<sha256[0:2]>/<sha256>   # 内容寻址：改过文件的前后内容、压缩的索引快照
 ├── sessions/<sessionId>/
 │   ├── turns.jsonl            # 每轮记录（TurnRecord）
@@ -88,7 +90,7 @@ src/config.ts         存储目录、开关、设置
 src/store.ts          blob 库、turns.jsonl、journal、rescue、清理
 src/diff.ts           /diff 统计与补丁
 src/ui.ts             三选一 / [4] / confirm / 状态栏 / 查看器
-src/i18n.ts            中英文案表 t()，语言检测与切换
+src/i18n.ts           中英文案表 t()，语言检测与切换
 src/types.ts util.ts logging.ts
 tests/                node --test，零依赖；含 context-guard（静态扫描禁用 API 与写命令位置）、i18n（切换/宽度）
 scripts/probe.ts      只读探测真实树：作用域、存储路径、耗时
@@ -114,4 +116,6 @@ scripts/probe.ts      只读探测真实树：作用域、存储路径、耗时
 pi -e /path/to/@workspace-history-src/extensions/index.ts
 # 安装为本地包（写入 ~/.pi/agent/settings.json 的 packages）
 pi install /path/to/@workspace-history-src
+# 或直接从 GitHub 安装
+pi install git:github.com/Tanze520/workspace-history-for-pi
 ```
