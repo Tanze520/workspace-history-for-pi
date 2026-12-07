@@ -494,7 +494,7 @@ export class Runtime {
     return t("common.unavailable", { reason: st.reason ?? t("common.notInitialized") });
   }
 
-  private async prepareAndRunGitActions(st: SessionState, ctx: ExtensionCommandContext, turn: TurnRecord, steps: PlanStep[], beforeWrite: () => Promise<boolean>): Promise<{ ok: boolean; indexPlans: Array<{ project: Project; plan: GitActionPlan }> }> {
+  private async prepareAndRunGitActions(st: SessionState, ctx: ExtensionCommandContext, turn: TurnRecord, steps: PlanStep[], beforeWrite: () => Promise<boolean>, preserveSourceTip: boolean): Promise<{ ok: boolean; indexPlans: Array<{ project: Project; plan: GitActionPlan }> }> {
     const deps: ActionDeps = { git: st.git!, store: st.store! };
     const uf = st.settings.untrackedFiles;
     const actions: Array<{ project: Project; plan: GitActionPlan }> = [];
@@ -504,7 +504,8 @@ export class Runtime {
       const project = projectByRel(st.scope!, pt.project);
       if (!project) return { ok: false, indexPlans: [] };
       const step = steps.find((s) => s.project.rel === pt.project);
-      const candidates = [planUndoCommit(deps, project, pt), await planCheckoutBefore(deps, project, pt, step, uf)];
+      const checkout = await planCheckoutBefore(deps, project, pt, step, uf, preserveSourceTip);
+      const candidates = preserveSourceTip ? [checkout] : [planUndoCommit(deps, project, pt), checkout];
       for (const plan of candidates) {
         if (!plan.applicable) continue;
         if (!plan.ok) {
@@ -513,8 +514,8 @@ export class Runtime {
         }
         actions.push({ project, plan });
       }
-      const indexPlan = await planRestoreIndex(deps, project, pt);
-      if (indexPlan.applicable) {
+      const indexPlan = preserveSourceTip ? undefined : await planRestoreIndex(deps, project, pt);
+      if (indexPlan?.applicable) {
         if (!indexPlan.ok) {
           this.warn(ctx, t("undo.skipIndex", { msg: indexPlan.message }));
           return { ok: false, indexPlans: [] };
@@ -523,13 +524,15 @@ export class Runtime {
       }
     }
 
+    if (preserveSourceTip && actions.length !== 1) return { ok: false, indexPlans: [] };
     for (const { plan } of [...actions, ...indexPlans]) {
       const warn = plan.warning ? t("undo.confirmWarn", { warning: plan.warning }) : "";
       if (!(await confirmAction(ctx, actionTitle(plan.kind), t("undo.confirm", { msg: plan.message, cmd: plan.cmd, warn })))) return { ok: false, indexPlans: [] };
       if (plan.warning && !(await confirmAction(ctx, t("undo.confirmAgain"), plan.warning))) return { ok: false, indexPlans: [] };
     }
 
-    const rescue = await rescueSnapshot(deps, st.scope!.projects.filter((p) => p.rel !== ROOT_FILES_REL), uf);
+    const relevantProjects = preserveSourceTip ? actions.map(({ project }) => project) : st.scope!.projects.filter((p) => p.rel !== ROOT_FILES_REL);
+    const rescue = await rescueSnapshot(deps, relevantProjects, uf);
     if (rescue) notify(ctx, t("undo.rescue", { dir: rescue.dir, n: rescue.files }));
     for (const { plan } of [...actions, ...indexPlans]) {
       const issue = await plan.preflight();
@@ -576,6 +579,9 @@ export class Runtime {
     }
     if (mode.includes("conv") && !canConv) { this.warn(ctx, t("safe.owner")); return; }
     if (mode === "files+conv+git" && (!hasGit || !hasUI(ctx))) { this.warn(ctx, t("safe.gitDisabled")); return; }
+    const [onlyProject] = turn.projects;
+    const preserveSourceTip = mode === "files+conv+git" && turn.projects.length === 1 && onlyProject.project !== ROOT_FILES_REL &&
+      onlyProject.headBefore.ref !== onlyProject.headAfter.ref && onlyProject.commitsCreated > 0;
     const steps = stepsForTurn(turn, "undo", st.scope!);
     const protectedSteps = mode === "files+conv+git" ? preTurnDirtySteps(turn, st.scope!) : [];
     if (mode.includes("files")) await preflightSteps([...steps, ...protectedSteps], st.scope!, st.store!);
@@ -591,8 +597,9 @@ export class Runtime {
     const execute = async (): Promise<boolean> => {
       let prepared: Awaited<ReturnType<Runtime["prepareAndRunGitActions"]>> | undefined;
       if (mode === "files+conv+git") {
-        prepared = await this.prepareAndRunGitActions(st, ctx, turn, steps, move);
+        prepared = await this.prepareAndRunGitActions(st, ctx, turn, steps, move, preserveSourceTip);
         if (!prepared.ok) return false;
+        if (preserveSourceTip) return true; // Git already verified the restored files and index.
       } else if (!(await move())) return false;
       if (mode.includes("files") && steps.length) {
         const summary = await applySteps(steps, st.scope!, st.store!, { allowAlreadyWritten: mode === "files+conv+git" });
@@ -609,7 +616,8 @@ export class Runtime {
     try {
       const ran = mode === "files+conv+git" ? await withGitCompound(st.store!, turn.id, execute) : await execute();
       if (!ran) return;
-      st.redo.push({ turnId: turn.id, mode, originLeaf: semanticLeaf(ctx) });
+      if (preserveSourceTip) st.redo = []; // Do not replay feature files into the original branch.
+      else st.redo.push({ turnId: turn.id, mode, originLeaf: semanticLeaf(ctx) });
       await this.persistRedo(st);
       completed = true;
       if (moved) ctx.ui.setEditorText(turn.prompt);

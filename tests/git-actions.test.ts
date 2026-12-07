@@ -25,6 +25,15 @@ const commitChange = async (core: string) => {
   await git(core, "add", "-A"); await git(core, "commit", "-qm", "work");
 };
 
+async function commitOnFeature(core: string, h: H, changeMore?: () => Promise<void>): Promise<string> {
+  await h.runTurn("branch and commit", async () => {
+    await git(core, "checkout", "-qb", "feature/x");
+    await changeMore?.();
+    await commitChange(core);
+  });
+  return sha(core);
+}
+
 test("同一分支的明确确认：reset 之后仍只接受已证实的中间态，并核验恢复的索引", async (t) => {
   const { core, h } = await setup(t);
   const base = await sha(core), beforeIndex = await git(core, "ls-files", "-s", "-z");
@@ -40,13 +49,159 @@ test("同一分支的明确确认：reset 之后仍只接受已证实的中间�
   assert.equal(await h.readStateFile("git-intent.json"), null);
 });
 
-test("切分支并提交不再尝试 reset 后强制 checkout：在第一项写入前整体拒绝", async (t) => {
-  const { core, h } = await setup(t);
-  await h.runTurn("branch and commit", async () => { await git(core, "checkout", "-qb", "feature"); await commitChange(core); });
-  const tip = await sha(core), index = await git(core, "ls-files", "-s", "-z");
+test("五文件示例：回到 main 的 A，保留 feature/x 的 B；不重放文件、索引或 redo", async (t) => {
+  const { root, core, h } = await setup(t);
+  await git(core, "branch", "-m", "main");
+  for (const rel of ["one.txt", "two.txt", "removed.txt"]) await write(core, rel, `base ${rel}\n`);
+  await git(core, "add", "-A");
+  await git(core, "commit", "-qm", "baseline A");
+  const a = await sha(core), index = await git(core, "ls-files", "-s", "-z");
+  const b = await commitOnFeature(core, h, async () => {
+    await write(core, "one.txt", "feature one\n");
+    await write(core, "two.txt", "feature two\n");
+    await fs.unlink(path.join(core, "removed.txt"));
+  });
+  const turn = h.state()!.turns[0];
+  assert.deepEqual(turn.projects.flatMap(p => p.files.map(f => f.path)).sort(), ["added.txt", "main.c", "one.txt", "removed.txt", "two.txt"]);
+  assert.equal(turn.projects[0].headBefore.sha, a);
+  assert.deepEqual(turn.projects[0].createdCommitShas, [b]);
+  assert.equal(turn.projects[0].stagingChanged, true);
+
+  // A stale redo entry must not survive the branch change.
+  const oldRedo = [{ turnId: "earlier-turn", mode: "files" as const, originLeaf: null }];
+  h.state()!.redo.push(...oldRedo);
+  h.pi.appendEntry("wsfp:redo", oldRedo);
+  await write(path.join(root, "app/tools"), "main.c", "independent edit\n");
+  const confirmations: string[] = [];
+  h.ctx.ui.confirm = async (_title, message) => { confirmations.push(message); return true; };
+  const fileReplay = t.mock.method(h.state()!.store!, "beginJournal", async () => assert.fail("checkout must not be followed by a file restore"));
   await h.command("undo");
-  assert.equal(await head(core), "feature"); assert.equal(await sha(core), tip); assert.equal(await read(core, "main.c"), "committed\n");
-  assert.equal(await git(core, "ls-files", "-s", "-z"), index); assert.equal(h.state()!.redo.length, 0);
+
+  assert.equal(confirmations.length, 1, logs(h));
+  for (const part of ["main", a.slice(0, 12), "feature/x", b.slice(0, 12), "/redo"]) assert.ok(confirmations[0].includes(part));
+  assert.equal(await head(core), "main", logs(h));
+  assert.equal(await sha(core), a);
+  assert.equal(await sha(core, "refs/heads/feature/x"), b);
+  assert.equal(await git(core, "show", "feature/x:main.c"), "committed\n");
+  assert.equal(await git(core, "ls-files", "-s", "-z"), index);
+  assert.equal(await git(core, "status", "--porcelain"), "");
+  assert.equal(await read(core, "main.c"), "int app_core;\n");
+  for (const rel of ["one.txt", "two.txt", "removed.txt"]) assert.equal(await read(core, rel), `base ${rel}\n`);
+  await assert.rejects(read(core, "added.txt"), { code: "ENOENT" });
+  assert.equal(await read(path.join(root, "app/tools"), "main.c"), "independent edit\n");
+  assert.deepEqual(h.branch(h.leafId).map(e => e.customType), ["wsfp:redo"]);
+  assert.equal(h.editorText, "branch and commit");
+  assert.equal(h.state()!.redo.length, 0);
+  assert.deepEqual(h.anchors.at(-1), { type: "wsfp:redo", data: [] });
+  assert.equal(await h.readStateFile("git-intent.json"), null);
+  const audit = await h.readStateFile("sessions/test-session/git-actions-journal.jsonl");
+  assert.deepEqual(audit?.trim().split("\n").map(line => JSON.parse(line).kind), ["checkout"]);
+
+  await h.command("redo");
+  assert.equal(await head(core), "main");
+  assert.equal(await sha(core, "refs/heads/feature/x"), b);
+  assert.equal(await git(core, "ls-files", "-s", "-z"), index);
+  assert.equal(await git(core, "status", "--porcelain"), "");
+  assert.equal(fileReplay.mock.callCount(), 0);
+});
+
+test("原分支已从 A 前进到 C：保留 feature/x、原分支新提交和对话", async (t) => {
+  const { core, h } = await setup(t);
+  await git(core, "branch", "-m", "main");
+  const a = await sha(core);
+  const b = await commitOnFeature(core, h);
+  const c = (await git(core, "commit-tree", `${a}^{tree}`, "-p", a, "-m", "main moved independently")).trim();
+  await git(core, "branch", "-f", "main", c);
+  const leaf = h.leafId;
+  await h.command("undo");
+  assert.equal(await sha(core, "refs/heads/main"), c);
+  assert.equal(await head(core), "feature/x");
+  assert.equal(await sha(core), b);
+  assert.equal(h.leafId, leaf);
+  assert.equal(await read(core, "main.c"), "committed\n");
+  assert.equal(await h.readStateFile("git-intent.json"), null);
+  assert.match(logs(h), /原分支的 tip 已变化/);
+});
+
+test("第 4 项在确认后重查现场；取消或出现新编辑、暂存、分支推进都不切换", async (t) => {
+  for (const change of ["decline", "file", "stage", "new-tip"] as const) {
+    await t.test(change, async (sub) => {
+      const { core, h } = await setup(sub);
+      const orig = await head(core), a = await sha(core);
+      await commitOnFeature(core, h);
+      let confirmed = 0;
+      h.ctx.ui.confirm = async () => {
+        confirmed++;
+        if (change === "new-tip") await git(core, "commit", "--allow-empty", "-qm", "newer feature tip");
+        if (change === "file" || change === "stage") {
+          await write(core, "main.c", "edited in confirmation\n");
+          if (change === "stage") await git(core, "add", "main.c");
+        }
+        return change !== "decline";
+      };
+      const leaf = h.leafId, oldIndex = await git(core, "ls-files", "-s", "-z");
+      await h.command("undo");
+      assert.equal(confirmed, 1, logs(h));
+      assert.equal(await head(core), "feature/x");
+      assert.equal(await sha(core, `refs/heads/${orig}`), a);
+      assert.equal(h.leafId, leaf);
+      assert.equal(await h.readStateFile("git-intent.json"), null);
+      assert.equal(h.state()!.redo.length, 0);
+      assert.equal(await read(core, "main.c"), change === "file" || change === "stage" ? "edited in confirmation\n" : "committed\n");
+      if (change === "stage") assert.equal(await git(core, "show", ":main.c"), "edited in confirmation\n");
+      else assert.equal(await git(core, "ls-files", "-s", "-z"), oldIndex);
+      if (change === "new-tip") assert.equal((await git(core, "log", "-1", "--format=%s")).trim(), "newer feature tip");
+    });
+  }
+});
+
+test("对话导航取消时不执行 Git；已导航但 checkout 失败时报告部分完成并保留意图", async (t) => {
+  for (const failure of ["navigation", "checkout"] as const) {
+    await t.test(failure, async (sub) => {
+      const { core, h } = await setup(sub);
+      const b = await commitOnFeature(core, h), leaf = h.leafId;
+      if (failure === "navigation") h.ctx.navigateTree = async () => ({ cancelled: true });
+      else {
+        const runner = h.state()!.git!;
+        const checked = runner.checked.bind(runner);
+        sub.mock.method(runner, "checked", async (...args: Parameters<typeof checked>) => {
+          if (args[1][0] === "checkout") throw new Error("injected checkout failure");
+          return checked(...args);
+        });
+      }
+
+      await h.command("undo");
+      assert.equal(await head(core), "feature/x");
+      assert.equal(await sha(core), b);
+      assert.equal(await read(core, "main.c"), "committed\n");
+      assert.equal(h.state()!.redo.length, 0);
+      const intent = await h.readStateFile("git-intent.json");
+      if (failure === "navigation") {
+        assert.equal(h.leafId, leaf);
+        assert.equal(intent, null);
+        assert.match(logs(h), /导航取消/);
+      } else {
+        assert.equal(h.leafId, null);
+        assert.ok(intent && JSON.parse(intent).intents[0].kind === "checkout");
+        assert.match(logs(h), /injected checkout failure/);
+        assert.match(logs(h), /对话已移动/);
+      }
+    });
+  }
+});
+
+test("切分支提交同时改了另一个子仓时，不执行单仓快捷路径", async (t) => {
+  const { root, core, h } = await setup(t);
+  const other = path.join(root, "app/tools"), a = await sha(core), orig = await head(core);
+  const b = await commitOnFeature(core, h, () => write(other, "main.c", "changed in the same turn\n"));
+  assert.equal(h.state()!.turns[0].projects.length, 2);
+  const leaf = h.leafId;
+  await h.command("undo");
+  assert.equal(await head(core), "feature/x");
+  assert.equal(await sha(core), b);
+  assert.equal(await sha(core, `refs/heads/${orig}`), a);
+  assert.equal(await read(other, "main.c"), "changed in the same turn\n");
+  assert.equal(h.leafId, leaf);
   assert.equal(await h.readStateFile("git-intent.json"), null);
 });
 

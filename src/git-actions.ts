@@ -186,6 +186,7 @@ type Spec = {
   kind: GitActionKind; cmd: string; message: string; warning?: string; success: string;
   before: () => View; after: () => View;
   validate: () => Promise<void>; write: () => Promise<void>; verify?: () => Promise<void>;
+  finalVerify?: () => Promise<void>;
 };
 function action(deps: ActionDeps, p: Project, pt: ProjectTurn, s: Spec): GitActionPlan {
   const validate = async () => {
@@ -219,7 +220,10 @@ function action(deps: ActionDeps, p: Project, pt: ProjectTurn, s: Spec): GitActi
           await deps.store.appendAction({ ...out, project: p.rel, at: nowIso() });
           if (out.status !== "done") return false;
           c.receipts.set(pt, after); // only a verified predecessor can supply the intermediate state
-          c.finalChecks.set(p.root, async () => { await expectView(deps.git, p, pt, after); });
+          c.finalChecks.set(p.root, async () => {
+            await expectView(deps.git, p, pt, after);
+            await s.finalVerify?.();
+          });
           c.unresolved = false;
           return true;
         } finally { c.busy = false; }
@@ -281,7 +285,7 @@ function treeFp(map: Map<string, Entry>): string {
   return sha256([...map.values()].map((e) => `${e.mode} ${e.id} 0\t${e.name}\0`).join(""));
 }
 
-async function checkoutProof(deps: ActionDeps, p: Project, pt: ProjectTurn, step: PlanStep | undefined): Promise<void> {
+async function checkoutProof(deps: ActionDeps, p: Project, pt: ProjectTurn, step: PlanStep | undefined, exactPaths: boolean): Promise<void> {
   const git = deps.git, ref = pt.headBefore.ref, base = pt.headBefore.sha!, head = pt.headAfter.sha!;
   if (ref !== "HEAD") {
     check(!!ref && !ref.startsWith("-") && (await git.checked(p.root, ["check-ref-format", "--branch", ref])).stdout.toString().trimEnd() === ref);
@@ -298,9 +302,11 @@ async function checkoutProof(deps: ActionDeps, p: Project, pt: ProjectTurn, step
   check(pt.files.length <= MAX_PATHS && Number.isSafeInteger(total) && total >= 0 && total <= PROOF_BYTES, limitError());
   const changes = new Map(pt.files.map((f) => [f.path, f]));
   const paths = new Set([...source.keys(), ...dest.keys()]);
+  let covered = 0;
   for (const name of paths) {
     const a = source.get(name), b = dest.get(name);
     if (a?.id === b?.id && a?.mode === b?.mode) continue;
+    covered++;
     const f = changes.get(name);
     check(f && path.posix.basename(name) !== ".gitattributes");
     for (const [e, content, type, mode] of [[a, f!.after, f!.afterType, f!.modeAfter], [b, f!.before, f!.beforeType, f!.modeBefore]] as const) {
@@ -314,6 +320,8 @@ async function checkoutProof(deps: ActionDeps, p: Project, pt: ProjectTurn, step
         createHash(e.id.length === 40 ? "sha1" : "sha256").update(`blob ${data.length}\0`).update(data).digest("hex") === e.id);
     }
   }
+  // When checkout is the only file operation, it must account for every recorded change.
+  if (exactPaths) check(covered === changes.size && changes.size === pt.files.length);
   // Worktree conversion/filters may not reproduce raw target blobs and may invoke external programs.
   // Decline those checkouts rather than bless the resulting bytes after the fact.
   if (changes.size) {
@@ -331,24 +339,53 @@ async function checkoutProof(deps: ActionDeps, p: Project, pt: ProjectTurn, step
     { kind: "git", workspaceRoot: local.root, projects: [local], skipped: [] }, deps.store);
 }
 
-export async function planCheckoutBefore(deps: ActionDeps, p: Project, pt: ProjectTurn, step: PlanStep | undefined, _uf: "all" | "normal"): Promise<GitActionPlan> {
-  const kind = "checkout", ref = pt.headBefore.ref, base = pt.headBefore.sha;
+export async function planCheckoutBefore(deps: ActionDeps, p: Project, pt: ProjectTurn, step: PlanStep | undefined, _uf: "all" | "normal", preserveSourceTip = false): Promise<GitActionPlan> {
+  const kind = "checkout", { ref, sha: base } = pt.headBefore, { ref: sourceRef, sha: head } = pt.headAfter;
+  const commits = pt.createdCommitShas ?? [];
   if (!coherent(pt)) return skipped(kind, true, unsupported());
-  if (!pt.headMoved || ref === pt.headAfter.ref) return skipped(kind, false, t("git.headNotMoved"));
-  if (!base || !oid.test(base) || !pt.headAfter.sha || !oid.test(pt.headAfter.sha)) return skipped(kind, true, t("git.unborn"));
-  if (pt.commitsCreated || pt.createdCommitShas?.length) return skipped(kind, true, unsupported());
+  if (!pt.headMoved || ref === sourceRef) return skipped(kind, false, t("git.headNotMoved"));
+  if (!base || !oid.test(base) || !head || !oid.test(head)) return skipped(kind, true, t("git.unborn"));
+  if (preserveSourceTip) {
+    if (ref === "HEAD" || sourceRef === "HEAD" || pt.resetTarget !== base || pt.mergesInRange || !commits.includes(head)) {
+      return skipped(kind, true, unsupported());
+    }
+  } else if (commits.length) return skipped(kind, true, unsupported());
+
+  const verifySource = async () => {
+    check(await deps.git.revVerify(p.root, `refs/heads/${sourceRef}`) === head,
+      msg(`保留分支 ${sourceRef} 已移动，无法确认其仍指向 ${head.slice(0, 12)}`,
+        `Cannot confirm that the branch to keep (${sourceRef}) still points at ${head.slice(0, 12)}`));
+  };
   const target = ref === "HEAD" ? ["--detach", base] : [ref];
   const args = ["checkout", "--no-overwrite-ignore", "--no-guess", "--no-recurse-submodules", ...target, "--"];
   const plan = action(deps, p, pt, {
-    kind, cmd: `git ${args.join(" ")}`, message: t("git.checkoutDesc", { ref }),
-    success: ref === "HEAD" ? t("git.switchedDetached", { sha: base.slice(0, 12) }) : t("git.switchedTo", { ref }),
+    kind, cmd: `git ${args.join(" ")}`,
+    message: preserveSourceTip
+      ? msg(`切回 ${ref}（${base.slice(0, 12)}）；保留 ${sourceRef} 及其提交 ${head.slice(0, 12)}。此操作不会进入 /redo。`,
+        `Return to ${ref} (${base.slice(0, 12)}); keep ${sourceRef} and its commit ${head.slice(0, 12)}. This action is not added to /redo.`)
+      : t("git.checkoutDesc", { ref }),
+    success: preserveSourceTip
+      ? msg(`已切回 ${ref}，并保留 ${sourceRef}（${head.slice(0, 12)}）`, `Returned to ${ref}; kept ${sourceRef} (${head.slice(0, 12)})`)
+      : ref === "HEAD" ? t("git.switchedDetached", { sha: base.slice(0, 12) }) : t("git.switchedTo", { ref }),
     before: () => recorded(pt), after: () => ({ head: pt.headBefore, indexFp: pt.indexBeforeFp }),
-    validate: () => checkoutProof(deps, p, pt, step),
+    validate: async () => {
+      if (preserveSourceTip) {
+        await verifySource();
+        check(await deps.git.isAncestor(p.root, base, head));
+        const actual = (await boundedOutput(deps.git, p.root, ["rev-list", `${base}..${head}`])).toString().trim().split("\n");
+        check(actual.sort().join("\n") === [...commits].sort().join("\n"));
+        check(await deps.git.mergeCommitsCount(p.root, `${base}..${head}`) === 0);
+      }
+      await checkoutProof(deps, p, pt, step, preserveSourceTip);
+    },
+    finalVerify: preserveSourceTip ? verifySource : undefined,
     write: async () => {
+      if (preserveSourceTip) await verifySource();
       if (ref !== "HEAD") check(await deps.git.revVerify(p.root, `refs/heads/${ref}`) === base, t("git.branchMoved"));
       await deps.git.checked(p.root, args, { env: noHooks });
     },
     verify: async () => {
+      if (preserveSourceTip) await verifySource();
       await requireClean(deps.git, p);
       const local = { ...p, rel: "." };
       await preflightSteps([{ turnId: "verify checkout", seq: 0, project: local, kind: "redo", files: pt.files }],
