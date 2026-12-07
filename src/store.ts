@@ -1,17 +1,23 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { ensureStateDir } from "./config.ts";
+import { isDeepStrictEqual } from "node:util";
+import { DEFAULT_SETTINGS } from "./config.ts";
 import type { GitActionResult, Ref, RestoreJournal, TurnRecord } from "./types.ts";
-import { atomicWrite, deflate, exists, inflate, nowIso, sha256 } from "./util.ts";
+import { deflate, inflate, nowIso, sha256 } from "./util.ts";
+import { optional, sessionName, StoreFiles } from "./store-fs.ts";
+import { metadata, recoverLease, SessionLease, workspaceWrite, writeContext } from "./store-lock.ts";
+import { garbage, prune, reserveLog, reserveObject, resumePrune } from "./store-maintenance.ts";
+import { reserveSpace, STORE_LIMITS, within } from "./store-limits.ts";
+import { decode, journalRefs, parseJournal, parseTurns, SHA, turnRefs, type TurnHistory } from "./store-records.ts";
 
-/**
- * 存储布局（全部位于项目根目录下的状态目录）：
- *   objects/<sha256[0:2]>/<sha256>       内容寻址 blob（索引快照为压缩后内容）
- *   sessions/<sessionId>/turns.jsonl     每轮记录
- *   sessions/<sessionId>/restore-journal.json
- *   sessions/<sessionId>/git-actions-journal.jsonl
- *   sessions/<sessionId>/rescue/<时间>/
- */
+export type { TurnHistory } from "./store-records.ts";
+export { STORE_LIMITS } from "./store-limits.ts";
+export interface StoreOptions { workspaceRoot?: string; maxStoreBytes?: number }
+
+/** One private stateDir per workspace. All participants must use this protocol on a local
+ * filesystem supporting SQLite locking. Never run old non-leasing writers alongside it. */
 export class Store {
   readonly objectsDir: string;
   readonly sessionDir: string;
@@ -20,136 +26,322 @@ export class Store {
   readonly actionsPath: string;
   readonly stateDir: string;
   readonly sessionId: string;
+  private readonly files: StoreFiles;
+  private readonly lease = new SessionLease();
+  private readonly limit: number;
+  private readonly activity = new AsyncLocalStorage<{ active: boolean }>();
+  private readonly pending = new Set<Promise<unknown>>();
+  private closing?: Promise<void>;
+  private readonly logStamp = new Map<string, string>(); // files validated/terminated by our own fsynced append
 
-  constructor(stateDir: string, sessionId: string) {
-    this.stateDir = stateDir;
+  constructor(stateDir: string, sessionId: string, options: StoreOptions = {}) {
+    sessionName(sessionId);
+    this.files = new StoreFiles(stateDir, options.workspaceRoot);
+    this.limit = options.maxStoreBytes ?? DEFAULT_SETTINGS.maxStoreBytes;
+    if (!Number.isSafeInteger(this.limit) || this.limit < 0) throw new Error("Invalid maxStoreBytes");
+    this.stateDir = this.files.root;
     this.sessionId = sessionId;
-    this.objectsDir = path.join(stateDir, "objects");
-    this.sessionDir = path.join(stateDir, "sessions", sessionId);
+    this.objectsDir = path.join(this.stateDir, "objects");
+    this.sessionDir = path.join(this.stateDir, "sessions", sessionId);
     this.turnsPath = path.join(this.sessionDir, "turns.jsonl");
     this.journalPath = path.join(this.sessionDir, "restore-journal.json");
     this.actionsPath = path.join(this.sessionDir, "git-actions-journal.jsonl");
   }
 
+  /** Draining close admits only nested work of already-running I/O, not a new capture. */
+  private run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.closing && !this.activity.getStore()?.active) return Promise.reject(new Error("Store session is closing"));
+    const ctx = { active: true };
+    const task = this.activity.run(ctx, () => Promise.resolve().then(fn)).finally(() => {
+      ctx.active = false;
+      this.pending.delete(task);
+    });
+    this.pending.add(task);
+    return task;
+  }
+
+  private owned<T>(fn: () => Promise<T>): Promise<T> {
+    return this.run(() => metadata(this.files, async () => { await this.lease.assert(this.files, this.sessionDir); return fn(); }));
+  }
+
   private blobPath(sha: string): string {
-    if (!/^[0-9a-f]{64}$/.test(sha)) throw new Error(`Invalid blob id: ${sha}`);
+    if (typeof sha !== "string" || !SHA.test(sha)) throw new Error(`Invalid blob id: ${sha}`);
     return path.join(this.objectsDir, sha.slice(0, 2), sha);
   }
 
-  async init(): Promise<void> {
-    await ensureStateDir(this.stateDir);
-    await fs.mkdir(this.objectsDir, { recursive: true });
-    await fs.mkdir(this.sessionDir, { recursive: true });
-    await fs.writeFile(path.join(this.sessionDir, "started-at"), nowIso(), "utf8").catch(() => undefined);
+  private async base(): Promise<void> {
+    const gi = path.join(this.stateDir, ".gitignore");
+    const ignore = await optional(() => this.files.read(gi, 1024));
+    if (!ignore) await this.files.create(gi, "*\n");
+    else if (decode(ignore).trim() !== "*") throw new Error("State directory is not self-ignored");
+    await this.files.directory(this.objectsDir, true);
+    await this.files.directory(path.dirname(this.sessionDir), true);
+  }
+
+  /** Compatibility entry point: old callers get the SAME protection as openSession(). */
+  init(): Promise<void> { return this.openSession(); }
+
+  openSession(): Promise<void> {
+    return this.run(() => metadata(this.files, async () => {
+      if (this.lease.isOpen) return this.lease.assert(this.files, this.sessionDir);
+      await this.base();
+      await this.files.directory(this.sessionDir, true);
+      await this.lease.open(this.files, this.sessionDir);
+      try { await this.files.replace(path.join(this.sessionDir, "started-at"), nowIso()); }
+      catch (e) { await this.lease.close(this.files, this.sessionDir); throw e; }
+    }));
+  }
+
+  close(): Promise<void> {
+    if (this.activity.getStore()?.active) return Promise.reject(new Error("Cannot close a store from its own active operation"));
+    if (this.closing) return this.closing;
+    this.closing = (async () => {
+      while (this.pending.size) await Promise.allSettled([...this.pending]);
+      if (this.lease.isOpen) await metadata(this.files, () => this.lease.close(this.files, this.sessionDir));
+    })().finally(() => { this.closing = undefined; });
+    return this.closing;
+  }
+
+  private async assertNoForeignFileTransaction(): Promise<void> {
+    const sessions = path.dirname(this.sessionDir);
+    await this.files.directory(sessions);
+    for (const id of await fs.readdir(sessions)) {
+      sessionName(id);
+      if (id === this.sessionId) continue;
+      const dir = path.join(sessions, id);
+      await this.files.directory(dir);
+      const journal = path.join(dir, "restore-journal.json");
+      if (await optional(() => this.files.stat(journal))) throw new Error(`Another session has a pending restore: ${journal}`);
+    }
+  }
+
+  withWorkspaceWrite<T>(fn: () => Promise<T>): Promise<T> {
+    return this.run(() => workspaceWrite(this.files, async () => {
+      await metadata(this.files, async () => {
+        await this.lease.assert(this.files, this.sessionDir);
+        await this.assertNoForeignFileTransaction();
+      });
+      return fn();
+    }));
   }
 
   async putBlob(data: Buffer): Promise<Ref> {
-    const sha = sha256(data);
-    const file = this.blobPath(sha);
-    if (!(await exists(file))) await atomicWrite(file, data);
-    return { sha256: sha, size: data.length };
+    within(data.length, STORE_LIMITS.objectFile, "single blob");
+    const bytes = Buffer.from(data); // do not hash one buffer and publish a later mutation of it
+    const ref = { sha256: sha256(bytes), size: bytes.length };
+    return this.owned(async () => {
+      const file = this.blobPath(ref.sha256);
+      await this.files.directory(path.dirname(file), true);
+      const existing = await optional(() => this.files.stat(file));
+      if (existing) {
+        if (existing.size !== ref.size || await this.files.digest(file) !== ref.sha256) throw new Error(`Blob verification failed: ${ref.sha256}`);
+      } else {
+        await reserveObject(this.files, ref.size, this.limit);
+        await this.files.replace(file, bytes);
+      }
+      return ref;
+    });
   }
 
-  async getBlob(ref: Ref): Promise<Buffer> {
-    const data = await fs.readFile(this.blobPath(ref.sha256));
-    if (sha256(data) !== ref.sha256 || (ref.size !== undefined && data.length !== ref.size)) throw new Error(`Blob verification failed: ${ref.sha256}`);
-    return data;
+  getBlob(ref: Ref): Promise<Buffer> {
+    return this.run(async () => {
+      const file = this.blobPath(ref.sha256);
+      const stat = await this.files.stat(file);
+      within(stat.size, STORE_LIMITS.objectFile, "single blob read");
+      if (ref.size !== undefined && stat.size !== ref.size) throw new Error(`Blob verification failed: ${ref.sha256}`);
+      const data = await this.files.read(file, ref.size ?? this.limit);
+      if (sha256(data) !== ref.sha256) throw new Error(`Blob verification failed: ${ref.sha256}`);
+      return data;
+    });
   }
 
-  async blobExists(ref: Ref): Promise<boolean> {
-    return exists(this.blobPath(ref.sha256));
+  async blobExists(ref: Ref): Promise<boolean> { return (await optional(() => this.getBlob(ref))) !== null; }
+  putCompressed(data: Buffer): Promise<Ref> { return this.run(async () => this.putBlob(await deflate(data))); }
+  getCompressed(ref: Ref): Promise<Buffer> { return this.run(async () => inflate(await this.getBlob(ref))); }
+
+  private async requireRefs(refs: Ref[]): Promise<void> {
+    const seen = new Map<string, number>();
+    for (const { sha256: sha, size } of refs) {
+      if (seen.get(sha) === size) continue;
+      if (seen.has(sha) || (await this.files.stat(this.blobPath(sha))).size !== size) throw new Error(`Invalid referenced blob: ${sha}`);
+      seen.set(sha, size);
+    }
   }
 
-  async putCompressed(data: Buffer): Promise<Ref> {
-    return this.putBlob(await deflate(data));
+  private async turnBytes(): Promise<Buffer> { return await optional(() => this.files.read(this.turnsPath, STORE_LIMITS.turnsFile)) ?? Buffer.alloc(0); }
+
+  /** Do not reread the entire log on each append. Unknown/reopened/externally changed files must
+   * validate completely first; our own last synced write always ended in LF. Size is checked before read. */
+  private async appendLog(file: string, line: string, max: number, check: (bytes: Buffer) => void): Promise<void> {
+    const stamp = async () => {
+      const s = await optional(() => fs.lstat(file, { bigint: true }));
+      return s ? `${s.dev}:${s.ino}:${s.size}:${s.ctimeNs}:${s.mtimeNs}` : undefined;
+    };
+    const st = await optional(() => this.files.stat(file));
+    const size = st?.size ?? 0;
+    const n = Buffer.byteLength(line) + 1;
+    within(size + n, max, file);
+    let separator = "";
+    if (st && (!this.logStamp.has(file) || this.logStamp.get(file) !== await stamp())) {
+      const bytes = await this.files.read(file, max);
+      check(bytes);
+      if (size && bytes.at(-1) !== 10) separator = "\n";
+    }
+    within(size + n + separator.length, max, file);
+    await reserveLog(this.files, n + separator.length);
+    this.logStamp.delete(file);
+    await this.files.append(file, `${separator}${line}\n`);
+    this.logStamp.set(file, (await stamp())!);
   }
 
-  async getCompressed(ref: Ref): Promise<Buffer> {
-    return inflate(await this.getBlob(ref));
-  }
-
-  async appendTurn(turn: TurnRecord): Promise<void> {
-    await fs.appendFile(this.turnsPath, `${JSON.stringify(turn)}\n`, "utf8");
+  /** Inspectable prefix on tail damage. Interior damage is never classified as a repairable tail. */
+  readTurnHistory(): Promise<TurnHistory> {
+    return this.run(async () => {
+      // Inspection must not create state, a session or a lease.
+      if (await optional(() => this.files.directory(this.sessionDir)) === null) return { turns: [], tail: null };
+      return metadata(this.files, async () => parseTurns(await this.turnBytes(), this.turnsPath));
+    });
   }
 
   async loadTurns(): Promise<TurnRecord[]> {
-    let text: string;
-    try {
-      text = await fs.readFile(this.turnsPath, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-      throw error;
-    }
-    const out: TurnRecord[] = [];
-    const lines = text.split("\n");
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (!line.trim()) continue;
-      let turn: TurnRecord;
-      try {
-        turn = JSON.parse(line) as TurnRecord;
-      } catch (error) {
-        throw new Error(`Invalid turn history ${this.turnsPath}:${i + 1}`, { cause: error });
+    const h = await this.readTurnHistory();
+    if (h.tail) throw new Error(`${h.tail.message}; inspect readTurnHistory() before explicit repair`);
+    return h.turns;
+  }
+
+  async appendTurn(input: TurnRecord): Promise<void> {
+    const line = JSON.stringify(input);
+    return this.owned(async () => {
+      within(Buffer.byteLength(line), STORE_LIMITS.turnRecord, "turn record");
+      const turn = JSON.parse(line) as TurnRecord;
+      if (turn.sessionId !== undefined && turn.sessionId !== this.sessionId) throw new Error("Wrong session in turn record");
+      await this.requireRefs(turnRefs(turn));
+      await this.appendLog(this.turnsPath, line, STORE_LIMITS.turnsFile, (bytes) => {
+        const { tail } = parseTurns(bytes, this.turnsPath);
+        if (tail) throw new Error(`${tail.message}; repair before appending`);
+      });
+    });
+  }
+
+  /** Save the exact damaged original first. A backup blocks GC/pruning until reviewed and moved offline. */
+  recoverTurnHistoryTail(digest: string): Promise<{ backupPath: string; turns: number }> {
+    return this.owned(async () => {
+      const bytes = await this.turnBytes();
+      const { turns, tail } = parseTurns(bytes, this.turnsPath);
+      if (!tail || tail.digest !== digest) throw new Error("Turn history changed or has no damaged tail");
+      const backupPath = path.join(this.sessionDir, `turns-damaged-${randomUUID()}.bak`);
+      await reserveLog(this.files, bytes.length); // exact backup is also charged to the shared log pool
+      await this.files.create(backupPath, bytes);
+      await this.files.replace(this.turnsPath, bytes.subarray(0, tail.offset));
+      return { backupPath, turns: turns.length };
+    });
+  }
+
+  readJournal(): Promise<RestoreJournal | null> {
+    return this.run(() => metadata(this.files, async () => {
+      const bytes = await optional(() => this.files.read(this.journalPath, STORE_LIMITS.journalFile));
+      if (!bytes) return null;
+      const j = parseJournal(bytes, this.journalPath);
+      writeContext(this.files)?.legacy.set(this.journalPath, sha256(bytes));
+      return j;
+    }));
+  }
+
+  private journalChange<T>(fn: () => Promise<T>): Promise<T> {
+    return this.run(() => workspaceWrite(this.files, () => this.owned(async () => {
+      await this.assertNoForeignFileTransaction();
+      return fn();
+    })));
+  }
+
+  private async saveJournal(input: RestoreJournal, exclusive: boolean): Promise<void> {
+    const line = JSON.stringify(input);
+    return this.journalChange(async () => {
+      const length = Buffer.byteLength(line);
+      within(length, STORE_LIMITS.journalFile, "restore journal");
+      const j = parseJournal(Buffer.from(line), this.journalPath);
+      const prev = await optional(() => this.files.read(this.journalPath, STORE_LIMITS.journalFile));
+      const legacy = writeContext(this.files)!.legacy;
+      if (prev) {
+        if (exclusive) throw new Error(`Unfinished restore journal already exists: ${this.journalPath}`);
+        const old = parseJournal(prev, this.journalPath);
+        const same = old.txId !== undefined ? old.txId === j.txId : old.version === 2 && legacy.get(this.journalPath) === sha256(prev);
+        const ops = (record: RestoreJournal) => record.ops.map(({ abs: _ignored, ...op }) => op);
+        if (!same || old.version !== j.version || j.done < old.done || !isDeepStrictEqual(ops(j), ops(old))) throw new Error("Restore journal transaction mismatch");
+        await reserveSpace(this.stateDir, length, 0); // progress may use reserved space
+        await this.files.replace(this.journalPath, line);
+      } else {
+        if (legacy.has(this.journalPath)) throw new Error("Missing previously observed restore journal");
+        if (exclusive && j.done !== 0) throw new Error("Cannot start a partially completed restore journal");
+        const largest = length + String(j.ops.length).length - String(j.done).length;
+        within(largest, STORE_LIMITS.journalFile, "restore journal progress headroom");
+        // This JSON format rewrites the plan for each acknowledged operation. Refuse an
+        // oversized NEW transaction before its first workspace write, never mid-recovery.
+        within(largest * (j.ops.length - j.done + 1), STORE_LIMITS.journalProgressIO, "restore journal progress I/O");
+        await this.requireRefs(journalRefs(j));
+        await reserveSpace(this.stateDir, 2 * largest, 0); // admission leaves room for an atomic progress replacement
+        await this.files.create(this.journalPath, line); // kernel O_EXCL, including first-write compatibility
       }
-      if (!turn || typeof turn !== "object" || typeof turn.id !== "string" || !Array.isArray(turn.projects)) {
-        throw new Error(`Invalid turn record ${this.turnsPath}:${i + 1}`);
+      legacy.set(this.journalPath, sha256(line));
+    });
+  }
+
+  beginJournal(j: RestoreJournal): Promise<void> { return this.saveJournal(j, true); }
+  writeJournal(j: RestoreJournal): Promise<void> { return this.saveJournal(j, false); }
+
+  clearJournal(txId?: string): Promise<void> {
+    return this.journalChange(async () => {
+      const bytes = await optional(() => this.files.read(this.journalPath, STORE_LIMITS.journalFile));
+      if (!bytes) { if (txId !== undefined) throw new Error("Missing restore journal"); return; }
+      const j = parseJournal(bytes, this.journalPath);
+      const legacy = writeContext(this.files)!.legacy;
+      if (j.txId !== txId || (txId === undefined && (j.version !== 2 || legacy.get(this.journalPath) !== sha256(bytes)))) {
+        throw new Error("Restore journal transaction mismatch");
       }
-      out.push(turn);
-    }
-    return out;
+      await this.files.unlink(this.journalPath);
+      legacy.delete(this.journalPath);
+    });
   }
 
-  async readJournal(): Promise<RestoreJournal | null> {
-    let text: string;
-    try {
-      text = await fs.readFile(this.journalPath, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-      throw error;
-    }
-    const j = JSON.parse(text) as RestoreJournal;
-    if (!j || !Array.isArray(j.ops) || !Number.isInteger(j.done)) throw new Error(`Invalid restore journal: ${this.journalPath}`);
-    return j;
+  appendAction(record: GitActionResult & { project: string; at: string }): Promise<void> {
+    return this.owned(async () => {
+      const line = JSON.stringify(record);
+      within(Buffer.byteLength(line), STORE_LIMITS.actionRecord, "Git action record");
+      await this.appendLog(this.actionsPath, line, STORE_LIMITS.actionsFile, (bytes) => {
+        for (const l of decode(bytes).split("\n")) if (l.trim()) JSON.parse(l);
+      });
+    });
   }
 
-  async writeJournal(j: RestoreJournal): Promise<void> {
-    await atomicWrite(this.journalPath, Buffer.from(JSON.stringify(j), "utf8"));
+  makeRescueDir(): Promise<string> {
+    return this.owned(async () => {
+      const root = path.join(this.sessionDir, "rescue");
+      await this.files.directory(root, true);
+      const dir = path.join(root, `${nowIso().replace(/[:.]/g, "-")}-${randomUUID()}`);
+      await fs.mkdir(dir, { mode: 0o700 });
+      await this.files.syncDir(root);
+      return dir;
+    });
   }
 
-  async clearJournal(): Promise<void> {
-    await fs.rm(this.journalPath, { force: true }).catch(() => undefined);
+  cleanupOldSessions(retain: number): Promise<string[]> {
+    return this.run(() => workspaceWrite(this.files, () => this.owned(() => prune(this.files, this.sessionId, retain))));
   }
 
-  async appendAction(record: GitActionResult & { project: string; at: string }): Promise<void> {
-    await fs.appendFile(this.actionsPath, `${JSON.stringify(record)}\n`, "utf8");
+  private maintenance<T>(fn: () => Promise<T>): Promise<T> {
+    return this.run(async () => {
+      await this.files.directory(this.stateDir, true);
+      return workspaceWrite(this.files, () => metadata(this.files, fn));
+    });
   }
 
-  async makeRescueDir(): Promise<string> {
-    const dir = path.join(this.sessionDir, "rescue", nowIso().replace(/[:.]/g, "-"));
-    await fs.mkdir(dir, { recursive: true });
-    return dir;
+  /** Offline maintenance: construct Store, do NOT call init/openSession. Refuses active,
+   * crashed or unmanaged sessions and corrupt/unreviewed roots; bytes = object bytes freed. */
+  collectGarbage(): Promise<{ removed: number; bytes: number }> {
+    return this.maintenance(async () => { await this.base(); return garbage(this.files); });
   }
-
-  /** 保留最近 retain 个会话目录（含当前），删除其余；返回被删目录 */
-  async cleanupOldSessions(retain: number): Promise<string[]> {
-    const root = path.join(this.stateDir, "sessions");
-    const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => []);
-    const dirs: Array<{ name: string; mtime: number }> = [];
-    for (const e of entries) {
-      if (!e.isDirectory() || e.name === this.sessionId) continue;
-      const p = path.join(root, e.name);
-      // 保留任何未完成恢复的会话；最近使用时间看实际文件，而不只看目录 mtime。
-      if (await exists(path.join(p, "restore-journal.json"))) continue;
-      const stamps = await Promise.all([p, path.join(p, "started-at"), path.join(p, "turns.jsonl"), path.join(p, "git-actions-journal.jsonl")].map((file) => fs.stat(file).catch(() => null)));
-      const mtime = stamps.reduce((latest, stat) => Math.max(latest, stat?.mtimeMs ?? 0), 0);
-      if (mtime > 0) dirs.push({ name: e.name, mtime });
-    }
-    dirs.sort((a, b) => b.mtime - a.mtime);
-    const removed: string[] = [];
-    for (const d of dirs.slice(Math.max(0, retain - 1))) {
-      await fs.rm(path.join(root, d.name), { recursive: true, force: true }).catch(() => undefined);
-      removed.push(d.name);
-    }
-    return removed;
-  }
+  /** Explicitly abandon a crashed session's in-memory refs; never steals a live kernel lease. */
+  recoverSessionLease(): Promise<void> { return this.run(() => metadata(this.files, () => recoverLease(this.files, this.sessionDir))); }
+  /** Finish a detached prune, or cancel its intent without deleting a still-attached session. */
+  resumeCleanup(): Promise<void> { return this.maintenance(() => resumePrune(this.files)); }
 }

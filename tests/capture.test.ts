@@ -53,7 +53,9 @@ test("记录：修改/新建/删除被记录，忽略文件不记录，before �
   assert.equal(p.headMoved, false);
   assert.equal(p.stagingChanged, false);
   assert.equal(turns[0].prompt, "edit");
-  assert.ok(turns[0].userEntryId && turns[0].beforeLeafId && turns[0].finalLeafId);
+  assert.ok(turns[0].userEntryId && turns[0].finalLeafId);
+  assert.equal(turns[0].beforeLeafId, "", "首个真实 user entry 的 parent 是 null 根");
+  assert.equal(turns[0].anchorVersion, 2);
   assert.equal(h.anchors.filter((a) => a.type === "wsfp:turn").length, 1);
   await fs.rm(path.dirname(core), { recursive: true, force: true });
 });

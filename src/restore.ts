@@ -1,42 +1,89 @@
-import { promises as fs } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { constants, promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
 import type { Store } from "./store.ts";
-import type { Conflict, Content, FileChange, FileOp, PlanStep, Project, RestoreJournal, RestoreSummary, Scope, TurnRecord } from "./types.ts";
+import { ROOT_FILES_REL, type Conflict, type Content, type FileChange, type FileOp, type PlanStep, type Project, type RestoreJournal, type RestoreSummary, type Scope, type TurnRecord } from "./types.ts";
 import { getLang, t } from "./i18n.ts";
-import { atomicWrite, mkdirp, readContent, safeJoin, sha256 } from "./util.ts";
+import { safeJoin, sha256 } from "./util.ts";
+import { GitRunner } from "./git.ts";
+import { checkProject, checkRootFile, checkScope } from "./workspace.ts";
 
-/** 分支（根→叶）上所有 entry id */
+const scopeGit = new GitRunner(); // read-only topLevel check; an old Project object is not authority to write a former worktree
+
 export function branchIds(entries: Array<{ id: string }>): Set<string> {
   return new Set(entries.map((e) => e.id));
 }
 
-/** 当前叶子下“已应用”的轮次 */
 export function appliedTurns(turns: TurnRecord[], ids: Set<string>): TurnRecord[] {
-  return turns.filter((t) => ids.has(t.userEntryId)).sort((a, b) => a.seq - b.seq);
+  return turns.filter((t) => ids.has(t.userEntryId) && (t.anchorVersion !== 2 || ids.has(t.finalLeafId))).sort((a, b) => a.seq - b.seq);
 }
 
 export function projectByRel(scope: Scope, rel: string): Project | undefined {
+  if (scope.kind === "none") return undefined;
+  if (rel === ROOT_FILES_REL) {
+    return scope.kind === "repo" && scope.rootFiles?.length ? { root: scope.workspaceRoot, rel, key: "_root_files" } : undefined;
+  }
   return scope.projects.find((p) => p.rel === rel);
 }
 
-export function stepsForTurn(turn: TurnRecord, kind: "undo" | "redo", scope: Scope): PlanStep[] {
+export class RestoreConflictError extends Error {
+  readonly conflicts: Conflict[];
+  constructor(conflicts: Conflict[], pending = false) {
+    super(describeConflicts(conflicts, 10, pending));
+    this.name = "RestoreConflictError";
+    this.conflicts = conflicts;
+  }
+}
+
+type Address = Pick<FileOp, "project" | "path">;
+function conflict(op: Address, reason = t("conflict.unsafe")): RestoreConflictError {
+  return new RestoreConflictError([{ project: op.project, path: op.path, reason }]);
+}
+
+/** Resolve only against today's scope, never against step.project.root or a persisted absolute path. */
+function resolveOpAbs(op: Address, scope: Scope): string {
+  const p = projectByRel(scope, op.project);
+  if (!p || typeof op.path !== "string" || op.path.includes("\\") ||
+      op.path.toLowerCase().split("/").includes(".repo") || /(?:^|\/)(?:\.agents|\.pi|agent)\/state(?:\/|$)/i.test(op.path) ||
+      (p.rel === ROOT_FILES_REL && !scope.rootFiles?.includes(op.path))) throw conflict(op);
+  const abs = safeJoin(p.root, op.path);
+  const root = path.resolve(scope.workspaceRoot);
+  if (!abs || (p.root !== root && !p.root.startsWith(root + path.sep))) throw conflict(op);
+  // An enclosing project/whitelist cannot be used to address a nested Git project.
+  const overlapsNested = (dir: string) => dir.length >= p.root.length && (abs === dir || abs.startsWith(dir + path.sep) || dir.startsWith(abs + path.sep));
+  if (scope.projects.some((q) => q.rel !== ROOT_FILES_REL && q.rel !== p.rel && overlapsNested(q.root)) ||
+      scope.skipped.some((rel) => overlapsNested(path.resolve(root, rel)))) throw conflict(op);
+  return abs;
+}
+
+function turnSteps(turn: TurnRecord, kind: PlanStep["kind"], scope: Scope, protectedOnly: boolean): PlanStep[] {
   const steps: PlanStep[] = [];
   for (const pt of turn.projects) {
     const project = projectByRel(scope, pt.project);
-    if (!project || pt.files.length === 0) continue;
-    steps.push({ turnId: turn.id, seq: turn.seq, kind, project, files: pt.files });
+    const files = protectedOnly ? pt.preTurnDirtyFiles ?? [] : pt.files;
+    if (!project) throw conflict({ project: pt.project, path: files[0]?.path ?? "" });
+    if (pt.unavailablePaths.length) throw new Error(`${t("restore.blobCorrupt")}: ${pt.unavailablePaths[0]}`);
+    for (const f of files) resolveOpAbs({ project: pt.project, path: f.path }, scope);
+    if (files.length) steps.push({ turnId: turn.id, seq: turn.seq, kind, project, files });
   }
   return steps;
 }
 
-/** 从当前叶子到目标叶子需要执行的文件增量。 */
+export function stepsForTurn(turn: TurnRecord, kind: PlanStep["kind"], scope: Scope): PlanStep[] {
+  return turnSteps(turn, kind, scope, false);
+}
+
+export function preTurnDirtySteps(turn: TurnRecord, scope: Scope): PlanStep[] {
+  return turnSteps(turn, "undo", scope, true);
+}
+
 export function buildPlan(turns: TurnRecord[], fromIds: Set<string>, toIds: Set<string>, scope: Scope): PlanStep[] {
   const from = appliedTurns(turns, fromIds);
   const to = appliedTurns(turns, toIds);
   const toSet = new Set(to.map((t) => t.id));
   const fromSet = new Set(from.map((t) => t.id));
-  const undo = from.filter((t) => !toSet.has(t.id)).sort((a, b) => b.seq - a.seq).flatMap((t) => stepsForTurn(t, "undo", scope));
-  const redo = to.filter((t) => !fromSet.has(t.id)).sort((a, b) => a.seq - b.seq).flatMap((t) => stepsForTurn(t, "redo", scope));
+  const undo = from.filter((t) => !toSet.has(t.id)).reverse().flatMap((t) => stepsForTurn(t, "undo", scope));
+  const redo = to.filter((t) => !fromSet.has(t.id)).flatMap((t) => stepsForTurn(t, "redo", scope));
   return [...undo, ...redo];
 }
 
@@ -44,308 +91,293 @@ export function planHasFiles(steps: PlanStep[]): boolean {
   return steps.some((s) => s.files.length > 0);
 }
 
-interface ExpectedState {
-  sha256: string | null;
-  type: "file" | "symlink";
-  mode?: number;
+type State = NonNullable<FileOp["expected"]> | null;
+type Op = FileOp & { expected: State };
+const digest = /^[0-9a-f]{64}$/;
+const fileType = (v: unknown) => v === "file" || v === "symlink";
+const validMode = (v: number | undefined) => v === undefined || (Number.isInteger(v) && v >= 0 && v <= 0o7777);
+function validContent(c: Content): boolean {
+  return c === null || (!!c && typeof c.sha256 === "string" && digest.test(c.sha256) && Number.isSafeInteger(c.size) && c.size >= 0);
+}
+function stateOf(c: Content, type: FileOp["type"], mode?: number): State {
+  if (!validContent(c) || !fileType(type) || !validMode(mode)) throw new Error(t("restore.blobCorrupt"));
+  return c === null ? null : { sha256: c.sha256, type, mode };
+}
+function target(op: FileOp): State { return stateOf(op.write, op.type, op.mode); }
+function same(a: State, b: State): boolean {
+  if (a === null || b === null) return a === b;
+  // Legacy snapshots without POSIX permission bits only describe the ordinary 0644 default.
+  return a.type === b.type && a.sha256 === b.sha256 &&
+    (a.type === "symlink" || process.platform === "win32" || (a.mode ?? 0o644) === (b.mode ?? 0o644));
+}
+function mismatch(cur: State, expected: State): string {
+  return cur && expected && (cur.type !== expected.type || cur.sha256 === expected.sha256)
+    ? t("conflict.typeMode") : cur === null ? t("conflict.deleted") : t("conflict.modified");
 }
 
-interface Op extends FileOp {
-  expected: ExpectedState | null;
-  writeHash: string | null;
+function stepOps(steps: PlanStep[]): Op[] {
+  return steps.flatMap((s) => {
+    if (s.kind !== "undo" && s.kind !== "redo") throw new Error(t("restore.legacyJournal"));
+    const undo = s.kind === "undo";
+    return s.files.map((f) => ({
+      project: s.project.rel, path: f.path, abs: "", write: undo ? f.before : f.after,
+      type: undo ? f.beforeType : f.afterType, mode: undo ? f.modeBefore : f.modeAfter,
+      expected: undo ? stateOf(f.after, f.afterType, f.modeAfter) : stateOf(f.before, f.beforeType, f.modeBefore),
+    }));
+  });
 }
 
-function stateOf(content: Content, type: "file" | "symlink", mode?: number): ExpectedState | null {
-  return content ? { sha256: content.sha256, type, mode } : null;
+function validateOp(op: FileOp): asserts op is Op {
+  if (!op || typeof op.project !== "string" || typeof op.path !== "string" ||
+      !validContent(op.write) || !fileType(op.type) || !validMode(op.mode) ||
+      (op.expected !== null && (!op.expected || typeof op.expected.sha256 !== "string" || !digest.test(op.expected.sha256) ||
+        !fileType(op.expected.type) || !validMode(op.expected.mode)))) throw new Error(t("restore.legacyJournal"));
 }
 
-function writeState(op: FileOp): ExpectedState | null {
-  return stateOf(op.write, op.type, op.mode);
-}
+function missing(e: unknown): boolean { return (e as NodeJS.ErrnoException).code === "ENOENT"; }
 
-function stepOps(step: PlanStep): Op[] {
-  const ops: Op[] = [];
-  for (const f of step.files) {
-    const abs = safeJoin(step.project.root, f.path);
-    const undo = step.kind === "undo";
-    const write = undo ? f.before : f.after;
-    const expectedContent = undo ? f.after : f.before;
-    const expectedType = undo ? f.afterType : f.beforeType;
-    const expectedMode = undo ? f.modeAfter : f.modeBefore;
-    ops.push({
-      project: step.project.rel,
-      path: f.path,
-      abs: abs ?? "",
-      write,
-      type: undo ? f.beforeType : f.afterType,
-      mode: undo ? f.modeBefore : f.modeAfter,
-      expected: stateOf(expectedContent, expectedType, expectedMode),
-      writeHash: write?.sha256 ?? null,
-    });
-  }
-  return ops;
-}
-
-async function currentState(abs: string): Promise<ExpectedState | null> {
-  if (!abs) return null;
-  const c = await readContent(abs);
-  if (c.kind === "absent") return null;
-  if (c.kind === "symlink") return { sha256: sha256(Buffer.from(c.target, "utf8")), type: "symlink" };
-  return { sha256: sha256(c.data), type: "file", mode: c.mode };
-}
-
-function sameState(a: ExpectedState | null, b: ExpectedState | null): boolean {
-  if (!a || !b) return a === b;
-  if (a.sha256 !== b.sha256 || a.type !== b.type) return false;
-  if (process.platform !== "win32" && a.type === "file" && a.mode !== undefined && b.mode !== undefined && a.mode !== b.mode) return false;
-  return true;
-}
-
-function sameStateIgnoringMode(a: ExpectedState | null, b: ExpectedState | null): boolean {
-  if (!a || !b) return a === b;
-  return a.sha256 === b.sha256 && a.type === b.type;
-}
-
-export class RestoreConflictError extends Error {
-  readonly conflicts: Conflict[];
-  constructor(conflicts: Conflict[]) {
-    super(describeConflicts(conflicts));
-    this.name = "RestoreConflictError";
-    this.conflicts = conflicts;
-  }
-}
-
-function resolveOpAbs(op: FileOp, scope: Scope): string | null {
-  const project = projectByRel(scope, op.project);
-  return project ? safeJoin(project.root, op.path) : null;
-}
-
-/** 拒绝任何现存的符号链接祖先；根目录由 workspace 解析时已 realpath。 */
-async function assertSafeParents(root: string, abs: string): Promise<void> {
-  const parent = path.dirname(abs);
-  const rel = path.relative(root, parent);
-  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) throw new Error(t("conflict.unsafe"));
-  const rootStat = await fs.lstat(root);
-  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) throw new Error(t("conflict.unsafe"));
-  let cur = root;
+/** Check the real root too: a project or one of its ancestors may have been replaced since capture. */
+async function safeParents(root: string, abs: string, create = false): Promise<void> {
+  if (await fs.realpath(root) !== root || !(await fs.lstat(root)).isDirectory()) throw new Error(t("conflict.unsafe"));
+  let dir = root;
+  const rel = path.relative(root, path.dirname(abs));
+  if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) throw new Error(t("conflict.unsafe"));
   for (const segment of rel.split(path.sep).filter(Boolean)) {
-    cur = path.join(cur, segment);
+    dir = path.join(dir, segment);
     let st;
-    try {
-      st = await fs.lstat(cur);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") break;
-      throw error;
+    try { st = await fs.lstat(dir); } catch (e) {
+      if (!missing(e)) throw e;
+      if (!create) return;
+      try { await fs.mkdir(dir); await syncDir(path.dirname(dir)); } catch (err) { if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err; }
+      st = await fs.lstat(dir);
     }
-    if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`${t("conflict.unsafe")}: ${cur}`);
+    if (!st.isDirectory() || st.isSymbolicLink()) throw new Error(t("conflict.unsafe"));
+    try { await fs.lstat(path.join(dir, ".git")); } catch (e) { if (missing(e)) continue; throw e; }
+    throw new Error(t("conflict.unsafe")); // never cross a newly embedded worktree
   }
 }
 
-/** 内容、类型、权限全部参与预检和连续轮次链式检查。 */
-export async function checkSteps(steps: PlanStep[], scope: Scope): Promise<Conflict[]> {
-  const groups = new Map<string, Op[]>();
-  for (const s of steps) {
-    for (const op of stepOps(s)) {
-      const key = `${op.project}\x00${op.path}`;
-      const group = groups.get(key);
-      if (group) group.push(op);
-      else groups.set(key, [op]);
-    }
-  }
-  const conflicts: Conflict[] = [];
-  for (const ops of groups.values()) {
-    const first = ops[0];
-    const abs = resolveOpAbs(first, scope);
-    if (!abs) {
-      conflicts.push({ project: first.project, path: first.path, reason: t("conflict.unsafe") });
-      continue;
-    }
-    const cur = await currentState(abs);
-    if (!sameState(cur, first.expected)) {
-      const reason = cur?.type !== first.expected?.type
-        ? t("conflict.typeMode")
-        : cur?.sha256 !== first.expected?.sha256
-          ? cur === null ? t("conflict.deleted") : t("conflict.modified")
-          : t("conflict.typeMode");
-      conflicts.push({ project: first.project, path: first.path, reason });
-      continue;
-    }
-    for (let i = 0; i + 1 < ops.length; i++) {
-      if (!sameState(writeState(ops[i]), ops[i + 1].expected)) {
-        conflicts.push({ project: first.project, path: first.path, reason: t("conflict.chain") });
-        break;
+function stable(a: BigIntStats, b: BigIntStats): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.ctimeNs === b.ctimeNs && a.mtimeNs === b.mtimeNs && a.mode === b.mode;
+}
+
+/** Never interpret a directory, special file, permission error, or an unstable read as absence. */
+async function current(op: Address, scope: Scope): Promise<State> {
+  await checkScope(scope);
+  const abs = resolveOpAbs(op, scope);
+  if (op.project === ROOT_FILES_REL) await checkRootFile(scope, op.path);
+  await safeParents(projectByRel(scope, op.project)!.root, abs);
+  let st;
+  try { st = await fs.lstat(abs, { bigint: true }); } catch (e) { if (missing(e)) return null; throw e; }
+  if (st.nlink !== 1n) throw conflict(op, t("conflict.typeMode")); // snapshots cannot attest a shared inode
+  let value: State;
+  if (st.isSymbolicLink()) {
+    value = { type: "symlink", sha256: sha256(await fs.readlink(abs, { encoding: "buffer" })) };
+  } else if (st.isFile()) {
+    const handle = await fs.open(abs, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    try {
+      if (!stable(st, await handle.stat({ bigint: true }))) throw conflict(op, t("conflict.modified"));
+      const hash = createHash("sha256");
+      const buf = Buffer.allocUnsafe(64 * 1024);
+      let size = 0n;
+      for (;;) {
+        const { bytesRead } = await handle.read(buf, 0, buf.length, null);
+        if (!bytesRead) break;
+        size += BigInt(bytesRead);
+        if (size > st.size) throw conflict(op, t("conflict.modified"));
+        hash.update(buf.subarray(0, bytesRead));
       }
+      if (size !== st.size) throw conflict(op, t("conflict.modified"));
+      value = { type: "file", sha256: hash.digest("hex"), mode: Number(st.mode & 0o7777n) };
+    } finally { await handle.close(); }
+  } else throw conflict(op, t("conflict.typeMode"));
+  if (!stable(st, await fs.lstat(abs, { bigint: true }))) throw conflict(op, t("conflict.modified"));
+  return value;
+}
+
+async function verifiedBlob(store: Store, op: Op): Promise<Buffer> {
+  const ref = op.write!;
+  const data = await store.getBlob(ref);
+  if (sha256(data) !== ref.sha256 || data.length !== ref.size || (op.type === "symlink" && (!data.length || data.includes(0)))) {
+    throw new Error(`${t("restore.blobCorrupt")}: ${op.path}`);
+  }
+  return data;
+}
+
+async function verifyBlobs(store: Store, ops: Op[]): Promise<void> {
+  const checked = new Set<string>();
+  for (const op of ops) {
+    if (!op.write) continue;
+    const key = `${op.type}:${op.write.sha256}:${op.write.size}`;
+    if (!checked.has(key)) { await verifiedBlob(store, op); checked.add(key); }
+  }
+}
+
+/** Validate the complete chain (including the done prefix), then compare one frontier per physical path.
+ * Only op[done] could have landed before a crash without its progress record landing. */
+async function inspect(ops: Op[], scope: Scope, done: number, policy: "strict" | "checkout" | "recovery"): Promise<Conflict[]> {
+  const paths = new Map<string, { op: Op; last: State; frontier: State; first: number }>();
+  const conflicts: Conflict[] = [];
+  for (const [i, op] of ops.entries()) {
+    validateOp(op);
+    const abs = resolveOpAbs(op, scope);
+    const p = paths.get(abs);
+    if (p && (!same(p.last, op.expected) || p.op.project !== op.project)) throw conflict(op, t("conflict.chain"));
+    const next = target(op);
+    paths.set(abs, { op: p?.op ?? op, first: p?.first ?? i, last: next, frontier: i < done ? next : p ? p.frontier : op.expected });
+  }
+  const projects = new Set([...paths.values()].map((p) => p.op.project));
+  for (const rel of projects) if (rel !== ROOT_FILES_REL) await checkProject(scope, projectByRel(scope, rel)!, scopeGit);
+  for (const [abs, p] of paths) {
+    for (let dir = path.dirname(abs); dir !== path.dirname(dir); dir = path.dirname(dir)) {
+      if (paths.has(dir)) throw conflict(p.op, t("conflict.chain"));
     }
+    const cur = await current(p.op, scope);
+    if (same(cur, p.frontier)) continue;
+    if (policy === "checkout" && same(cur, target(p.op))) {
+      // Pin the confirmed historical target as the initial state (not an arbitrary disk observation).
+      // This makes later paths that were already correct recoverable even if another path crashes first.
+      ops[p.first] = { ...p.op, expected: target(p.op) };
+      continue;
+    }
+    if (policy === "recovery" && done < ops.length && resolveOpAbs(ops[done], scope) === abs && same(cur, target(ops[done]))) continue;
+    conflicts.push({ project: p.op.project, path: p.op.path, reason: mismatch(cur, p.frontier) });
   }
   return conflicts;
 }
 
-export function describeConflicts(conflicts: Conflict[], limit = 10): string {
-  const lines = conflicts.slice(0, limit).map((c) => `  ${c.project === "." ? "" : `${c.project}/`}${c.path}：${c.reason}`);
+export async function checkSteps(steps: PlanStep[], scope: Scope): Promise<Conflict[]> {
+  try { return await inspect(stepOps(steps), scope, 0, "strict"); }
+  catch (e) { if (e instanceof RestoreConflictError) return e.conflicts; throw e; }
+}
+
+export function describeConflicts(conflicts: Conflict[], limit = 10, pending = false): string {
+  const lines = conflicts.slice(0, limit).map((c) => `  ${!c.project || c.project === "." ? "" : `${c.project}/`}${c.path}：${c.reason}`);
   if (conflicts.length > limit) lines.push(`  ${t("conflicts.more", { n: conflicts.length - limit })}`);
-  return t("conflicts.header", { n: conflicts.length, lines: lines.join("\n") });
+  return pending ? `${t("recover.pending")}\n${lines.join("\n")}` : t("conflicts.header", { n: conflicts.length, lines: lines.join("\n") });
 }
 
-async function lstatOrNull(abs: string): Promise<import("node:fs").Stats | null> {
-  try {
-    return await fs.lstat(abs);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw error;
-  }
+async function preflight(ops: Op[], scope: Scope, store: Store, done: number, policy: Parameters<typeof inspect>[3]): Promise<void> {
+  const conflicts = await inspect(ops, scope, done, policy);
+  if (conflicts.length) throw new RestoreConflictError(conflicts);
+  await verifyBlobs(store, ops);
 }
 
-async function applyOp(store: Store, op: FileOp, scope: Scope, allowAlreadyWritten = false): Promise<"restored" | "created" | "deleted" | "noop"> {
+/** For compound operations: verify all destinations AND required blobs before the first Git write. */
+export async function preflightSteps(steps: PlanStep[], scope: Scope, store: Store): Promise<void> {
+  if (await store.readJournal()) throw new Error(t("recover.pending"));
+  await preflight(stepOps(steps), scope, store, 0, "strict");
+}
+
+async function syncDir(dir: string): Promise<void> {
+  if (process.platform === "win32") return; // Windows does not support fsync of a directory fd.
+  const handle = await fs.open(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { await handle.sync(); } finally { await handle.close(); }
+}
+
+type Change = "restored" | "created" | "deleted" | "noop";
+async function applyOne(store: Store, op: Op, scope: Scope, mayHaveLanded: boolean): Promise<Change> {
   const abs = resolveOpAbs(op, scope);
-  if (!abs) throw new RestoreConflictError([{ project: op.project, path: op.path, reason: t("conflict.unsafe") }]);
-  const project = projectByRel(scope, op.project)!;
-  await assertSafeParents(project.root, abs);
-  const cur = await currentState(abs);
-  // checkout 等已验证的前序动作可能已经产生目标状态；仅此显式模式允许幂等跳过。
-  if (allowAlreadyWritten && sameStateIgnoringMode(cur, writeState(op))) return "noop";
-  if (!sameState(cur, op.expected ?? null)) {
-    const reason = cur?.type !== op.expected?.type
-      ? t("conflict.typeMode")
-      : cur?.sha256 !== op.expected?.sha256
-        ? cur === null ? t("conflict.deleted") : t("conflict.modified")
-        : t("conflict.typeMode");
-    throw new RestoreConflictError([{ project: op.project, path: op.path, reason }]);
-  }
-
-  if (op.write === null) {
-    const st = await lstatOrNull(abs);
-    if (!st) return "noop";
-    if (st.isDirectory()) throw new Error(`${t("conflict.typeMode")}: ${abs}`);
-    await fs.unlink(abs);
-    return "deleted";
-  }
-
-  const data = await store.getBlob(op.write);
-  if (sha256(data) !== op.write.sha256 || (op.write.size !== undefined && data.length !== op.write.size)) {
-    throw new Error(`${t("restore.blobCorrupt")}: ${op.project}/${op.path}`);
-  }
-  const existing = await lstatOrNull(abs);
-  const created = !existing;
-  if (op.type === "symlink") {
-    if (existing) {
-      if (existing.isDirectory()) throw new Error(`${t("conflict.typeMode")}: ${abs}`);
-      await fs.unlink(abs);
+  const root = projectByRel(scope, op.project)!.root;
+  const dir = path.dirname(abs);
+  const next = target(op);
+  const check = async (): Promise<boolean> => {
+    if (op.project !== ROOT_FILES_REL) await checkProject(scope, projectByRel(scope, op.project)!, scopeGit);
+    const cur = await current(op, scope);
+    if (mayHaveLanded && same(cur, next)) return false;
+    if (!same(cur, op.expected)) throw conflict(op, mismatch(cur, op.expected));
+    return !same(cur, next);
+  };
+  if (!await check()) {
+    // A landed rename/unlink may have been interrupted before its directory fsync.
+    if (mayHaveLanded) {
+      let parent = dir;
+      for (;;) {
+        try { await syncDir(parent); break; }
+        catch (e) { if (!missing(e) || parent === root) throw e; parent = path.dirname(parent); }
+      }
     }
-    await mkdirp(path.dirname(abs));
-    await fs.symlink(data.toString("utf8"), abs);
+    return "noop";
+  }
+  if (!op.write) {
+    await fs.unlink(abs); // check() immediately precedes the destructive operation.
   } else {
-    if (existing?.isDirectory()) throw new Error(`${t("conflict.typeMode")}: ${abs}`);
-    if (existing?.isSymbolicLink()) await fs.unlink(abs);
-    await atomicWrite(abs, data, op.mode);
+    const data = await verifiedBlob(store, op);
+    // All slow blob I/O and staging precedes the last expected-state check. Never unlink a symlink to replace it.
+    await safeParents(root, abs, true);
+    const tmp = path.join(dir, `.wsfp-restore-${randomUUID()}`);
+    let staged = false;
+    try {
+      if (op.type === "symlink") { await fs.symlink(data, tmp); staged = true; }
+      else {
+        const handle = await fs.open(tmp, "wx", 0o600);
+        staged = true;
+        try { await handle.writeFile(data); await handle.chmod(op.mode ?? 0o644); await handle.sync(); }
+        finally { await handle.close(); }
+      }
+      if (!await check()) return "noop";
+      if (op.expected === null) await fs.link(tmp, abs); // atomic no-clobber creation, including links
+      else { await fs.rename(tmp, abs); staged = false; } // atomic same-directory replacement
+    } finally {
+      if (staged) { await safeParents(root, abs); await fs.unlink(tmp); }
+    }
   }
-  return created ? "created" : "restored";
+  await syncDir(dir);
+  if (!same(await current(op, scope), next)) throw conflict(op, t("conflict.modified"));
+  return !op.write ? "deleted" : op.expected === null ? "created" : "restored";
 }
 
-function journalOps(ops: FileOp[]): FileOp[] {
-  // 绝对路径不进入持久化执行依据；恢复时由 scope 重新计算。
-  return ops.map((op) => ({ ...op, abs: "" }));
-}
+function emptySummary(): RestoreSummary { return { restored: 0, created: 0, deleted: 0, modes: 0, conflicts: [], unavailable: [] }; }
 
-async function applyOps(ops: Op[], scope: Scope, store: Store, options: { allowAlreadyWritten?: boolean }): Promise<RestoreSummary> {
-  const persisted = journalOps(ops);
-  const summary: RestoreSummary = { restored: 0, created: 0, deleted: 0, modes: 0, conflicts: [], unavailable: [] };
-  await store.writeJournal({ version: 2, ops: persisted, done: 0 });
-  for (let i = 0; i < ops.length; i++) {
-    const kind = await applyOp(store, ops[i], scope, options.allowAlreadyWritten);
-    await store.writeJournal({ version: 2, ops: persisted, done: i + 1 });
-    if (kind === "restored") summary.restored++;
-    else if (kind === "created") summary.created++;
-    else if (kind === "deleted") summary.deleted++;
+async function execute(store: Store, scope: Scope, j: RestoreJournal, ops: Op[], recovering: boolean): Promise<RestoreSummary> {
+  const summary = emptySummary();
+  const start = j.done;
+  for (let i = start; i < ops.length; i++) {
+    try {
+      const change = await applyOne(store, ops[i], scope, recovering && i === start);
+      if (change !== "noop") summary[change]++;
+    } catch (e) { if (e instanceof RestoreConflictError) throw new RestoreConflictError(e.conflicts, true); throw e; }
+    await store.writeJournal({ ...j, done: i + 1 }); // also durable for an already-landed/no-op step
   }
-  await store.clearJournal();
+  const conflicts = await inspect(ops, scope, ops.length, "strict");
+  if (conflicts.length) throw new RestoreConflictError(conflicts, true);
+  await store.clearJournal(j.txId);
+  if (await store.readJournal()) throw new Error(t("recover.pending"));
   return summary;
 }
 
-/** 全量预检 + 每项执行前重验；异常时保留 journal，调用方必须报告部分完成。 */
 export async function applySteps(steps: PlanStep[], scope: Scope, store: Store, options: { allowAlreadyWritten?: boolean } = {}): Promise<RestoreSummary> {
-  const ops: Op[] = steps.flatMap((s) => stepOps(s));
-  let conflicts = await checkSteps(steps, scope);
-  if (options.allowAlreadyWritten && conflicts.length) {
-    const remaining: Conflict[] = [];
-    for (const conflict of conflicts) {
-      const op = ops.find((candidate) => candidate.project === conflict.project && candidate.path === conflict.path);
-      const abs = op ? resolveOpAbs(op, scope) : null;
-      if (!op || !abs || !sameStateIgnoringMode(await currentState(abs), writeState(op))) remaining.push(conflict);
-    }
-    conflicts = remaining;
-  }
-  if (conflicts.length) throw new RestoreConflictError(conflicts);
-  return applyOps(ops, scope, store, options);
+  return store.withWorkspaceWrite(async () => {
+    if (await store.readJournal()) throw new Error(t("recover.pending"));
+    const ops = stepOps(steps);
+    await preflight(ops, scope, store, 0, options.allowAlreadyWritten ? "checkout" : "strict");
+    if (!ops.length) return emptySummary();
+    const journal: RestoreJournal = { version: 2, txId: randomUUID(), ops, done: 0 };
+    await store.beginJournal(journal);
+    return execute(store, scope, journal, ops, false);
+  });
 }
 
-/** 轮前脏文件不计入本轮变更，但完整 Git 回退必须同时保护和重放。 */
-export function preTurnDirtySteps(turn: TurnRecord, scope: Scope): PlanStep[] {
-  const steps: PlanStep[] = [];
-  for (const pt of turn.projects) {
-    const project = projectByRel(scope, pt.project);
-    const files = pt.preTurnDirtyFiles ?? [];
-    if (project && files.length) steps.push({ turnId: turn.id, seq: turn.seq, kind: "undo", project, files });
-  }
-  return steps;
+/** Only the recorded source or exact historical destination (including mode) is admissible after Git. */
+export function applyPreTurnDirtySteps(steps: PlanStep[], scope: Scope, store: Store): Promise<RestoreSummary> {
+  return applySteps(steps, scope, store, { allowAlreadyWritten: true });
 }
 
-/**
- * checkout 后当前内容已经由 Git 动作改变，因此这里固定“动作完成时”的状态为执行条件，
- * 再把轮前快照写回。开始本函数后任何外部修改都会被逐项 expected 检查拒绝。
- */
-export async function applyPreTurnDirtySteps(steps: PlanStep[], scope: Scope, store: Store): Promise<RestoreSummary> {
-  const ops: Op[] = [];
-  for (const op of steps.flatMap((s) => stepOps(s))) {
-    const abs = resolveOpAbs(op, scope);
-    ops.push({ ...op, abs: abs ?? "", expected: abs ? await currentState(abs) : null });
-  }
-  // expected 已固定为 checkout 后的实际状态；内容和类型相同但 mode 不同仍必须恢复权限。
-  return applyOps(ops, scope, store, { allowAlreadyWritten: false });
+export async function recoverJournal(store: Store, scope: Scope): Promise<RestoreSummary | null> {
+  return store.withWorkspaceWrite(async () => {
+    const j = await store.readJournal();
+    if (!j) return null;
+    if (j.version !== 2 || !Array.isArray(j.ops) || !Number.isSafeInteger(j.done) || j.done < 0 || j.done > j.ops.length ||
+        (j.txId !== undefined && (typeof j.txId !== "string" || !j.txId))) throw new Error(t("restore.legacyJournal"));
+    const ops = j.ops.map((op) => { validateOp(op); return { ...op, abs: "" }; });
+    await preflight(ops, scope, store, j.done, "recovery");
+    // A v2 journal without txId is safe only while this workspace lease stays held (no release/re-begin gap).
+    return execute(store, scope, { ...j, ops }, ops, true);
+  });
 }
 
 export function describeSummary(s: RestoreSummary): string {
   return [t("summary.restored", { n: s.restored }), t("summary.created", { n: s.created }), t("summary.deleted", { n: s.deleted })].join(getLang() === "en" ? ", " : "，");
-}
-
-/** 显式恢复入口使用：重新绑定 scope、预检全部剩余项，并兼容“写入完成但 journal 未更新”的崩溃点。 */
-export async function recoverJournal(store: Store, scope: Scope): Promise<RestoreSummary | null> {
-  const journal = await store.readJournal();
-  if (!journal) return null;
-  if (journal.version !== 2) throw new Error(t("restore.legacyJournal"));
-  const ops = journal.ops.map((op) => ({ ...op, abs: resolveOpAbs(op, scope) ?? "" }));
-  // 回写时也清除旧绝对路径，避免其它版本或人工操作误用。
-  journal.ops = journalOps(ops);
-
-  const conflicts: Conflict[] = [];
-  for (let i = journal.done; i < ops.length; i++) {
-    const op = ops[i];
-    const abs = resolveOpAbs(op, scope);
-    if (!abs) {
-      conflicts.push({ project: op.project, path: op.path, reason: t("conflict.unsafe") });
-      continue;
-    }
-    const cur = await currentState(abs);
-    if (sameState(cur, writeState(op))) continue; // 崩溃前已经写完，只需推进 journal
-    if (!sameState(cur, op.expected ?? null)) conflicts.push({ project: op.project, path: op.path, reason: t("conflict.modified") });
-  }
-  if (conflicts.length) throw new RestoreConflictError(conflicts);
-
-  const summary: RestoreSummary = { restored: 0, created: 0, deleted: 0, modes: 0, conflicts: [], unavailable: [] };
-  for (; journal.done < journal.ops.length; journal.done++) {
-    const op = ops[journal.done];
-    const cur = await currentState(resolveOpAbs(op, scope)!);
-    if (sameState(cur, writeState(op))) {
-      await store.writeJournal(journal);
-      continue;
-    }
-    const kind = await applyOp(store, op, scope);
-    await store.writeJournal(journal);
-    if (kind === "restored") summary.restored++;
-    else if (kind === "created") summary.created++;
-    else if (kind === "deleted") summary.deleted++;
-  }
-  await store.clearJournal();
-  return summary;
 }
 
 export function summarizeFileChanges(files: FileChange[]): string {

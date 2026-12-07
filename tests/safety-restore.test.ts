@@ -16,14 +16,10 @@ test("applySteps 在内部预检后、首个写入前发现用户修改仍拒绝
     const st = h.state()!;
     const steps = stepsForTurn(st.turns[0], "undo", st.scope!);
     const store = st.store!;
-    const original = store.writeJournal.bind(store);
-    let injected = false;
-    store.writeJournal = async (journal) => {
+    const original = store.beginJournal.bind(store);
+    store.beginJournal = async (journal) => {
       await original(journal);
-      if (!injected) {
-        injected = true;
-        await write(root, "a.c", "user after preflight\n");
-      }
+      await write(root, "a.c", "user after preflight\n");
     };
     await assert.rejects(applySteps(steps, st.scope!, store), /当前内容与记录不一致/);
     assert.equal(await fs.readFile(path.join(root, "a.c"), "utf8"), "user after preflight\n");
@@ -41,8 +37,8 @@ test("journal 遇到崩溃后的用户修改：拒绝续做且保留现场", asy
     const store = st.store!;
     await write(root, "a.c", "user after crash\n");
     const before = await store.putBlob(Buffer.from("before\n"));
-    await store.writeJournal({
-      version: 2,
+    await store.beginJournal({
+      version: 2, txId: "user-edit-test",
       ops: [{
         project: ".",
         path: "a.c",
@@ -73,8 +69,8 @@ test("journal 重绑定 scope 后拒绝符号链接父目录，不写到项目�
     await fs.writeFile(outsideTarget, "outside user\n");
     await fs.symlink(outside, path.join(root, "linked-dir"));
     const ref = await store.putBlob(Buffer.from("history\n"));
-    await store.writeJournal({
-      version: 2,
+    await store.beginJournal({
+      version: 2, txId: "scope-test",
       ops: [{
         project: ".",
         path: "linked-dir/victim.txt",

@@ -6,8 +6,8 @@ import { makePlainGit, write } from "./helpers/fixture.ts";
 import { createHarness, type Harness } from "./helpers/harness.ts";
 
 async function begin(h: Harness, text: string, mutate?: () => Promise<void>) {
-  h.addUser(text);
   await h.fire("before_agent_start", { type: "before_agent_start", messageType: "user", prompt: text, images: [] });
+  h.addUser(text);
   await h.fire("tool_call", { type: "tool_call", toolName: "bash" });
   if (mutate) await mutate();
   h.addAssistant();
@@ -37,8 +37,8 @@ test("agent_settled 与 shutdown 都等待最后一轮持久化", async () => {
     assert.equal(shutdownDone, false);
     release();
     await Promise.all([settled, shutdown]);
-    assert.equal(h.state()!.turns.length, 1);
-    assert.equal((await h.state()!.store!.loadTurns()).length, 1);
+    assert.equal(h.state(), undefined);
+    assert.equal((await store.loadTurns()).length, 1);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
@@ -62,7 +62,6 @@ test("快速第二轮会等待第一轮结算，finalLeaf 不串轮", async () =
     };
     const firstSettled = h.fire("agent_settled", { type: "agent_settled", aborted: false });
     await waiting;
-    const secondUser = h.addUser("two");
     let secondBegan = false;
     const secondStarted = h.fire("before_agent_start", { type: "before_agent_start", messageType: "user", prompt: "two", images: [] }).then((result) => {
       secondBegan = true;
@@ -72,6 +71,7 @@ test("快速第二轮会等待第一轮结算，finalLeaf 不串轮", async () =
     assert.equal(secondBegan, false, "第二轮必须等第一轮完成");
     release();
     await Promise.all([firstSettled, secondStarted]);
+    const secondUser = h.addUser("two");
     await h.fire("tool_call", { type: "tool_call", toolName: "bash" });
     await write(root, "a.c", "v2\n");
     h.addAssistant();
@@ -88,8 +88,8 @@ test("skill/template 展开后的 before_agent_start 正常捕获", async () => 
   const { root } = await makePlainGit();
   try {
     const h = await createHarness({ cwd: root });
-    h.addUser("/skill:demo");
     await h.fire("before_agent_start", { type: "before_agent_start", messageType: "user", prompt: "expanded skill prompt", images: [] });
+    h.addUser("/skill:demo");
     await h.fire("tool_call", { type: "tool_call", toolName: "bash" });
     await write(root, "a.c", "from skill\n");
     h.addAssistant();
@@ -102,7 +102,7 @@ test("skill/template 展开后的 before_agent_start 正常捕获", async () => 
   }
 });
 
-test("RPC 无参数 /undo 默认文件+对话，不弹选择", async () => {
+test("RPC 无参数 /undo 默认仅文件，不导航", async () => {
   const { root } = await makePlainGit();
   try {
     const h = await createHarness({ cwd: root, hasUI: true });
@@ -115,8 +115,8 @@ test("RPC 无参数 /undo 默认文件+对话，不弹选择", async () => {
     await h.command("undo");
     assert.equal(selectCalls, 0);
     assert.equal(await fs.readFile(path.join(root, "a.c"), "utf8"), "int a;\n");
-    assert.equal(h.branch(h.leafId).some((e) => e.id === turn.userEntryId), false);
-    assert.equal(h.editorText, "rpc edit");
+    assert.equal(h.branch(h.leafId).some((e) => e.id === turn.userEntryId), true);
+    assert.equal(h.editorText, undefined);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
@@ -137,34 +137,33 @@ test("运行途中 off：当前未结算轮次不落盘", async () => {
   }
 });
 
-test("导航 cancelled：文件部分完成只登记 files redo，不伪装完整 undo", async () => {
+test("导航取消：文件不变，不登记 redo", async () => {
   const { root } = await makePlainGit();
   try {
-    const h = await createHarness({ cwd: root });
+    const h = await createHarness({ cwd: root, settings: { treeRestore: true } });
     await h.runTurn("edit", () => write(root, "a.c", "changed\n"));
     const turn = h.state()!.turns[0];
     h.ctx.navigateTree = async () => ({ cancelled: true });
-    await h.command("undo");
-    assert.equal(await fs.readFile(path.join(root, "a.c"), "utf8"), "int a;\n");
+    await h.command("undo", "--with-conversation");
+    assert.equal(await fs.readFile(path.join(root, "a.c"), "utf8"), "changed\n");
     assert.equal(h.branch(h.leafId).some((e) => e.id === turn.userEntryId), true);
-    assert.equal(h.state()!.redo.length, 1);
-    assert.equal(h.state()!.redo[0].mode, "files");
+    assert.equal(h.state()!.redo.length, 0);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
 });
 
-test("redo 对话取消：文件已完成时仅保留 conv 重试项", async () => {
+test("redo 对话取消：文件不变，保留重试项", async () => {
   const { root } = await makePlainGit();
   try {
-    const h = await createHarness({ cwd: root });
+    const h = await createHarness({ cwd: root, settings: { treeRestore: true } });
     await h.runTurn("edit", () => write(root, "a.c", "changed\n"));
-    await h.command("undo");
+    await h.command("undo", "--with-conversation");
     h.ctx.navigateTree = async () => ({ cancelled: true });
     await h.command("redo");
-    assert.equal(await fs.readFile(path.join(root, "a.c"), "utf8"), "changed\n");
+    assert.equal(await fs.readFile(path.join(root, "a.c"), "utf8"), "int a;\n");
     assert.equal(h.state()!.redo.length, 1);
-    assert.equal(h.state()!.redo[0].mode, "conv");
+    assert.equal(h.state()!.redo[0].mode, "files+conv");
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

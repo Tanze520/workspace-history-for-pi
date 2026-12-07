@@ -56,6 +56,29 @@ test("开关优先级：config.json > settings.json > 默认 on", async () => {
   await fs.rm(dir, { recursive: true, force: true });
 });
 
+test("new .agents directory does not split an existing workspace write lock", async () => {
+  const dir = await tmpDir("wsfp-single-state");
+  try {
+    const orig = await resolveStorage(dir, ".pi", {trusted:true}); await ensureStateDir(orig.stateDir);
+    await fs.mkdir(path.join(dir, ".agents"), {mode:0o700});
+    assert.equal((await resolveStorage(dir,".pi",{trusted:true})).stateDir, orig.stateDir);
+    await fs.mkdir(path.join(dir,".agents","state",STATE_DIR_NAME),{recursive:true,mode:0o700});
+    await assert.rejects(resolveStorage(dir,".pi",{trusted:true}),/Two workspace history/);
+  } finally {await fs.rm(dir,{recursive:true,force:true});}
+});
+
+test("destructive modes need trusted opt-in and budgets are finite", async () => {
+  const dir = await tmpDir("wsfp-policy");
+  try {
+    await write(dir, ".pi/settings.json", JSON.stringify({workspaceHistoryForPi:{treeRestore:true,gitActions:true,rootFiles:["build_f136.sh"],maxConcurrency:9999,maxFileBytes:2**40,turnTimeoutMs:-1}}));
+    const trusted=(await resolveStorage(dir,".pi",{trusted:true})).settings;
+    const untrusted=(await resolveStorage(dir,".pi",{trusted:false})).settings;
+    assert.equal(trusted.treeRestore,true);assert.deepEqual(trusted.rootFiles,["build_f136.sh"]);
+    assert.ok(trusted.maxFileBytes<=128*2**20 && trusted.maxConcurrency<=16 && trusted.turnTimeoutMs>0);
+    assert.equal(untrusted.treeRestore,false);assert.equal(untrusted.gitActions,false);assert.deepEqual(untrusted.rootFiles,[]);
+  } finally { await fs.rm(dir,{recursive:true,force:true}); }
+});
+
 test("safeJoin 拒绝越界与 .git 路径", () => {
   assert.equal(safeJoin("/r", "a/b.c"), "/r/a/b.c");
   assert.equal(safeJoin("/r", "../x"), null);

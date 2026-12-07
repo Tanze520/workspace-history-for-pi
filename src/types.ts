@@ -70,6 +70,8 @@ export interface TurnRecord {
   projects: ProjectTurn[];
   /** custom message 启动的 run 只允许文件恢复，不回退对话；旧记录缺省为 true */
   canUndoConversation?: boolean;
+  /** 2 means that the trigger entry was bound after it was actually appended by pi. */
+  anchorVersion?: 2;
 }
 
 export function projectTurnHasGitChanges(pt: ProjectTurn): boolean {
@@ -77,7 +79,7 @@ export function projectTurnHasGitChanges(pt: ProjectTurn): boolean {
 }
 
 export function turnHasChanges(t: TurnRecord): boolean {
-  return t.projects.some((pt) => pt.files.length > 0 || projectTurnHasGitChanges(pt) || pt.stashChanged || pt.inProgressAfter.length > 0);
+  return t.projects.some((pt) => pt.files.length > 0 || projectTurnHasGitChanges(pt));
 }
 
 export interface Project {
@@ -88,7 +90,11 @@ export interface Project {
   key: string;
 }
 
+/** Non-empty project rels are Git repositories; the empty rel can only address allowlisted files. */
+export const ROOT_FILES_REL = "";
+
 export interface Scope {
+  rootFiles?: string[];
   kind: "repo" | "git" | "none";
   workspaceRoot: string;
   projects: Project[];
@@ -99,6 +105,15 @@ export interface Scope {
 export interface Settings {
   enabled: boolean;
   gitActions: boolean;
+  /** Explicit operator assertion: no other extension restores files on tree navigation. */
+  treeRestore: boolean;
+  rootFiles: string[];
+  maxFileBytes: number;
+  maxTurnBytes: number;
+  maxPathsPerTurn: number;
+  turnTimeoutMs: number;
+  maxGitOutputBytes: number;
+  maxStoreBytes: number;
   untrackedFiles: "all" | "normal";
   gitTimeoutMs: number;
   retainSessions: number;
@@ -121,6 +136,8 @@ export type UndoMode = "files+conv" | "conv" | "files" | "files+conv+git";
 export interface RedoItem {
   turnId: string;
   mode: UndoMode;
+  /** Semantic precondition: last non-wsfp entry at undo time, null for root. */
+  originLeaf?: string | null;
 }
 
 export interface PlanStep {
@@ -160,6 +177,7 @@ export interface FileOp {
 }
 
 export interface RestoreJournal {
+  txId?: string;
   /** 当前安全格式为 2；旧格式只允许提示，不允许自动执行 */
   version?: 2;
   ops: FileOp[];

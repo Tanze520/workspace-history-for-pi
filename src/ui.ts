@@ -1,15 +1,39 @@
 import { t } from "./i18n.ts";
-import { truncateWidth, wrapPlain } from "./util.ts";
+import { previewText, terminalText } from "./viewer-text.ts";
 
 export const STATUS_KEY = "workspace-history-for-pi";
 
+export interface ViewerWidths {
+  visibleWidth(text: string): number;
+  truncateToWidth(text: string, width: number, ellipsis?: string): string;
+  wrapTextWithAnsi(text: string, width: number): string[];
+}
+
+type Color = "accent" | "muted" | "dim" | "success" | "error";
+interface ViewerTheme {
+  fg?(color: Color, text: string): string;
+  bold?(text: string): string;
+}
+interface ViewerTui {
+  terminal?: { rows: number };
+  requestRender?(): void;
+}
+interface ViewerKeys {
+  matches?(data: string, action: "tui.select.cancel" | "tui.select.confirm"): boolean;
+}
+export interface ViewerComponent {
+  render(width: number): string[];
+  handleInput(data: string): void;
+  invalidate(): void;
+}
+
 export interface UILike {
-  notify(message: string, type?: string): void;
+  notify(message: string, type?: "info" | "warning" | "error"): void;
   setStatus(key: string, text: string | undefined): void;
   select(title: string, options: string[], opts?: { signal?: AbortSignal }): Promise<string | undefined>;
   confirm(title: string, message: string): Promise<boolean>;
   setEditorText?(text: string): void;
-  custom<T>(factory: (tui: unknown, theme: unknown, keybindings: unknown, done: (value: T) => void) => unknown, opts?: unknown): Promise<T | undefined>;
+  custom<T>(factory: (tui: ViewerTui, theme: ViewerTheme, keybindings: ViewerKeys, done: (value: T) => void) => ViewerComponent): Promise<T | undefined>;
 }
 
 export interface CtxLike {
@@ -24,20 +48,24 @@ export function hasUI(ctx: CtxLike): boolean {
   return ctx.mode === "tui";
 }
 
-/** 有 UI 时弹出选择；无 UI 或取消返回 undefined */
+/** Return the original option, never a sanitized look-alike or an unknown host response. */
 export async function selectChoice(ctx: CtxLike, title: string, options: string[]): Promise<string | undefined> {
   if (!hasUI(ctx)) return undefined;
   try {
-    return await ctx.ui.select(title, options);
+    const labels = options.map((option) => terminalText(option));
+    const picked = await ctx.ui.select(terminalText(title), labels);
+    if (picked === undefined) return undefined;
+    const index = labels.indexOf(picked);
+    return index !== -1 && index === labels.lastIndexOf(picked) ? options[index] : undefined;
   } catch {
     return undefined;
   }
 }
 
 export async function confirmAction(ctx: CtxLike, title: string, message: string): Promise<boolean> {
-  if (!hasUI(ctx)) return true;
+  if (!hasUI(ctx)) return false;
   try {
-    return await ctx.ui.confirm(title, message);
+    return (await ctx.ui.confirm(terminalText(title), terminalText(message, true))) === true;
   } catch {
     return false;
   }
@@ -45,7 +73,7 @@ export async function confirmAction(ctx: CtxLike, title: string, message: string
 
 export function notify(ctx: CtxLike, message: string, type: "info" | "warning" | "error" = "info"): void {
   try {
-    ctx.ui.notify(message, type);
+    ctx.ui.notify(terminalText(message, true), type);
   } catch {
     // 非 TUI 宿主可能不实现 notify
   }
@@ -54,9 +82,9 @@ export function notify(ctx: CtxLike, message: string, type: "info" | "warning" |
 export function setStatus(ctx: CtxLike, text: string | undefined): void {
   if (!hasUI(ctx)) return;
   try {
-    ctx.ui.setStatus(STATUS_KEY, text);
+    ctx.ui.setStatus(STATUS_KEY, text === undefined ? undefined : terminalText(text));
   } catch {
-    // ignore
+    // 非 TUI 宿主可能不实现 setStatus
   }
 }
 
@@ -83,78 +111,148 @@ export function undoLabels(): Record<UndoOptionId, string> {
   };
 }
 
-const KEYS = {
-  up: "\x1b[A",
-  down: "\x1b[B",
-  pageUp: "\x1b[5~",
-  pageDown: "\x1b[6~",
-  home: "\x1b[H",
-  end: "\x1b[F",
-  enter: "\r",
-  escape: "\x1b",
+const plainAscii = (text: string): string => text.replace(/[^\x20-\x7e]/gu, "?");
+// Used only when the host primitives aren't available. Inputs to these three methods are printable ASCII.
+const asciiWidths: ViewerWidths = {
+  visibleWidth: (s) => s.length,
+  truncateToWidth: (s, w) => s.slice(0, w),
+  wrapTextWithAnsi(s, w) {
+    const rows: string[] = [];
+    for (let i = 0; i < s.length; i += w) rows.push(s.slice(i, i + w));
+    return rows.length ? rows : [""];
+  },
 };
 
-/** 滚动查看器：先按可视宽度折行（CJK 占 2 列），再按前缀着色 */
-export async function showPatch(ctx: CtxLike, title: string, subtitle: string, lines: string[]): Promise<void> {
-  if (ctx.mode !== "tui") return;
+async function hostWidths(): Promise<ViewerWidths> {
+  // pi's extension loader resolves this alias; importing ui.ts alone needs no peer dependencies.
   try {
-    await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
-      const th = theme as {
-        fg(color: string, s: string): string;
-        bold(s: string): string;
-      };
-      const kb = keybindings as { matches(data: string, action: string): boolean };
-      const term = tui as { terminal: { rows: number }; requestRender(): void };
-      const styleLine = (line: string): string => {
-        if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git") || line.startsWith("index ")) return th.fg("muted", line);
-        if (line.startsWith("+")) return th.fg("success", line);
-        if (line.startsWith("-")) return th.fg("error", line);
-        if (line.startsWith("@@")) return th.fg("accent", line);
-        return line;
-      };
-      let rows: string[] = lines;
-      let rowsWidth = -1;
-      let offset = 0;
-      const pageSize = () => Math.max(5, term.terminal.rows - 6);
-      const scrollTo = (next: number) => {
-        offset = Math.max(0, Math.min(next, Math.max(0, rows.length - pageSize())));
-        term.requestRender();
-      };
-      const build = (width: number) => {
-        if (rowsWidth !== width) {
-          rows = lines.flatMap((line) => wrapPlain(line, Math.max(1, width - 1)));
-          rowsWidth = width;
-          offset = Math.max(0, Math.min(offset, Math.max(0, rows.length - pageSize())));
-        }
-      };
-      return {
-        render(width: number): string[] {
-          build(width);
-          const page = pageSize();
-          const shown = Math.min(rows.length, offset + page);
-          // 先按可视宽度截断纯文本，再着色（ANSI 序列不占宽度）
-          const half = Math.max(8, Math.floor((width - 4) / 2));
-          return [
-            th.fg("accent", "─".repeat(width)),
-            truncateWidth(` ${th.bold(truncateWidth(title, half))}  ${th.fg("muted", truncateWidth(subtitle, half))}`, width + 64),
-            ...rows.slice(offset, offset + page).map((line) => styleLine(truncateWidth(` ${line}`, width))),
-            th.fg("dim", truncateWidth(` ${t("viewer.help", { shown, total: rows.length })}`, width)),
-            th.fg("accent", "─".repeat(width)),
-          ];
-        },
-        handleInput(data: string): void {
-          if (kb.matches(data, "tui.select.cancel") || data === KEYS.escape || data === "q" || kb.matches(data, "tui.select.confirm") || data === KEYS.enter) done();
-          else if (data === KEYS.up || data === "k") scrollTo(offset - 1);
-          else if (data === KEYS.down || data === "j") scrollTo(offset + 1);
-          else if (data === KEYS.pageUp || data === "b") scrollTo(offset - pageSize());
-          else if (data === KEYS.pageDown || data === " ") scrollTo(offset + pageSize());
-          else if (data === KEYS.home || data === "g") scrollTo(0);
-          else if (data === KEYS.end || data === "G") scrollTo(rows.length);
-        },
-        invalidate(): void {},
-      };
-    });
+    const host = await import("@earendil-works/pi-tui");
+    if (typeof host.visibleWidth === "function" && typeof host.truncateToWidth === "function" && typeof host.wrapTextWithAnsi === "function") return host;
   } catch {
-    // 宿主不支持 custom UI
+    // Standalone Node, or an older host: don't estimate the widths of Unicode or styled strings.
+  }
+  return asciiWidths;
+}
+
+function lineColor(line: string): Color | undefined {
+  if (/^(\+\+\+ |--- |diff --git |index )/.test(line)) return "muted";
+  if (line.startsWith("+")) return "success";
+  if (line.startsWith("-")) return "error";
+  if (line.startsWith("@@")) return "accent";
+  return undefined;
+}
+
+const SGR = /\x1b\[[\d;:]*m/g;
+const MAX_WRAPPED_ROWS = 8192;
+
+function patchViewer(tui: ViewerTui, theme: ViewerTheme, keys: ViewerKeys, done: () => void,
+  widths: ViewerWidths, title: string, subtitle: string, lines: string[]): ViewerComponent {
+  const plain = (s: string, limit: number): string => {
+    const safe = previewText(s, limit);
+    return widths === asciiWidths ? plainAscii(safe) : safe;
+  };
+  // Only SGR from the active theme may decorate the exact sanitized text. A broken theme
+  // degrades locally, not in a catch around custom() (actual rendering happens later).
+  const paint = (s: string, style?: Color | "bold"): string => {
+    if (!style || widths === asciiWidths) return s;
+    try {
+      const styled = style === "bold" ? theme?.bold?.(s) : theme?.fg?.(style, s);
+      if (typeof styled === "string" && styled.replace(SGR, "") === s.replace(SGR, "")) return styled;
+    } catch { /* unsupported theme hook/token */ }
+    return s;
+  };
+  const fit = (s: string, width: number): string => {
+    const clipped = widths.truncateToWidth(s, width, "");
+    const columns = widths.visibleWidth(clipped);
+    // Do not hand an over-wide row (even from an incompatible width provider) to pi's renderer.
+    const unstyled = clipped.replace(SGR, "");
+    return columns >= 0 && columns <= width && terminalText(unstyled) === unstyled ? clipped : plainAscii(s.replace(SGR, "")).slice(0, width);
+  };
+
+  let rows: { text: string; color?: Color }[] = [];
+  let cachedWidth = -1;
+  let offset = 0;
+  const pageSize = (): number => {
+    try {
+      const height = tui?.terminal?.rows;
+      if (typeof height === "number" && Number.isFinite(height)) return Math.max(1, Math.min(1024, Math.floor(height) - 6));
+    } catch { /* unavailable terminal */ }
+    return 16;
+  };
+  const clamp = (pos: number): number => Math.max(0, Math.min(pos, rows.length - pageSize()));
+  const layout = (width: number): void => {
+    if (cachedWidth === width) return;
+    rows = [];
+    outer: for (const source of lines) {
+      const safe = plain(source, 4096);
+      const color = lineColor(safe);
+      for (const text of widths.wrapTextWithAnsi(safe, width)) {
+        if (rows.length === MAX_WRAPPED_ROWS) {
+          rows[rows.length - 1] = { text: plain(t("diff.truncated", { n: lines.length }), 256), color: "dim" };
+          break outer;
+        }
+        rows.push({ text, color });
+      }
+    }
+    cachedWidth = width;
+  };
+  const matches = (data: string, action: "tui.select.cancel" | "tui.select.confirm"): boolean => {
+    try { return keys?.matches?.(data, action) === true; } catch { return false; }
+  };
+  return {
+    render(available: number): string[] {
+      const width = Number.isFinite(available) ? Math.max(0, Math.min(4096, Math.floor(available))) : 0;
+      if (!width) return [""];
+      try {
+        const indent = width > 2 ? " " : "";
+        layout(width - indent.length);
+        offset = clamp(offset); // height can change without a width change
+        const page = rows.slice(offset, offset + pageSize());
+        const titleWidth = Math.max(1, Math.floor((width - indent.length - 2) / 2));
+        const border = paint((widths === asciiWidths ? "-" : "─").repeat(width), "accent");
+        return [
+          border,
+          indent + paint(fit(plain(title, 1024), titleWidth), "bold") + "  " + paint(plain(subtitle, 1024), "muted"),
+          ...page.map((row) => indent + paint(row.text, row.color)),
+          paint(indent + plain(t("viewer.help", { shown: offset + page.length, total: rows.length }), 256), "dim"),
+          border,
+        ].map((row) => fit(row, width)); // AFTER margins, styling, and header composition; no exceptions.
+      } catch {
+        cachedWidth = -1;
+        return ["Diff preview unavailable".slice(0, width)]; // printable ASCII, even if the width provider threw
+      }
+    },
+    handleInput(data: string): void {
+      if (data === "q" || data === "\x1b" || data === "\r" || matches(data, "tui.select.cancel") || matches(data, "tui.select.confirm")) {
+        done();
+        return;
+      }
+      switch (data) {
+        case "k": case "\x1b[A": offset = clamp(offset - 1); break;
+        case "j": case "\x1b[B": offset = clamp(offset + 1); break;
+        case "b": case "\x1b[5~": offset = clamp(offset - pageSize()); break;
+        case " ": case "\x1b[6~": offset = clamp(offset + pageSize()); break;
+        case "g": case "\x1b[H": offset = 0; break;
+        case "G": case "\x1b[F": offset = clamp(rows.length); break;
+        default: return;
+      }
+      try { tui?.requestRender?.(); } catch { /* host already disposed */ }
+    },
+    invalidate(): void { cachedWidth = -1; },
+  };
+}
+
+export async function showPatch(ctx: CtxLike, title: string, subtitle: string, lines: string[], widths?: ViewerWidths): Promise<void> {
+  if (!hasUI(ctx) || ctx.mode !== "tui") return;
+  const provider = widths ?? await hostWidths();
+  let mounted = false;
+  try {
+    await ctx.ui.custom<void>((tui, theme, keys, done) => {
+      mounted = true;
+      return patchViewer(tui, theme, keys, done, provider, title, subtitle, lines);
+    });
+  } catch (error) {
+    if (mounted) throw error; // Don't turn a host/render failure after mount into a successful open.
+    notify(ctx, t("diff.failed", { msg: previewText(error instanceof Error ? error.message : String(error), 256) }), "warning");
   }
 }

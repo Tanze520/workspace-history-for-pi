@@ -58,7 +58,7 @@ test("两轮同文件：buildPlan 反向链式撤销", async () => {
   const { core, h, store, scope } = await setup();
   await h.runTurn("one", () => write(core, "main.c", "v1\n"));
   await h.runTurn("two", () => write(core, "main.c", "v2\n"));
-  const [t1, t2] = h.state()!.turns;
+  const [t1] = h.state()!.turns;
   const leaf = h.ctx.sessionManager.getLeafId();
   const plan = buildPlan(h.state()!.turns, new Set(h.branch(leaf!).map((e) => e.id)), new Set(h.branch(t1.beforeLeafId).map((e) => e.id)), scope);
   assert.deepEqual(plan.map((s) => [s.kind, s.seq]), [["undo", 2], ["undo", 1]]);
@@ -71,7 +71,8 @@ test("journal 续做：中断后重启可幂等完成", async () => {
   const { core, h, store, scope } = await setup();
   const content = Buffer.from("from journal\n");
   const ref = await store.putBlob(content);
-  await store.writeJournal({ version: 2, ops: [{ project: "app/core", path: "jr.txt", abs: "", write: ref, type: "file", mode: 0o644, expected: null }], done: 0 });
+  // A pre-upgrade v2 journal really has no txId; recovery must not clear and re-begin it.
+  await fs.writeFile(store.journalPath, JSON.stringify({ version: 2, ops: [{ project: "app/core", path: "jr.txt", abs: "", write: ref, type: "file", mode: 0o644, expected: null }], done: 0 }), { mode: 0o600 });
   const summary = await recoverJournal(store, scope);
   assert.equal(summary?.created, 1);
   assert.equal(await fs.readFile(path.join(core, "jr.txt"), "utf8"), "from journal\n");
@@ -111,7 +112,7 @@ test("applySteps 拒绝写入 .git 路径（预检失败且不写）", async () 
           {
             path: ".git/config",
             before: null,
-            after: await store.putBlob(Buffer.from("pwn")),
+            after: await store.putBlob(Buffer.from("fixture")),
             beforeSource: "absent" as const,
             beforeType: "file" as const,
             afterType: "file" as const,
@@ -122,8 +123,7 @@ test("applySteps 拒绝写入 .git 路径（预检失败且不写）", async () 
       },
     ],
   };
-  const steps = stepsForTurn(turn, "undo", scope);
-  assert.equal(steps.length, 1);
-  await assert.rejects(applySteps(steps, scope, store), /路径不安全/);
+  assert.throws(() => stepsForTurn(turn, "undo", scope), /路径不安全/);
+  assert.equal(await store.readJournal(), null);
   assert.equal(await git(core, "rev-parse", "--is-inside-work-tree"), "true\n", "仓库元数据未被触碰");
 });

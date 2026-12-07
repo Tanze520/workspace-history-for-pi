@@ -15,6 +15,8 @@ test("readContent 读取普通文件，ENOENT/ENOTDIR 才表示路径不存在",
     if (content.kind === "file") assert.equal(content.data.toString("utf8"), "content\n");
 
     assert.deepEqual(await readContent(path.join(root, "missing", "child")), { kind: "absent" });
+    await assert.rejects(readContent(root), /Not a regular file/);
+    await assert.rejects(readContent(file, 2), /budget/);
 
     // 用普通文件充当父路径可移植地制造 ENOTDIR，不依赖平台权限语义。
     await write(root, "not-a-directory", "x\n");

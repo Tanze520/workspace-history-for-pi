@@ -36,7 +36,8 @@ test("铁律：源码中不存在会进入模型上下文的 API", async () => {
   // pi.on 只允许出现在 controller.ts（接线层）
   for (const { file, text } of all) {
     if (file.endsWith("controller.ts") || file.endsWith("index.ts")) continue;
-    assert.equal(/\.on\("/.test(text), false, `${file} 不应直接注册事件`);
+    // Stream data/error handlers (in particular stdin EPIPE) are not pi events.
+    assert.equal(/\bpi\s*\.\s*on\s*\(/.test(text), false, `${file} 不应直接注册 pi 事件`);
   }
   // appendEntry 只用 wsfp: 前缀的 custom type
   for (const { file, text } of all) {
@@ -55,8 +56,8 @@ test("铁律：写仓库的 git 子命令只允许出现在 git-actions.ts，且
     if (file.endsWith("git-actions.ts")) continue;
     for (const t of writeTokens) {
       // git.ts 中允许只读查询 `branch -r --contains`；其它 branch 调用仍禁止。
-      if (file.endsWith("git.ts") && t === '["branch"') {
-        assert.equal(text.includes('["branch", "-r", "--contains"'), true, "git.ts 只允许只读 branch -r --contains");
+      if (file === path.join("src", "git.ts") && t === '["branch"') {
+        assert.equal(text.replaceAll('["branch", "-r", "--contains"', '').includes(t), false, "git.ts 只允许只读 branch -r --contains");
         continue;
       }
       assert.equal(text.includes(t), false, `${file} 含有 git 写命令 ${t}`);
@@ -64,7 +65,8 @@ test("铁律：写仓库的 git 子命令只允许出现在 git-actions.ts，且
   }
   const ga = all.find((x) => x.file.endsWith("git-actions.ts"))!.text;
   assert.ok(ga.includes('["reset", "--soft"'));
-  assert.ok(ga.includes('["checkout", "-f"'));
+  assert.ok(ga.includes('["checkout", "--no-overwrite-ignore"'));
+  assert.ok(!ga.includes('["checkout", "-f"'), "恢复不能强制丢弃工作区改动");
   assert.ok(ga.includes('["update-index", "-z", "--index-info"'));
   for (const t of ["[\"commit\"", "[\"stash\"", "[\"push\"", "[\"branch\"", "[\"add\"", "[\"rm\"", "[\"mv\"", "[\"clean\"", "[\"merge\"", "[\"rebase\"", "[\"switch\""]) {
     assert.equal(ga.includes(t), false, `git-actions.ts 不应包含 ${t}`);

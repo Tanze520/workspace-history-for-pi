@@ -20,7 +20,8 @@ export async function tmpDir(prefix: string): Promise<string> {
 
 export async function write(root: string, rel: string, content: string): Promise<void> {
   const abs = path.join(root, rel);
-  await fs.mkdir(path.dirname(abs), { recursive: true });
+  // Private workspace/config ancestors even on developer machines with a group-writable umask.
+  await fs.mkdir(path.dirname(abs), { recursive: true, mode: 0o700 });
   await fs.writeFile(abs, content, "utf8");
 }
 

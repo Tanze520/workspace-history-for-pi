@@ -9,7 +9,7 @@ import { undoLabels } from "../src/ui.ts";
 async function setup(hasUI = false): Promise<{ root: string; core: string; h: H }> {
   const ws = await makeRepoWorkspace(["app/core", "app/tools"]);
   const core = path.join(ws.root, "app/core");
-  const h = await createHarness({ cwd: ws.root, hasUI });
+  const h = await createHarness({ cwd: ws.root, hasUI, settings: { treeRestore: true } });
   assert.ok(h.state()!.ready, h.state()!.reason);
   return { root: ws.root, core, h };
 }
@@ -22,11 +22,11 @@ function lastMessageLeaf(h: H): string {
   return b.at(-1)?.id ?? "";
 }
 
-test("/undo 默认（非 TUI）= 文件 + 对话：叶子移到提示词前，原提示词回填，文件恢复", async () => {
+test("/undo --with-conversation（独占恢复）= 文件 + 对话：叶子移到提示词前，原提示词回填，文件恢复", async () => {
   const { core, h } = await setup();
   await h.runTurn("edit", () => write(core, "main.c", "changed\n"));
   const turn = h.state()!.turns[0];
-  await h.command("undo");
+  await h.command("undo", "--with-conversation");
   assert.equal(lastMessageLeaf(h), turn.beforeLeafId, "对话回退到提示词前（之后只挂了 wsfp:redo 锚点）");
   assert.equal(h.branch(h.leafId).some((e) => e.id === turn.userEntryId), false);
   assert.equal(h.editorText, "edit");
@@ -144,6 +144,7 @@ test("重启后从 turns.jsonl 与锚点恢复历史与 redo 栈", async () => {
   const { root, core, h } = await setup();
   await h.runTurn("edit", () => write(core, "main.c", "changed\n"));
   await h.command("undo", "--files-only");
+  await h.fire("session_shutdown", {});
   const h2 = new Harness({ cwd: root });
   h2.entries.push(...h.entries);
   h2.leafId = h.leafId;

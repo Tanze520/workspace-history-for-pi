@@ -52,6 +52,7 @@ test("/workspace-history lang en：立即切换为英文并写入项目 config.j
   await h.command("undo", "--files-only");
   assert.match(logs(h), /Files restored: 1 restored, 0 created, 0 deleted/);
   // 新会话（同一状态目录）读取 config.json → 英文
+  await h.fire("session_shutdown", {});
   const h2 = new Harness({ cwd: ws.root });
   h2.entries.push(...h.entries);
   h2.leafId = h.leafId;

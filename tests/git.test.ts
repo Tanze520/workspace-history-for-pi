@@ -25,12 +25,52 @@ test("parseStatusPorcelain 解析 v1 -z（含重命名与冲突）", () => {
 });
 
 test("parseIndexEntries 解析 ls-files -s -z", () => {
-  const buf = Buffer.from("100644 2ea9f644ab401c31430ccce783851297da2ccf56 0\ta.c\x00120755 aaa 1\tb.c\x00", "utf8");
+  const buf = Buffer.from("100644 2ea9f644ab401c31430ccce783851297da2ccf56 0\ta.c\x00120000 2ea9f644ab401c31430ccce783851297da2ccf56 1\tb.c\x00", "utf8");
   const e = parseIndexEntries(buf);
   assert.deepEqual(e, [
     { mode: "100644", sha: "2ea9f644ab401c31430ccce783851297da2ccf56", stage: 0, path: "a.c" },
-    { mode: "120755", sha: "aaa", stage: 1, path: "b.c" },
+    { mode: "120000", sha: "2ea9f644ab401c31430ccce783851297da2ccf56", stage: 1, path: "b.c" },
   ]);
+});
+
+test("malformed/truncated Git data is not a clean index/status", () => {
+  assert.throws(() => parseStatusPorcelain(Buffer.from("R  dest\0")), /rename/i);
+  assert.throws(() => parseStatusPorcelain(Buffer.from("?? new")), /truncated/i);
+  assert.throws(() => parseStatusPorcelain(Buffer.from([63, 63, 32, 255, 0])));
+  assert.throws(() => parseIndexEntries(Buffer.from("garbage\0")), /index/i);
+  assert.throws(() => parseIndexEntries(Buffer.from("100644 nope 0\tfile\0")), /index/i);
+});
+
+test("runner enforces combined/per-call output bounds and tolerates early stdin close", async () => {
+  const root = await tmpDir("wsfp-git-io");
+  try {
+    const g = new GitRunner();
+    g.configure(5000, 2, 5);
+    await assert.rejects(g.run(root, ["--version"], { maxBufferBytes: 4096 }), /maxGitOutputBytes/);
+    g.configure(5000, 2);
+    await assert.rejects(g.run(root, ["--version"], { maxBufferBytes: 3 }), /maxBufferBytes/);
+    if (process.platform !== "win32") {
+      await assert.rejects(g.run(root, ["-c", "alias.both=!printf 1234 && printf 5678 >&2", "both"], { maxBufferBytes: 7 }), /maxBufferBytes/);
+    }
+    const early = await g.run(root, ["--definitely-not-an-option"], { input: Buffer.alloc(2 * 1024 * 1024) });
+    assert.notEqual(early.code, 0);
+    assert.equal((await g.run(root, ["--version"])).code, 0);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test("fork cancellation drops queued requests and kills only its own active command", { skip: process.platform === "win32" }, async () => {
+  const root = await tmpDir("wsfp-git-cancel");
+  const g = new GitRunner(5000, 1), owner = new AbortController(), queued = new AbortController();
+  try {
+    const active = g.fork(owner.signal).run(root, ["-c", "alias.wait=!sleep 20", "wait"]);
+    const lost = g.fork(queued.signal).run(root, ["--version"]);
+    const unrelated = g.run(root, ["--version"]); // must eventually get the shared slot
+    queued.abort(new Error("queued only"));
+    await assert.rejects(lost, /queued only/);
+    owner.abort(new Error("running only"));
+    await assert.rejects(active, /running only/);
+    assert.equal((await unrelated).code, 0);
+  } finally { owner.abort(); queued.abort(); await fs.rm(root, { recursive: true, force: true }); }
 });
 
 test("真实仓库：status / index / head 只读查询", async () => {

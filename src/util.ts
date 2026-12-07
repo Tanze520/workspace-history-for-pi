@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { promises as fs } from "node:fs";
+import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import type { Content } from "./types.ts";
@@ -27,7 +27,8 @@ export function isBinary(buf: Buffer): boolean {
 /** 按 NUL 切分（git -z 输出），去掉末尾空段 */
 export function splitNul(buf: Buffer): string[] {
   if (buf.length === 0) return [];
-  const parts = buf.toString("utf8").split("\x00");
+  // A lossy replacement character must never be used as a restore path.
+  const parts = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buf).split("\x00");
   if (parts.length && parts[parts.length - 1] === "") parts.pop();
   return parts;
 }
@@ -59,7 +60,7 @@ export function toPosix(p: string): string {
  */
 export function safeJoin(root: string, rel: string): string | null {
   if (!rel || rel.includes("\x00")) return null;
-  if (path.isAbsolute(rel) || /^[A-Za-z]:[\\/]/.test(rel)) return null;
+  if (path.isAbsolute(rel) || path.win32.isAbsolute(rel) || /^[A-Za-z]:/.test(rel) || rel.includes("\\")) return null;
   const segs = rel.split("/");
   for (const seg of segs) {
     if (seg === "" || seg === "." || seg === "..") return null;
@@ -79,9 +80,21 @@ export async function mkdirp(p: string): Promise<void> {
 export async function atomicWrite(abs: string, data: Buffer, mode?: number): Promise<void> {
   await mkdirp(path.dirname(abs));
   const tmp = path.join(path.dirname(abs), `.${path.basename(abs)}.wsfp-tmp-${process.pid}-${randomBytes(4).toString("hex")}`);
-  await fs.writeFile(tmp, data, { mode: mode === undefined ? 0o644 : mode });
-  if (mode !== undefined) await fs.chmod(tmp, mode);
-  await fs.rename(tmp, abs);
+  const h = await fs.open(tmp, "wx", 0o600);
+  let published = false;
+  try {
+    try {
+      await h.writeFile(data);
+      if (mode !== undefined) await h.chmod(mode);
+      await h.sync();
+    } finally { await h.close(); }
+    await fs.rename(tmp, abs);
+    published = true;
+    if (process.platform !== "win32") {
+      const dir = await fs.open(path.dirname(abs), constants.O_RDONLY);
+      try { await dir.sync(); } finally { await dir.close(); }
+    }
+  } finally { if (!published) await fs.rm(tmp, { force: true }); }
 }
 
 export type ReadContent =
@@ -94,7 +107,7 @@ function isAbsentFsError(error: unknown): boolean {
   return code === "ENOENT" || code === "ENOTDIR";
 }
 
-export async function readContent(abs: string): Promise<ReadContent> {
+export async function readContent(abs: string, maxBytes = 128 * 2 ** 20): Promise<ReadContent> {
   let st;
   try {
     st = await fs.lstat(abs);
@@ -112,15 +125,22 @@ export async function readContent(abs: string): Promise<ReadContent> {
       throw error;
     }
   }
-  // 快照格式只表示普通文件和符号链接；目录由路径隐含，其它特殊文件不采集。
-  if (!st.isFile()) return { kind: "absent" };
+  if (!st.isFile()) throw new Error(`Not a regular file or symlink: ${abs}`);
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || st.size > maxBytes) throw new Error(`File exceeds read budget: ${abs}`);
+  const h = await fs.open(abs, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
-    const data = await fs.readFile(abs);
-    return { kind: "file", data, mode: st.mode & 0o7777 };
-  } catch (error) {
-    if (isAbsentFsError(error)) return { kind: "absent" };
-    throw error;
-  }
+    const start = await h.stat();
+    if (!start.isFile() || start.ino !== st.ino || start.dev !== st.dev || start.size > maxBytes) throw new Error(`File changed or exceeds read budget: ${abs}`);
+    const data = Buffer.allocUnsafe(start.size);
+    for (let pos = 0; pos < data.length;) {
+      const { bytesRead } = await h.read(data, pos, Math.min(256 * 1024, data.length - pos), pos);
+      if (!bytesRead) throw new Error(`File changed while reading: ${abs}`);
+      pos += bytesRead;
+    }
+    const end = await h.stat();
+    if (end.size !== start.size || end.ctimeMs !== start.ctimeMs || end.mtimeMs !== start.mtimeMs) throw new Error(`File changed while reading: ${abs}`);
+    return { kind: "file", data, mode: start.mode & 0o7777 };
+  } finally { await h.close(); }
 }
 
 export function deflate(data: Buffer): Promise<Buffer> {
@@ -131,7 +151,7 @@ export function deflate(data: Buffer): Promise<Buffer> {
 
 export function inflate(data: Buffer): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    zlib.inflate(data, (err, out) => (err ? reject(err) : resolve(out)));
+    zlib.inflate(data, { maxOutputLength: 128 * 2 ** 20 }, (err, out) => (err ? reject(err) : resolve(out)));
   });
 }
 

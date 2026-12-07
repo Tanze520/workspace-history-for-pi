@@ -2,14 +2,22 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { Settings, Storage } from "./types.ts";
 import { detectLang, isLang, type Lang } from "./i18n.ts";
-import { atomicWrite, exists, mkdirp, Mutex } from "./util.ts";
+import { atomicWrite, exists, Mutex, readContent } from "./util.ts";
 
 export const STATE_DIR_NAME = "workspace-history-for-pi";
 export const SETTINGS_KEY = "workspaceHistoryForPi";
 
 export const DEFAULT_SETTINGS: Settings = {
   enabled: true,
-  gitActions: true,
+  gitActions: false,
+  treeRestore: false,
+  rootFiles: [],
+  maxFileBytes: 16 * 1024 * 1024,
+  maxTurnBytes: 64 * 1024 * 1024,
+  maxPathsPerTurn: 4096,
+  turnTimeoutMs: 60000,
+  maxGitOutputBytes: 16 * 1024 * 1024,
+  maxStoreBytes: 512 * 1024 * 1024,
   untrackedFiles: "all",
   gitTimeoutMs: 30000,
   retainSessions: 3,
@@ -23,23 +31,29 @@ function mergeSettings(raw: unknown): Settings {
   const o = raw as Record<string, unknown>;
   if (typeof o.enabled === "boolean") out.enabled = o.enabled;
   if (typeof o.gitActions === "boolean") out.gitActions = o.gitActions;
+  if (typeof o.treeRestore === "boolean") out.treeRestore = o.treeRestore;
+  if (Array.isArray(o.rootFiles) && o.rootFiles.every((s) => typeof s === "string")) out.rootFiles = [...new Set(o.rootFiles as string[])];
+  const limits = { maxFileBytes: 128 * 2**20, maxTurnBytes: 512 * 2**20, maxPathsPerTurn: 100000, turnTimeoutMs: 300000, maxGitOutputBytes: 64 * 2**20, maxStoreBytes: 32 * 2**30 };
+  for (const key of Object.keys(limits) as Array<keyof typeof limits>) {
+    const value = o[key];
+    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) out[key] = Math.min(value, limits[key]);
+  }
   if (o.untrackedFiles === "all" || o.untrackedFiles === "normal") out.untrackedFiles = o.untrackedFiles;
-  if (typeof o.gitTimeoutMs === "number" && o.gitTimeoutMs > 0) out.gitTimeoutMs = o.gitTimeoutMs;
+  if (typeof o.gitTimeoutMs === "number" && Number.isSafeInteger(o.gitTimeoutMs) && o.gitTimeoutMs > 0) out.gitTimeoutMs = Math.min(o.gitTimeoutMs, 300000);
   if (typeof o.retainSessions === "number" && o.retainSessions >= 1) out.retainSessions = Math.floor(o.retainSessions);
-  if (typeof o.maxConcurrency === "number" && o.maxConcurrency >= 1) out.maxConcurrency = Math.floor(o.maxConcurrency);
+  if (typeof o.maxConcurrency === "number" && o.maxConcurrency >= 1) out.maxConcurrency = Math.min(16, Math.floor(o.maxConcurrency));
   if (typeof o.log === "boolean") out.log = o.log;
   if (isLang(o.language)) out.language = o.language;
   return out;
 }
 
 async function readJson(p: string): Promise<Record<string, unknown>> {
-  try {
-    const text = await fs.readFile(p, "utf8");
-    const data = JSON.parse(text);
-    return data && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, unknown>) : {};
-  } catch {
-    return {};
-  }
+  const file = await readContent(p, 1024 * 1024);
+  if (file.kind === "absent") return {};
+  if (file.kind !== "file") throw new Error(`Refusing linked configuration: ${p}`);
+  const data: unknown = JSON.parse(file.data.toString("utf8"));
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error(`Invalid configuration: ${p}`);
+  return data as Record<string, unknown>;
 }
 
 export interface StorageContext {
@@ -58,16 +72,27 @@ export async function resolveStorage(
   configDirName: string,
   ctx: StorageContext,
 ): Promise<Storage> {
+  if (!configDirName || configDirName === "." || configDirName === ".." || path.basename(configDirName) !== configDirName) throw new Error("Invalid config dir");
+  const checkParents = async (dir: string) => {
+    let current = workspaceRoot;
+    for (const part of path.relative(workspaceRoot, dir).split(path.sep).filter(Boolean)) {
+      current = path.join(current, part);
+      try { const st = await fs.lstat(current); if (!st.isDirectory() || st.isSymbolicLink()) throw new Error(`Unsafe state/config directory: ${current}`); }
+      catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") break; throw e; }
+    }
+  };
   const settingsFile = path.join(workspaceRoot, configDirName, "settings.json");
+  if (ctx.trusted) await checkParents(path.dirname(settingsFile));
   const projectSettings = ctx.trusted ? await readJson(settingsFile) : {};
   const settings = mergeSettings(projectSettings[SETTINGS_KEY]);
 
-  let stateDir: string;
-  if (await exists(path.join(workspaceRoot, ".agents"))) {
-    stateDir = path.join(workspaceRoot, ".agents", "state", STATE_DIR_NAME);
-  } else {
-    stateDir = path.join(workspaceRoot, configDirName, "agent", "state", STATE_DIR_NAME);
-  }
+  const agents = path.join(workspaceRoot, ".agents", "state", STATE_DIR_NAME);
+  const fallback = path.join(workspaceRoot, configDirName, "agent", "state", STATE_DIR_NAME);
+  await checkParents(agents); await checkParents(fallback);
+  const [hadAgents, hadFallback] = await Promise.all([exists(agents), exists(fallback)]);
+  if (hadAgents && hadFallback) throw new Error("Two workspace history state directories exist; resolve offline before writing");
+  // Do not split the writer lock/lease namespace just because .agents/ appeared mid-session.
+  const stateDir = hadAgents ? agents : hadFallback ? fallback : await exists(path.join(workspaceRoot, ".agents")) ? agents : fallback;
   return {
     stateDir,
     configPath: path.join(stateDir, "config.json"),
@@ -78,15 +103,17 @@ export async function resolveStorage(
 
 /** 创建存储目录并写入自忽略的 .gitignore（内容 `*`），让项目自己的 git status 看不到它 */
 export async function ensureStateDir(stateDir: string): Promise<void> {
-  await mkdirp(stateDir);
+  await fs.mkdir(stateDir, { recursive: true, mode: 0o700 });
   const gi = path.join(stateDir, ".gitignore");
-  if (!(await exists(gi))) {
-    await fs.writeFile(gi, "*\n", "utf8").catch(() => undefined);
+  try { await fs.writeFile(gi, "*\n", { flag: "wx", mode: 0o600 }); }
+  catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    const existing = await readContent(gi, 1024);
+    if (existing.kind !== "file" || existing.data.toString("utf8").trim() !== "*") throw new Error("State directory is not self-ignored");
   }
 }
 
 async function readConfig(configPath: string): Promise<Record<string, unknown>> {
-  if (!(await exists(configPath))) return {};
   return readJson(configPath);
 }
 

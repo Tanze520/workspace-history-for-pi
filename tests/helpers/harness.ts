@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { Runtime, type PiCtx, type PiLike } from "../../src/controller.ts";
-import { DEFAULT_SETTINGS } from "../../src/config.ts";
+import { DEFAULT_SETTINGS, readLanguageFlag } from "../../src/config.ts";
 import { setLang } from "../../src/i18n.ts";
 import type { RedoItem, Scope, TurnRecord } from "../../src/types.ts";
 import type { Store } from "../../src/store.ts";
@@ -10,7 +10,7 @@ import type { Capture } from "../../src/capture.ts";
 
 export interface HarnessEntry {
   id: string;
-  parentId?: string;
+  parentId?: string | null;
   type: string;
   message?: { role?: string; content?: unknown };
   customType?: string;
@@ -26,6 +26,10 @@ export interface HarnessOptions {
   /** ctx.ui.confirm 依次返回的值；默认 true */
   confirms?: boolean[];
   sessionId?: string;
+  /** Explicit operator policy for tests exercising combined restores. */
+  settings?: Partial<typeof DEFAULT_SETTINGS>;
+  otherCommands?: string[];
+  trusted?: boolean;
 }
 
 export interface LogEntry {
@@ -35,7 +39,7 @@ export interface LogEntry {
 
 export class Harness {
   readonly entries: HarnessEntry[] = [];
-  leafId = "";
+  leafId: string | null = null;
   readonly log: LogEntry[] = [];
   status: string | undefined;
   editorText: string | undefined;
@@ -65,6 +69,7 @@ export class Harness {
       registerCommand(name: string, def: { description: string; handler: (args: string, ctx: PiCtx) => Promise<void> | void }) {
         harness.commands.set(name, def);
       },
+      getCommands: () => [...harness.commands.keys(), ...(opts.otherCommands ?? [])].map((name) => ({ name, sourceInfo: { path: "test-extension" } })),
       appendEntry(customType: string, data: unknown) {
         harness.anchors.push({ type: customType, data });
         harness.addEntry({ type: "custom", customType, data });
@@ -80,18 +85,23 @@ export class Harness {
         getSessionDir: () => sessionDir,
         getBranch: (leafId?: string) => harness.branch(leafId ?? harness.leafId),
         getLeafId: () => harness.leafId,
+        getEntry: (id: string) => harness.entries.find((e) => e.id === id),
         getEntries: () => [...harness.entries],
       },
       waitForIdle: async () => {},
       navigateTree: async (targetId: string) => {
-        const prep = { preparation: { targetId, oldLeafId: harness.leafId }, signal: undefined };
+        const e = harness.entries.find((x) => x.id === targetId);
+        if (!e) throw new Error(`Unknown navigation target: ${targetId}`);
+        const leaf = e.type === "custom_message" || (e.type === "message" && e.message?.role === "user") ? e.parentId ?? null : e.id;
+        if (harness.leafId === targetId && leaf === targetId) return { cancelled: false };
+        const prep = { preparation: { targetId, oldLeafId: harness.leafId }, signal: new AbortController().signal };
         const r = (await harness.fire("session_before_tree", prep)) as { cancel?: boolean } | undefined;
         if (r?.cancel) return { cancelled: true };
-        harness.leafId = targetId;
-        await harness.fire("session_tree", { newLeafId: targetId, oldLeafId: prep.preparation.oldLeafId });
+        harness.leafId = leaf;
+        await harness.fire("session_tree", { newLeafId: leaf, oldLeafId: prep.preparation.oldLeafId });
         return { cancelled: false };
       },
-      isProjectTrusted: () => true,
+      isProjectTrusted: () => opts.trusted !== false,
       ui: {
         notify: (message: string, type = "info") => {
           harness.log.push({ message, type });
@@ -112,12 +122,14 @@ export class Harness {
     } as unknown as PiCtx;
     this.runtime = new Runtime(this.pi, ".pi");
     this.runtime.register();
-    // 与 pi 一致：会话第一个 entry 是根节点（type session），用户消息总有父节点
-    this.addEntry({ type: "session" });
+    // Session headers are not entries in pi's tree. The first trigger has a null parent.
   }
 
   async start(): Promise<void> {
     await this.fire("session_start", { cwd: this.opts.cwd });
+    const st = this.state();
+    if (!st?.storage || (!st.settings.language && !await readLanguageFlag(st.storage.configPath))) setLang("zh");
+    if (this.opts.settings && st?.ready) Object.assign(st.settings, this.opts.settings);
   }
 
   async fire(event: string, ev: unknown): Promise<unknown> {
@@ -143,7 +155,7 @@ export class Harness {
     return this.addEntry({ type: "message", message: { role: "assistant", content: [{ type: "text", text }] } });
   }
 
-  branch(leafId: string): HarnessEntry[] {
+  branch(leafId: string | null): HarnessEntry[] {
     const out: HarnessEntry[] = [];
     let cur = this.entries.find((e) => e.id === leafId);
     while (cur) {
@@ -153,10 +165,11 @@ export class Harness {
     return out;
   }
 
-  /** 模拟一轮 agent：user entry → before_agent_start → tool_call → 改文件 → assistant → agent_settled */
+  /** pi 1.8 dispatches before_agent_start BEFORE appending the trigger. */
   async runTurn(text: string, mutate?: () => Promise<void>): Promise<void> {
-    this.addUser(text);
     await this.fire("before_agent_start", { type: "before_agent_start", messageType: "user", prompt: text, images: [] });
+    this.addUser(text);
+    await this.fire("message_start", { type: "message_start", message: { role: "assistant" } });
     await this.fire("tool_call", { type: "tool_call", toolName: "bash" });
     if (mutate) await mutate();
     this.addAssistant();
@@ -172,7 +185,7 @@ export class Harness {
 
   state() {
     return (this.runtime as unknown as { states: Map<string, unknown> }).states.get(this.opts.sessionId ?? "test-session") as
-      | { turns: TurnRecord[]; redo: RedoItem[]; enabled: boolean; ready: boolean; reason?: string; settings: typeof DEFAULT_SETTINGS; storage?: { stateDir: string }; store?: Store; scope?: Scope; git?: GitRunner | null; capture?: Capture | null }
+      | { turns: TurnRecord[]; redo: RedoItem[]; enabled: boolean; ready: boolean; reason?: string; settings: typeof DEFAULT_SETTINGS; storage?: { stateDir: string; configPath: string }; store?: Store; scope?: Scope; git?: GitRunner | null; capture?: Capture | null }
       | undefined;
   }
 

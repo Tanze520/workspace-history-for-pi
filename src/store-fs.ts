@@ -1,0 +1,199 @@
+import { createHash, randomUUID } from "node:crypto";
+import { constants as F, promises as fs, type Stats } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
+import path from "node:path";
+import { STORE_LIMITS, within } from "./store-limits.ts";
+
+export function errno(e: unknown, code: string): boolean {
+  return (e as NodeJS.ErrnoException | null)?.code === code;
+}
+
+export async function optional<T>(fn: () => Promise<T>): Promise<T | null> {
+  try { return await fn(); } catch (e) { if (errno(e, "ENOENT")) return null; throw e; }
+}
+
+export function inside(root: string, target: string): boolean {
+  const rel = path.relative(root, target);
+  return !!rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+export function sessionName(id: string): void {
+  // One portable component, including on Windows (no ADS, DOS devices or trailing dot).
+  if (!/^[\w-][\w.-]{0,159}$/.test(id) || id.endsWith(".") || /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(id)) {
+    throw new Error(`Invalid session id: ${id}`);
+  }
+}
+
+function owner(st: Stats, file: string): void {
+  if (process.getuid && st.uid !== process.getuid()) throw new Error(`Unsafe state owner: ${file}`);
+}
+
+function regular(st: Stats, file: string): void {
+  if (!st.isFile() || st.nlink !== 1) throw new Error(`Unsafe state file (link or non-regular): ${file}`);
+  owner(st, file);
+}
+
+export const TEMP_NAME = /^\.wsfp-tmp-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+const NOFOLLOW = F.O_NOFOLLOW ?? 0;
+
+/** Only for the private store. Never follow a state link, chmod a hard link, or hide an I/O error. */
+export class StoreFiles {
+  readonly root: string;
+  readonly workspace?: string;
+  constructor(root: string, workspace?: string) {
+    this.root = path.resolve(root);
+    this.workspace = workspace === undefined ? undefined : path.resolve(workspace);
+    if (this.root === path.parse(this.root).root || (this.workspace && !inside(this.workspace, this.root))) {
+      throw new Error(`State directory must be strictly inside workspace: ${this.root}`);
+    }
+  }
+
+  private async checkedDir(dir: string, create: boolean, priv: boolean): Promise<void> {
+    let st = await optional(() => fs.lstat(dir));
+    if (!st && create) {
+      try { await fs.mkdir(dir, { mode: 0o700 }); await this.syncDir(path.dirname(dir)); } catch (e) { if (!errno(e, "EEXIST")) throw e; }
+      st = await fs.lstat(dir);
+    }
+    if (!st) { await fs.lstat(dir); throw new Error(`Missing state directory: ${dir}`); }
+    if (!st.isDirectory()) throw new Error(`Unsafe state directory (link or non-directory): ${dir}`);
+    if (!priv) {
+      // A 0700 state dir is not an anchor when a different user can rename its parent.
+      // Permit the normal sticky, root-owned temp ancestor on POSIX; never chmod ancestors.
+      if (process.getuid && ((st.uid !== 0 && st.uid !== process.getuid()) ||
+          ((st.mode & 0o022) !== 0 && !(st.uid === 0 && (st.mode & 0o1000))))) throw new Error(`Unsafe writable state ancestor: ${dir}`);
+      return;
+    }
+    owner(st, dir);
+    if (process.platform !== "win32" && (st.mode & 0o7777) !== 0o700) {
+      const h = await fs.open(dir, F.O_RDONLY | F.O_DIRECTORY | NOFOLLOW);
+      try {
+        const current = await h.stat();
+        if (current.dev !== st.dev || current.ino !== st.ino) throw new Error(`State directory changed: ${dir}`);
+        await h.chmod(0o700);
+      } finally { await h.close(); }
+    }
+  }
+
+  /** Recheck the canonical workspace anchor and its parents BEFORE taking a named lock. */
+  private async anchor(create: boolean): Promise<void> {
+    let p = path.parse(this.root).root;
+    for (const c of path.relative(p, path.dirname(this.root)).split(path.sep).filter(Boolean)) {
+      p = path.join(p, c);
+      await this.checkedDir(p, create && (!this.workspace || inside(this.workspace, p)), false);
+    }
+  }
+
+  /** Walk before mkdir, not recursive mkdir followed by a realpath check outside the workspace. */
+  async directory(dir: string, create = false): Promise<void> {
+    if (dir !== this.root && !inside(this.root, dir)) throw new Error(`Outside state directory: ${dir}`);
+    await this.anchor(create);
+    await this.checkedDir(this.root, create, true);
+    let p = this.root;
+    for (const c of path.relative(p, dir).split(path.sep).filter(Boolean)) {
+      p = path.join(p, c);
+      await this.checkedDir(p, create, true);
+    }
+    if (await fs.realpath(dir) !== dir) throw new Error(`Unsafe state realpath: ${dir}`);
+  }
+
+  async stat(file: string): Promise<Stats> {
+    await this.directory(path.dirname(file));
+    const st = await fs.lstat(file);
+    regular(st, file);
+    return st;
+  }
+
+  private async handle(file: string, flags: number, create = false): Promise<FileHandle> {
+    await this.directory(path.dirname(file));
+    const prev = create ? null : await fs.lstat(file);
+    if (prev) regular(prev, file);
+    const h = await fs.open(file, flags | NOFOLLOW | (F.O_NONBLOCK ?? 0), 0o600);
+    try {
+      const st = await h.stat();
+      regular(st, file);
+      if (prev && (prev.dev !== st.dev || prev.ino !== st.ino)) throw new Error(`State file changed: ${file}`);
+      if (process.platform !== "win32" && (st.mode & 0o7777) !== 0o600) await h.chmod(0o600);
+      return h;
+    } catch (e) { await h.close(); throw e; }
+  }
+
+  async read(file: string, max: number = STORE_LIMITS.smallMetadata): Promise<Buffer> {
+    const h = await this.handle(file, F.O_RDONLY);
+    try {
+      const before = await h.stat();
+      const size = before.size;
+      within(size, max, file); // no readFile on an oversized or concurrently growing file
+      const data = Buffer.allocUnsafe(size);
+      for (let pos = 0; pos < size;) {
+        const { bytesRead } = await h.read(data, pos, Math.min(size - pos, 256 * 1024), pos);
+        if (!bytesRead) throw new Error(`State file truncated during read: ${file}`);
+        pos += bytesRead;
+      }
+      const after = await h.stat();
+      if (after.size !== size || after.ctimeMs !== before.ctimeMs || after.mtimeMs !== before.mtimeMs) throw new Error(`State file changed during read: ${file}`);
+      return data;
+    } finally { await h.close(); }
+  }
+
+  /** GC and dedup must not allocate another full (possibly large legacy) blob. */
+  async digest(file: string): Promise<string> {
+    const h = await this.handle(file, F.O_RDONLY);
+    try {
+      const before = await h.stat();
+      const hash = createHash("sha256");
+      const buf = Buffer.allocUnsafe(Math.min(before.size, 256 * 1024));
+      for (let pos = 0; pos < before.size;) {
+        const { bytesRead } = await h.read(buf, 0, Math.min(buf.length, before.size - pos), pos);
+        if (!bytesRead) throw new Error(`Truncated object: ${file}`);
+        hash.update(buf.subarray(0, bytesRead));
+        pos += bytesRead;
+      }
+      const after = await h.stat();
+      if (after.size !== before.size || after.ctimeMs !== before.ctimeMs || after.mtimeMs !== before.mtimeMs) throw new Error(`Object changed during read: ${file}`);
+      return hash.digest("hex");
+    } finally { await h.close(); }
+  }
+
+  async syncDir(dir: string): Promise<void> {
+    // Opening a directory for fsync is unavailable on Windows.
+    if (process.platform === "win32") return;
+    const h = await fs.open(dir, F.O_RDONLY | F.O_DIRECTORY | NOFOLLOW);
+    try { await h.sync(); } finally { await h.close(); }
+  }
+
+  private async newFile(file: string, data: string | Buffer, temporary: boolean): Promise<void> {
+    const h = await this.handle(file, F.O_WRONLY | F.O_CREAT | F.O_EXCL, true);
+    try {
+      try { await h.writeFile(data); await h.sync(); } finally { await h.close(); }
+      if (!temporary) await this.syncDir(path.dirname(file));
+    } catch (e) {
+      // Never remove an existing name on EEXIST, or silently clear a partial journal.
+      if (temporary) await fs.unlink(file);
+      throw e;
+    }
+  }
+
+  create(file: string, data: string | Buffer): Promise<void> { return this.newFile(file, data, false); }
+
+  /** Atomic replacement under the store mutex; reserve quota BEFORE publishing an object. */
+  async replace(file: string, data: string | Buffer): Promise<void> {
+    await optional(() => this.stat(file)); // includes dangling links and special files
+    const dir = path.dirname(file);
+    const tmp = path.join(dir, `.wsfp-tmp-${randomUUID()}`);
+    await this.newFile(tmp, data, true);
+    try { await fs.rename(tmp, file); } catch (e) { await fs.unlink(tmp); throw e; }
+    await this.syncDir(dir);
+  }
+
+  async append(file: string, data: string): Promise<void> {
+    if (!(await optional(() => this.stat(file)))) return this.create(file, data);
+    const h = await this.handle(file, F.O_WRONLY | F.O_APPEND);
+    try { await h.writeFile(data); await h.sync(); } finally { await h.close(); }
+  }
+
+  async unlink(file: string): Promise<void> {
+    await this.stat(file);
+    await fs.unlink(file);
+    await this.syncDir(path.dirname(file));
+  }
+}
