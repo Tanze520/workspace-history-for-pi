@@ -4,3 +4,5 @@ node_modules/
 # 运行 pi 时可能在源码目录内生成的状态目录
 .pi/agent/state/
 .agents/state/
+.vscode/
+.agents/
