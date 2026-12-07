@@ -73,7 +73,7 @@ test("默认（不带 --git）在非 TUI 下只恢复文件并提示 git 命令�
   assert.equal(h.state()!.redo[0].mode, "files+conv");
 });
 
-test("轮后有轮外改动（自己 add 的文件）→ 切回分支与恢复暂存区都被拒绝，文件仍恢复", async () => {
+test("轮后有轮外改动（自己 add 的文件）→ 任何写入前中止，文件/HEAD/索引均不变", async () => {
   const { core, h } = await setup();
   await h.runTurn("feature work", async () => {
     await git(core, "checkout", "-q", "-b", "feature");
@@ -85,14 +85,12 @@ test("轮后有轮外改动（自己 add 的文件）→ 切回分支与恢复�
   await git(core, "add", "util.c");
   await h.command("undo", "--git");
   assert.match(logs(h), /跳过「切回原分支」：.*不属于本轮的改动.*git stash/);
-  assert.match(logs(h), /跳过「恢复暂存区」：轮次之后暂存区又被改动/);
   assert.equal(await head(core), "feature", "HEAD 未动");
-  assert.equal(await read(core, "main.c"), "int app_core;\n");
+  assert.equal(await read(core, "main.c"), "on feature\n", "预检失败时文件不恢复");
   assert.equal(await read(core, "util.c"), "user\n", "用户文件不受影响");
-  const rescueDir = path.join(h.state()!.storage!.stateDir, "sessions/test-session/rescue");
-  const rescues = await fs.readdir(rescueDir);
-  assert.equal(rescues.length, 1);
-  assert.equal(await fs.readFile(path.join(rescueDir, rescues[0], "app/core/util.c"), "utf8"), "user\n");
+  assert.equal((await git(core, "diff", "--cached", "--name-only")).trim(), "util.c", "用户暂存状态未变");
+  assert.equal(h.state()!.redo.length, 0, "不登记完整或部分 redo");
+  await assert.rejects(fs.access(path.join(h.state()!.storage!.stateDir, "sessions/test-session/rescue")), "预检失败时不创建救援副本");
 });
 
 test("原分支被删 → 以 detached 方式切回并给出警告（TUI 二次确认）", async () => {
@@ -111,7 +109,7 @@ test("原分支被删 → 以 detached 方式切回并给出警告（TUI 二次�
   assert.match(logs(ui), /detached/);
 });
 
-test("取消确认 → 不执行任何 git 动作；文件仍按所选模式恢复，HEAD 不动", async () => {
+test("取消确认 → 文件、HEAD、对话和 redo 均不变", async () => {
   const { root, core, h } = await setup();
   await h.runTurn("feature work", async () => {
     await git(core, "checkout", "-q", "-b", "feature");
@@ -120,7 +118,8 @@ test("取消确认 → 不执行任何 git 动作；文件仍按所选模式恢�
   const ui = await asTUI(root, h, ["文件 + 对话 + 回退 git 状态"], [false]);
   await ui.command("undo");
   assert.equal(await head(core), "feature", "HEAD 不动");
-  assert.equal(await read(core, "main.c"), "int app_core;\n", "文件按所选模式恢复");
+  assert.equal(await read(core, "main.c"), "on feature\n", "取消后文件也不恢复");
+  assert.equal(ui.state()!.redo.length, 0);
   assert.doesNotMatch(logs(ui), /切回原分支：已切回/);
 });
 

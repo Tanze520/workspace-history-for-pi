@@ -9,7 +9,7 @@ export interface UILike {
   select(title: string, options: string[], opts?: { signal?: AbortSignal }): Promise<string | undefined>;
   confirm(title: string, message: string): Promise<boolean>;
   setEditorText?(text: string): void;
-  custom<T>(factory: (tui: unknown, theme: unknown, keybindings: unknown, done: (value: T) => void) => unknown, opts?: unknown): Promise<T>;
+  custom<T>(factory: (tui: unknown, theme: unknown, keybindings: unknown, done: (value: T) => void) => unknown, opts?: unknown): Promise<T | undefined>;
 }
 
 export interface CtxLike {
@@ -96,7 +96,7 @@ const KEYS = {
 
 /** 滚动查看器：先按可视宽度折行（CJK 占 2 列），再按前缀着色 */
 export async function showPatch(ctx: CtxLike, title: string, subtitle: string, lines: string[]): Promise<void> {
-  if (!hasUI(ctx)) return;
+  if (ctx.mode !== "tui") return;
   try {
     await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
       const th = theme as {

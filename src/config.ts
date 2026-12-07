@@ -2,7 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { Settings, Storage } from "./types.ts";
 import { detectLang, isLang, type Lang } from "./i18n.ts";
-import { exists, mkdirp } from "./util.ts";
+import { atomicWrite, exists, mkdirp, Mutex } from "./util.ts";
 
 export const STATE_DIR_NAME = "workspace-history-for-pi";
 export const SETTINGS_KEY = "workspaceHistoryForPi";
@@ -51,7 +51,7 @@ export interface StorageContext {
  * 存储目录：
  * - 根目录有 .agents/ → .agents/state/workspace-history-for-pi/
  * - 否则 → <configDirName>/agent/state/workspace-history-for-pi/
- * - settings.workspaceHistoryForPi.stateDir 可覆盖（相对 workspaceRoot 或绝对）
+ * - 为保证状态不写出项目根目录，不接受任意 stateDir 覆盖
  */
 export async function resolveStorage(
   workspaceRoot: string,
@@ -63,10 +63,7 @@ export async function resolveStorage(
   const settings = mergeSettings(projectSettings[SETTINGS_KEY]);
 
   let stateDir: string;
-  const rawOverride = (projectSettings[SETTINGS_KEY] as Record<string, unknown> | undefined)?.stateDir;
-  if (typeof rawOverride === "string" && rawOverride.trim()) {
-    stateDir = path.isAbsolute(rawOverride) ? path.resolve(rawOverride) : path.resolve(workspaceRoot, rawOverride);
-  } else if (await exists(path.join(workspaceRoot, ".agents"))) {
+  if (await exists(path.join(workspaceRoot, ".agents"))) {
     stateDir = path.join(workspaceRoot, ".agents", "state", STATE_DIR_NAME);
   } else {
     stateDir = path.join(workspaceRoot, configDirName, "agent", "state", STATE_DIR_NAME);
@@ -111,13 +108,15 @@ export async function resolveLanguage(storage: Storage): Promise<Lang> {
   return detectLang();
 }
 
+const CONFIG_MUTEX = new Mutex();
+
 async function writeConfig(storage: Storage, patch: Record<string, unknown>): Promise<void> {
-  await ensureStateDir(storage.stateDir);
-  const data = await readConfig(storage.configPath);
-  const next = { ...data, ...patch, updatedAt: new Date().toISOString() };
-  const tmp = `${storage.configPath}.tmp-${process.pid}`;
-  await fs.writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-  await fs.rename(tmp, storage.configPath);
+  return CONFIG_MUTEX.run(async () => {
+    await ensureStateDir(storage.stateDir);
+    const data = await readConfig(storage.configPath);
+    const next = { ...data, ...patch, updatedAt: new Date().toISOString() };
+    await atomicWrite(storage.configPath, Buffer.from(`${JSON.stringify(next, null, 2)}\n`, "utf8"));
+  });
 }
 
 export async function isFeatureEnabled(storage: Storage): Promise<boolean> {

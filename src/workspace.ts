@@ -47,8 +47,14 @@ export async function resolveScope(cwd: string, git: GitRunner): Promise<Scope> 
     const lines = await readProjectList(repoRoot);
     const projects: Project[] = [];
     const skipped: string[] = [];
+    const seen = new Set<string>();
     for (const rel of lines) {
-      const dir = path.join(repoRoot, rel);
+      // project.list 只能含仓库内相对路径；非法项与归一化后的重复项直接过滤。
+      if (rel.includes("\x00") || path.isAbsolute(rel) || path.win32.isAbsolute(rel) || rel.split(/[\\/]/).includes("..")) continue;
+      const dir = path.resolve(repoRoot, rel);
+      const normalizedRel = toPosix(path.relative(repoRoot, dir)) || ".";
+      if (seen.has(dir)) continue;
+      seen.add(dir);
       if (!(await exists(dir))) {
         skipped.push(rel);
         continue;
@@ -58,12 +64,17 @@ export async function resolveScope(cwd: string, git: GitRunner): Promise<Scope> 
         skipped.push(rel);
         continue;
       }
-      projects.push({ root, rel: toPosix(rel), key: projectKey(toPosix(rel)) });
+      projects.push({ root, rel: normalizedRel, key: projectKey(normalizedRel) });
     }
     if (projects.length === 0) {
       return { kind: "none", workspaceRoot: repoRoot, projects: [], reason: t("scope.noProjects"), skipped };
     }
-    const inside = projects.find((p) => cwdReal === p.root || cwdReal.startsWith(p.root + path.sep));
+    let inside: Project | undefined;
+    for (const project of projects) {
+      if ((cwdReal === project.root || cwdReal.startsWith(project.root + path.sep)) && (!inside || project.root.length > inside.root.length)) {
+        inside = project;
+      }
+    }
     if (inside) return { kind: "repo", workspaceRoot: repoRoot, projects: [inside], skipped };
     return { kind: "repo", workspaceRoot: repoRoot, projects, skipped };
   }

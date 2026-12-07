@@ -79,9 +79,9 @@ test("/diff 在 TUI 下可进入查看器（选择文件 → custom 被调用）
   const { core, h } = await setup(true);
   await h.runTurn("edit", () => write(core, "main.c", "changed\n"));
   let customCalled = 0;
-  h.ctx.ui.custom = async () => {
+  h.ctx.ui.custom = async <T>() => {
     customCalled++;
-    return undefined;
+    return undefined as T;
   };
   h.choices.push("1. app/core/main.c  [修改] (+1 -1)");
   await h.command("diff");

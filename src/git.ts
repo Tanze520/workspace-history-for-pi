@@ -112,16 +112,32 @@ export class GitRunner {
     return { ref, sha };
   }
 
-  /** `rev-parse -q --verify <rev>`；不存在返回 null */
+  /** `rev-parse -q --verify <rev>`；正常不存在返回 null，其它失败抛出 */
   async revVerify(cwd: string, rev: string): Promise<string | null> {
-    const r = await this.run(cwd, ["rev-parse", "-q", "--verify", rev]);
+    const args = ["rev-parse", "-q", "--verify", rev];
+    const r = await this.run(cwd, args);
+    if (r.code === 1) return null;
+    if (r.code !== 0) throw new GitError(args, r.code, r.stderr.toString("utf8"));
     const out = r.stdout.toString("utf8").trim();
-    return r.code === 0 && /^[0-9a-f]{40,64}$/.test(out) ? out : null;
+    return /^[0-9a-f]{40,64}$/.test(out) ? out : null;
   }
 
-  async catFile(cwd: string, spec: string): Promise<Buffer | null> {
-    const r = await this.run(cwd, ["cat-file", "-p", spec]);
-    return r.code === 0 ? r.stdout : null;
+  async objectFormat(cwd: string): Promise<"sha1" | "sha256"> {
+    const args = ["rev-parse", "--show-object-format"];
+    const r = await this.checked(cwd, args);
+    const format = r.stdout.toString("utf8").trim();
+    if (format === "sha1" || format === "sha256") return format;
+    throw new GitError(args, 0, `unknown object format: ${format}`);
+  }
+
+  async nullOid(cwd: string): Promise<string> {
+    return "0".repeat((await this.objectFormat(cwd)) === "sha1" ? 40 : 64);
+  }
+
+  /** 读取调用者预期存在的对象；对象缺失或 Git 失败均抛出。 */
+  async catFile(cwd: string, spec: string): Promise<Buffer> {
+    const r = await this.checked(cwd, ["cat-file", "-p", spec]);
+    return r.stdout;
   }
 
   async catFileExists(cwd: string, spec: string): Promise<boolean> {
@@ -130,43 +146,93 @@ export class GitRunner {
   }
 
   async branchExists(cwd: string, ref: string): Promise<boolean> {
-    const r = await this.run(cwd, ["rev-parse", "-q", "--verify", `refs/heads/${ref}`]);
-    return r.code === 0;
+    const args = ["rev-parse", "-q", "--verify", `refs/heads/${ref}`];
+    const r = await this.run(cwd, args);
+    if (r.code === 0) return true;
+    if (r.code === 1) return false;
+    throw new GitError(args, r.code, r.stderr.toString("utf8"));
+  }
+
+  /** 本地分支的完整 ref 到提交 OID 的映射。 */
+  async localHeads(cwd: string): Promise<Map<string, string>> {
+    const r = await this.checked(cwd, ["for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads"]);
+    const heads = new Map<string, string>();
+    for (const line of r.stdout.toString("utf8").split("\n")) {
+      if (!line.trim()) continue;
+      const nul = line.indexOf("\x00");
+      if (nul <= 0) throw new GitError(["for-each-ref"], 0, `unexpected output: ${line}`);
+      heads.set(line.slice(0, nul), line.slice(nul + 1).trim());
+    }
+    return heads;
   }
 
   async diffNameOnly(cwd: string, a: string, b: string): Promise<string[]> {
-    const r = await this.run(cwd, ["diff", "--name-only", "-z", "--no-renames", a, b]);
-    return r.code === 0 ? splitNul(r.stdout) : [];
+    const r = await this.checked(cwd, ["diff", "--name-only", "-z", "--no-renames", a, b]);
+    return splitNul(r.stdout);
+  }
+
+  async diffRootNameOnly(cwd: string, sha: string): Promise<string[]> {
+    const r = await this.checked(cwd, ["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", sha]);
+    return splitNul(r.stdout);
+  }
+
+  /** unborn → 多提交时使用最终完整树，而不是仅查看某个 root commit */
+  async lsTreeNames(cwd: string, sha: string): Promise<string[]> {
+    const r = await this.checked(cwd, ["ls-tree", "-r", "--name-only", "-z", sha]);
+    return splitNul(r.stdout);
+  }
+
+  async remoteBranchesContaining(cwd: string, sha: string): Promise<string[]> {
+    const r = await this.checked(cwd, ["branch", "-r", "--contains", sha, "--format=%(refname:short)"]);
+    return r.stdout.toString("utf8").split("\n").map((s) => s.trim()).filter(Boolean);
   }
 
   async revListCount(cwd: string, range: string): Promise<number> {
-    const r = await this.run(cwd, ["rev-list", "--count", range]);
-    const n = parseInt(r.stdout.toString("utf8").trim(), 10);
-    return r.code === 0 && Number.isFinite(n) ? n : 0;
+    const r = await this.checked(cwd, ["rev-list", "--count", range]);
+    return parseInt(r.stdout.toString("utf8").trim(), 10);
   }
 
   async mergeCommitsCount(cwd: string, range: string): Promise<number> {
-    const r = await this.run(cwd, ["rev-list", "--merges", "--count", range]);
-    const n = parseInt(r.stdout.toString("utf8").trim(), 10);
-    return r.code === 0 && Number.isFinite(n) ? n : 0;
+    const r = await this.checked(cwd, ["rev-list", "--merges", "--count", range]);
+    return parseInt(r.stdout.toString("utf8").trim(), 10);
   }
 
   /** 从 sha 可达、但不在任何远端引用上的提交 */
   async revListNotRemotes(cwd: string, sha: string): Promise<string[]> {
-    const r = await this.run(cwd, ["rev-list", sha, "--not", "--remotes"]);
-    return r.code === 0 ? r.stdout.toString("utf8").split("\n").map((s) => s.trim()).filter(Boolean) : [];
+    const r = await this.checked(cwd, ["rev-list", sha, "--not", "--remotes"]);
+    return r.stdout.toString("utf8").split("\n").map((s) => s.trim()).filter(Boolean);
+  }
+
+  /** 通过 stdin 传入正反提交，避免排除列表过长导致参数溢出。 */
+  async revListExcluding(
+    cwd: string,
+    positiveSha: string,
+    excludeShas: string[],
+    options: { merges?: boolean; count?: boolean } = {},
+  ): Promise<string[] | number> {
+    const args = ["rev-list"];
+    if (options.merges) args.push("--merges");
+    if (options.count) args.push("--count");
+    args.push("--stdin");
+    const input = Buffer.from(`${positiveSha}\n${excludeShas.map((sha) => `^${sha}\n`).join("")}`, "utf8");
+    const r = await this.checked(cwd, args, { input });
+    const out = r.stdout.toString("utf8").trim();
+    return options.count ? parseInt(out, 10) : out ? out.split("\n").map((s) => s.trim()).filter(Boolean) : [];
   }
 
   async isAncestor(cwd: string, a: string, b: string): Promise<boolean> {
-    const r = await this.run(cwd, ["merge-base", "--is-ancestor", a, b]);
-    return r.code === 0;
+    const args = ["merge-base", "--is-ancestor", a, b];
+    const r = await this.run(cwd, args);
+    if (r.code === 0) return true;
+    if (r.code === 1) return false;
+    throw new GitError(args, r.code, r.stderr.toString("utf8"));
   }
 
   /** `git ls-tree <sha> -- <path>`：返回 { mode, type } 或 null */
   async lsTreeMode(cwd: string, sha: string, rel: string): Promise<{ mode: string; type: string } | null> {
-    const r = await this.run(cwd, ["ls-tree", "-z", sha, "--", rel]);
+    const r = await this.checked(cwd, ["ls-tree", "-z", sha, "--", rel]);
     const first = splitNul(r.stdout)[0];
-    if (r.code !== 0 || !first) return null;
+    if (!first) return null;
     const meta = first.split("\t")[0] ?? "";
     const [mode, type] = meta.split(/\s+/);
     return mode && type ? { mode, type } : null;

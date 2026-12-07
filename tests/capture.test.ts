@@ -25,7 +25,7 @@ function pt(turn: TurnRecord, rel: string): ProjectTurn {
   return p;
 }
 
-async function blob(store: Store, ref: { sha256: string } | null): Promise<string | null> {
+async function blob(store: Store, ref: { sha256: string; size: number } | null): Promise<string | null> {
   return ref ? (await store.getBlob(ref)).toString("utf8") : null;
 }
 

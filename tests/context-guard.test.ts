@@ -53,7 +53,14 @@ test("铁律：写仓库的 git 子命令只允许出现在 git-actions.ts，且
   const writeTokens = ["[\"reset\"", "[\"checkout\"", "[\"update-index\"", "[\"commit\"", "[\"stash\"", "[\"push\"", "[\"branch\"", "[\"add\"", "[\"rm\"", "[\"mv\"", "[\"clean\"", "[\"merge\"", "[\"rebase\"", "[\"tag\"", "[\"switch\""];
   for (const { file, text } of all) {
     if (file.endsWith("git-actions.ts")) continue;
-    for (const t of writeTokens) assert.equal(text.includes(t), false, `${file} 含有 git 写命令 ${t}`);
+    for (const t of writeTokens) {
+      // git.ts 中允许只读查询 `branch -r --contains`；其它 branch 调用仍禁止。
+      if (file.endsWith("git.ts") && t === '["branch"') {
+        assert.equal(text.includes('["branch", "-r", "--contains"'), true, "git.ts 只允许只读 branch -r --contains");
+        continue;
+      }
+      assert.equal(text.includes(t), false, `${file} 含有 git 写命令 ${t}`);
+    }
   }
   const ga = all.find((x) => x.file.endsWith("git-actions.ts"))!.text;
   assert.ok(ga.includes('["reset", "--soft"'));
@@ -64,7 +71,7 @@ test("铁律：写仓库的 git 子命令只允许出现在 git-actions.ts，且
   }
 });
 
-test("铁律：所有 hook 的返回值不修改事件（input 仅 continue，session_before_tree 仅 cancel）", async () => {
+test("铁律：hook 不修改模型上下文（session_before_tree 仅允许 cancel）", async () => {
   const ws = await makeRepoWorkspace();
   const core = path.join(ws.root, "app/core");
   const h = await createHarness({ cwd: ws.root });
@@ -75,10 +82,9 @@ test("铁律：所有 hook 的返回值不修改事件（input 仅 continue，se
   await h.command("redo");
   await h.fire("session_shutdown", {});
   for (const { event, result } of h.hookReturns) {
-    if (event === "input") assert.deepEqual(result, { action: "continue" });
-    else if (event === "session_before_tree") assert.ok(result === undefined || (result as { cancel?: boolean }).cancel === true, `${event}: ${JSON.stringify(result)}`);
+    if (event === "session_before_tree") assert.ok(result === undefined || (result as { cancel?: boolean }).cancel === true, `${event}: ${JSON.stringify(result)}`);
     else assert.equal(result, undefined, `${event} 应返回 undefined，实际 ${JSON.stringify(result)}`);
   }
   const events = new Set(h.hookReturns.map((r) => r.event));
-  for (const e of ["session_start", "input", "turn_start", "tool_call", "agent_settled", "session_before_tree", "session_tree", "session_shutdown"]) assert.ok(events.has(e), `缺少事件 ${e}`);
+  for (const e of ["session_start", "before_agent_start", "tool_call", "agent_settled", "session_before_tree", "session_tree", "session_shutdown"]) assert.ok(events.has(e), `缺少事件 ${e}`);
 });

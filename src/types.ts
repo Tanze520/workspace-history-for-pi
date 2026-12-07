@@ -36,6 +36,10 @@ export interface ProjectTurn {
   headAfter: HeadInfo;
   headMoved: boolean;
   commitsCreated: number;
+  /** 本轮实际创建的提交；旧版本记录没有该字段，不能用于自动 Git 回退 */
+  createdCommitShas?: string[];
+  /** 自动 reset 的安全目标；通常是目标分支自己的轮前 tip */
+  resetTarget?: string | null;
   commitsPushed: boolean;
   mergesInRange: number;
   stagingChanged: boolean;
@@ -47,6 +51,8 @@ export interface ProjectTurn {
   stashChanged: boolean;
   /** 轮次开始时的脏文件路径（切回原分支的预检用） */
   d0Paths: string[];
+  /** 轮前已脏但本轮未改的文件；checkout 后必须单独恢复，普通 undo 不把它们算作本轮变化 */
+  preTurnDirtyFiles?: FileChange[];
   files: FileChange[];
   unavailablePaths: string[];
 }
@@ -62,6 +68,8 @@ export interface TurnRecord {
   startedAt: string;
   settledAt: string;
   projects: ProjectTurn[];
+  /** custom message 启动的 run 只允许文件恢复，不回退对话；旧记录缺省为 true */
+  canUndoConversation?: boolean;
 }
 
 export function projectTurnHasGitChanges(pt: ProjectTurn): boolean {
@@ -142,13 +150,18 @@ export interface RestoreSummary {
 export interface FileOp {
   project: string;
   path: string;
+  /** 仅供当前进程使用；journal 恢复时必须根据 scope 重新计算，不能信任持久化绝对路径 */
   abs: string;
   write: Content;
   type: "file" | "symlink";
   mode?: number;
+  /** 写入前必须匹配的状态；null 表示路径必须不存在 */
+  expected?: { sha256: string | null; type: "file" | "symlink"; mode?: number } | null;
 }
 
 export interface RestoreJournal {
+  /** 当前安全格式为 2；旧格式只允许提示，不允许自动执行 */
+  version?: 2;
   ops: FileOp[];
   done: number;
 }

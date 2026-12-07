@@ -62,7 +62,8 @@ test("/tree 取消：导航被取消", async () => {
   const t1 = h.state()!.turns[0];
   const leaf = h.leafId;
   h.choices.push(undoLabels().cancel);
-  await assert.rejects(h.ctx.navigateTree(t1.beforeLeafId), /cancelled/);
+  const result = await h.ctx.navigateTree(t1.beforeLeafId);
+  assert.equal(result.cancelled, true);
   assert.equal(h.leafId, leaf);
 });
 

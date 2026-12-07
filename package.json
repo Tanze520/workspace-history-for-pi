@@ -9,13 +9,14 @@
     ]
   },
   "engines": {
-    "node": ">=22.6"
+    "node": ">=22.19"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.2.0"
   },
   "scripts": {
     "test": "node --test \"tests/*.test.ts\"",
+    "typecheck": "tsc --noEmit",
     "probe": "node scripts/probe.ts"
   },
   "files": [
@@ -25,5 +26,9 @@
     "README.md",
     "README.zh.md"
   ],
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "typescript": "^5.9.3"
+  }
 }

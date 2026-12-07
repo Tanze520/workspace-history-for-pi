@@ -16,11 +16,11 @@ test("默认存储目录：.pi/agent/state/<name>；有 .agents/ 时用 .agents/
   await fs.rm(root, { recursive: true, force: true });
 });
 
-test("settings.json 覆盖：stateDir / enabled / gitActions（仅受信任时读取）", async () => {
+test("settings.json 覆盖 enabled / gitActions；stateDir 不允许写出项目（仅受信任时读取）", async () => {
   const { root } = await makePlainGit();
-  await write(root, ".pi/settings.json", JSON.stringify({ workspaceHistoryForPi: { stateDir: "custom-hist", enabled: false, gitActions: false, untrackedFiles: "normal" } }));
+  await write(root, ".pi/settings.json", JSON.stringify({ workspaceHistoryForPi: { stateDir: "../outside", enabled: false, gitActions: false, untrackedFiles: "normal" } }));
   const trusted = await resolveStorage(root, ".pi", { trusted: true });
-  assert.equal(trusted.stateDir, path.join(root, "custom-hist"));
+  assert.equal(trusted.stateDir, path.join(root, ".pi", "agent", "state", STATE_DIR_NAME));
   assert.equal(trusted.settings.enabled, false);
   assert.equal(trusted.settings.gitActions, false);
   assert.equal(trusted.settings.untrackedFiles, "normal");

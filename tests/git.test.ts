@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { makePlainGit, write } from "./helpers/fixture.ts";
-import { GitRunner, parseIndexEntries, parseStatusPorcelain } from "../src/git.ts";
+import { git, makeNonGit, makePlainGit, tmpDir, write } from "./helpers/fixture.ts";
+import { GitError, GitRunner, parseIndexEntries, parseStatusPorcelain } from "../src/git.ts";
 
 test("parseStatusPorcelain 解析 v1 -z（含重命名与冲突）", () => {
   const buf = Buffer.from(" M a.c\x00?? new.c\x00R  b.c\x00a.c\x00UU c.c\x00 D d.c\x00MM e.c\x00", "utf8");
@@ -62,6 +62,88 @@ test("真实仓库：status / index / head 只读查询", async () => {
   const idx2 = await fs.stat(path.join(root, ".git", "index"));
   assert.equal(idx1.mtimeMs, idx2.mtimeMs);
   await fs.rm(root, { recursive: true, force: true });
+});
+
+test("objectFormat/nullOid 支持 SHA-1 与 SHA-256", async () => {
+  const sha1 = await makePlainGit();
+  const sha256 = await tmpDir("wsfp-git-sha256");
+  const g = new GitRunner(20000);
+  try {
+    assert.equal(await g.objectFormat(sha1.root), "sha1");
+    assert.equal(await g.nullOid(sha1.root), "0".repeat(40));
+
+    await git(sha256, "init", "-q", "--object-format=sha256");
+    await write(sha256, "a.c", "sha256\n");
+    await git(sha256, "add", "a.c");
+    await git(sha256, "commit", "-qm", "init");
+    assert.equal(await g.objectFormat(sha256), "sha256");
+    assert.equal(await g.nullOid(sha256), "0".repeat(64));
+    assert.match((await g.headInfo(sha256)).sha!, /^[0-9a-f]{64}$/);
+  } finally {
+    await fs.rm(sha1.root, { recursive: true, force: true });
+    await fs.rm(sha256, { recursive: true, force: true });
+  }
+});
+
+test("revListExcluding 只返回已有分支之后的新提交，新增查询失败闭合", async () => {
+  const { root } = await makePlainGit();
+  const g = new GitRunner(20000);
+  try {
+    const base = (await git(root, "rev-parse", "HEAD")).trim();
+    assert.deepEqual((await g.diffRootNameOnly(root, base)).sort(), [".gitignore", "a.c"]);
+    await git(root, "branch", "existing", base);
+
+    await write(root, "b.c", "b\n");
+    await git(root, "add", "b.c");
+    await git(root, "commit", "-qm", "new 1");
+    const first = (await git(root, "rev-parse", "HEAD")).trim();
+    await write(root, "c.c", "c\n");
+    await git(root, "add", "c.c");
+    await git(root, "commit", "-qm", "new 2");
+    const second = (await git(root, "rev-parse", "HEAD")).trim();
+
+    assert.deepEqual(await g.revListExcluding(root, second, [base]), [second, first]);
+    assert.equal(await g.revListExcluding(root, second, [base], { count: true }), 2);
+    assert.deepEqual(await g.revListExcluding(root, second, [base], { merges: true }), []);
+    assert.equal(await g.isAncestor(root, second, base), false);
+
+    const heads = await g.localHeads(root);
+    assert.equal(heads.get("refs/heads/existing"), base);
+    assert.equal(heads.get("refs/heads/master"), second);
+    await git(root, "update-ref", "refs/remotes/origin/existing", base);
+    assert.deepEqual(await g.remoteBranchesContaining(root, base), ["origin/existing"]);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Git 查询错误不伪装为空结果，正常缺失仍返回 null/false", async () => {
+  const { root } = await makePlainGit();
+  const nonGit = await makeNonGit();
+  const g = new GitRunner(20000);
+  const missing = "0".repeat(40);
+  try {
+    const head = (await git(root, "rev-parse", "HEAD")).trim();
+    await assert.rejects(g.diffNameOnly(root, missing, head), GitError);
+    await assert.rejects(g.revListCount(root, missing), GitError);
+    await assert.rejects(g.mergeCommitsCount(root, missing), GitError);
+    await assert.rejects(g.revListNotRemotes(root, missing), GitError);
+    await assert.rejects(g.revListExcluding(root, missing, []), GitError);
+    await assert.rejects(g.diffRootNameOnly(root, missing), GitError);
+    await assert.rejects(g.remoteBranchesContaining(root, missing), GitError);
+    await assert.rejects(g.localHeads(nonGit.root), GitError);
+    await assert.rejects(g.catFile(root, missing), GitError);
+    await assert.rejects(g.isAncestor(root, missing, head), GitError);
+    await assert.rejects(g.branchExists(nonGit.root, "master"), GitError);
+    await assert.rejects(g.revVerify(nonGit.root, "HEAD"), GitError);
+    assert.equal(await g.branchExists(root, "missing"), false);
+    assert.equal(await g.revVerify(root, "refs/heads/missing"), null);
+    assert.equal(await g.topLevel(nonGit.root), null);
+    assert.equal(await g.isInsideWorkTree(nonGit.root), false);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(nonGit.root, { recursive: true, force: true });
+  }
 });
 
 test("unborn HEAD 与 detached HEAD", async () => {

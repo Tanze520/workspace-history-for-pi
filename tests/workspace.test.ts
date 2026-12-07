@@ -30,6 +30,35 @@ test("repo 子项目内启动：作用域只含该子项目（.git 是软链也�
   await fs.rm(ws.root, { recursive: true, force: true });
 });
 
+test("嵌套项目选择 cwd 匹配的最长 root，而不是清单首项", async () => {
+  const ws = await makeRepoWorkspace(["app", "app/core"]);
+  try {
+    const scope = await resolveScope(path.join(ws.root, "app/core"), g);
+    assert.equal(scope.kind, "repo");
+    assert.deepEqual(scope.projects.map((p) => p.rel), ["app/core"]);
+    assert.equal(scope.projects[0].root, path.join(ws.root, "app/core"));
+  } finally {
+    await fs.rm(ws.root, { recursive: true, force: true });
+  }
+});
+
+test("project.list 过滤绝对路径、父目录、NUL 与重复项", async () => {
+  const ws = await makeRepoWorkspace();
+  try {
+    await fs.appendFile(
+      path.join(ws.root, ".repo", "project.list"),
+      `${path.join(ws.root, "app/core")}\n../escape\napp/../app/core\napp/\0bad\nC:\\escape\napp/core\napp/./core\n`,
+      "utf8",
+    );
+    const scope = await resolveScope(ws.root, g);
+    assert.equal(scope.kind, "repo");
+    assert.deepEqual(scope.projects.map((p) => p.rel).sort(), ["app/core", "app/tools"]);
+    assert.deepEqual(scope.skipped, []);
+  } finally {
+    await fs.rm(ws.root, { recursive: true, force: true });
+  }
+});
+
 test("project.list 里坏掉的项目被跳过", async () => {
   const ws = await makeRepoWorkspace();
   await fs.mkdir(path.join(ws.root, "app/broken"), { recursive: true });

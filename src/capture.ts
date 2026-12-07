@@ -14,19 +14,31 @@ export interface ContentInfo {
 interface ProjectBefore {
   project: Project;
   head: HeadInfo;
+  refsBefore: Map<string, string>;
   indexRaw: Buffer;
   indexFp: string;
   stashSha: string | null;
   d0: Map<string, ContentInfo>;
 }
 
-export interface SettleInput {
-  seq: number;
-  sessionId: string;
+export interface RunObservationInfo {
   prompt: string;
   userEntryId: string;
   beforeLeafId: string;
+  startedAt: string;
+  canUndoConversation: boolean;
+  generation: number;
+}
+
+interface RunObservation extends RunObservationInfo {
+  beforePromise: Promise<{ before: ProjectBefore[] } | null>;
+}
+
+export interface SettleInput {
+  seq: number;
+  sessionId: string;
   finalLeafId: string;
+  generation: number;
 }
 
 function pathsOf(entry: { path: string; origPath?: string }): string[] {
@@ -35,22 +47,16 @@ function pathsOf(entry: { path: string; origPath?: string }): string[] {
 
 const ABSENT: ContentInfo = { content: null, type: "file", binary: false };
 
-/** git 的 100644/100755 → 文件权限位；其它（120000 软链、160000 gitlink）返回 undefined */
 function gitModeToFileMode(mode: string | undefined): number | undefined {
   if (mode === "100644") return 0o644;
   if (mode === "100755") return 0o755;
   return undefined;
 }
 
-/**
- * 每轮记录：开始时观察脏文件集 D0 并保存其内容；结束时观察 D1，候选 = D0 ∪ D1 ∪ headDiff，
- * 对每个候选比较前后内容，只记录有变化的文件。
- */
+/** 每个 agent run 一个独立观察上下文；controller 负责串行结算。 */
 export class Capture {
-  private beforePromise: Promise<{ before: ProjectBefore[] } | null> | null = null;
+  private run: RunObservation | null = null;
   private beforeFailed = false;
-  private prompt = "";
-  private startedAt = "";
   private readonly scope: Scope;
   private readonly git: GitRunner;
   private readonly store: Store;
@@ -66,7 +72,7 @@ export class Capture {
   }
 
   get active(): boolean {
-    return this.beforePromise !== null;
+    return this.run !== null;
   }
 
   get failed(): boolean {
@@ -74,15 +80,18 @@ export class Capture {
   }
 
   get currentPrompt(): string {
-    return this.prompt;
+    return this.run?.prompt ?? "";
   }
 
-  beginBefore(prompt: string): void {
-    if (this.beforePromise) return;
+  get activeGeneration(): number | undefined {
+    return this.run?.generation;
+  }
+
+  beginBefore(info: RunObservationInfo): boolean {
+    if (this.run) return false;
     this.beforeFailed = false;
-    this.prompt = prompt;
-    this.startedAt = nowIso();
-    this.beforePromise = this.observeBefore().then(
+    const run = { ...info } as RunObservation;
+    run.beforePromise = this.observeBefore().then(
       (before) => ({ before }),
       (error) => {
         this.beforeFailed = true;
@@ -90,19 +99,21 @@ export class Capture {
         return null;
       },
     );
+    this.run = run;
+    return true;
+  }
+
+  cancel(): void {
+    this.run = null;
   }
 
   async waitBefore(): Promise<void> {
-    if (this.beforePromise) await this.beforePromise;
+    if (this.run) await this.run.beforePromise;
   }
 
   private async snapshot(root: string, rel: string): Promise<ContentInfo> {
     const abs = safeJoin(root, rel);
     if (!abs) return ABSENT;
-    return this.snapshotAbs(abs);
-  }
-
-  private async snapshotAbs(abs: string): Promise<ContentInfo> {
     const c: ReadContent = await readContent(abs);
     if (c.kind === "absent") return ABSENT;
     if (c.kind === "symlink") {
@@ -123,28 +134,32 @@ export class Capture {
         }
       }
       const head = await this.git.headInfo(project.root);
+      const refsBefore = await this.git.localHeads(project.root);
       const indexRaw = await this.git.indexRaw(project.root);
       const stashSha = await this.git.stashSha(project.root);
-      return { project, head, indexRaw, indexFp: sha256(indexRaw), stashSha, d0 };
+      return { project, head, refsBefore, indexRaw, indexFp: sha256(indexRaw), stashSha, d0 };
     });
   }
 
-  /** 结束观察；返回 null 表示本轮没有可记录的变化 */
   async settle(input: SettleInput): Promise<TurnRecord | null> {
-    const pending = this.beforePromise;
-    if (!pending) return null;
-    this.beforePromise = null;
-    const res = await pending;
-    if (!res) return null;
+    const run = this.run;
+    if (!run) return null;
+    this.run = null;
+    const res = await run.beforePromise;
+    if (!res || run.generation !== input.generation) return null;
     const before = res.before;
-
     const uf = this.settings.untrackedFiles;
+
     const projects = await mapLimit(before, this.settings.maxConcurrency, async (b): Promise<ProjectTurn> => {
       const root = b.project.root;
       const entries1 = await this.git.statusPorcelain(root, uf);
       const headAfter = await this.git.headInfo(root);
       const headMoved = b.head.ref !== headAfter.ref || b.head.sha !== headAfter.sha;
-      const headDiff = headMoved && b.head.sha && headAfter.sha ? await this.git.diffNameOnly(root, b.head.sha, headAfter.sha) : [];
+      const headDiff = headMoved && headAfter.sha
+        ? b.head.sha
+          ? await this.git.diffNameOnly(root, b.head.sha, headAfter.sha)
+          : await this.git.lsTreeNames(root, headAfter.sha)
+        : [];
 
       const indexMap = new Map<string, { sha: string; mode: string }>();
       for (const e of parseIndexEntries(b.indexRaw)) {
@@ -156,6 +171,7 @@ export class Capture {
       for (const p of headDiff) candidates.add(p);
 
       const files: FileChange[] = [];
+      const preTurnDirtyFiles: FileChange[] = [];
       const unavailablePaths: string[] = [];
       for (const rel of candidates) {
         const cur = await this.snapshot(root, rel);
@@ -212,7 +228,22 @@ export class Capture {
         }
         const afterContent = cur.content;
         const same = (beforeContent?.sha256 ?? null) === (afterContent?.sha256 ?? null);
-        if (same && beforeType === cur.type && (beforeType === "symlink" || modeBefore === undefined || modeBefore === cur.mode)) continue;
+        if (same && beforeType === cur.type && (beforeType === "symlink" || modeBefore === undefined || modeBefore === cur.mode)) {
+          if (d0Info) {
+            preTurnDirtyFiles.push({
+              path: rel,
+              before: d0Info.content,
+              after: cur.content,
+              beforeSource: "snapshot",
+              beforeType: d0Info.type,
+              afterType: cur.type,
+              modeBefore: d0Info.mode,
+              modeAfter: cur.mode,
+              binary: d0Info.binary || cur.binary,
+            });
+          }
+          continue;
+        }
         files.push({
           path: rel,
           before: beforeContent,
@@ -226,11 +257,28 @@ export class Capture {
         });
       }
 
-      const range = b.head.sha && headAfter.sha ? `${b.head.sha}..${headAfter.sha}` : null;
-      const ancestor = range ? await this.git.isAncestor(root, b.head.sha!, headAfter.sha!) : false;
-      const commitsCreated = ancestor && range ? await this.git.revListCount(root, range) : 0;
-      const mergesInRange = commitsCreated > 0 && range ? await this.git.mergeCommitsCount(root, range) : 0;
-      const commitsPushed = commitsCreated > 0 && headAfter.sha ? (await this.git.revListNotRemotes(root, headAfter.sha)).length < commitsCreated : false;
+      const exclude = new Set<string>(b.refsBefore.values());
+      if (b.head.sha) exclude.add(b.head.sha);
+      const createdCommitShas = headAfter.sha
+        ? await this.git.revListExcluding(root, headAfter.sha, [...exclude]) as string[]
+        : [];
+      let resetTarget: string | null = null;
+      if (createdCommitShas.length > 0 && headAfter.sha) {
+        resetTarget = headAfter.ref !== "HEAD"
+          ? b.refsBefore.get(`refs/heads/${headAfter.ref}`) ?? b.head.sha
+          : b.head.sha;
+        if (resetTarget && !(await this.git.isAncestor(root, resetTarget, headAfter.sha))) resetTarget = null;
+      }
+      const mergesInRange = createdCommitShas.length > 0 && headAfter.sha
+        ? await this.git.revListExcluding(root, headAfter.sha, [...exclude], { merges: true, count: true }) as number
+        : 0;
+      let commitsPushed = false;
+      for (const sha of createdCommitShas) {
+        if ((await this.git.remoteBranchesContaining(root, sha)).length > 0) {
+          commitsPushed = true;
+          break;
+        }
+      }
 
       const indexAfterRaw = await this.git.indexRaw(root);
       const indexAfterFp = sha256(indexAfterRaw);
@@ -243,7 +291,9 @@ export class Capture {
         headBefore: b.head,
         headAfter,
         headMoved,
-        commitsCreated,
+        commitsCreated: createdCommitShas.length,
+        createdCommitShas,
+        resetTarget,
         commitsPushed,
         mergesInRange,
         stagingChanged,
@@ -253,6 +303,7 @@ export class Capture {
         inProgressAfter,
         stashChanged,
         d0Paths: [...b.d0.keys()],
+        preTurnDirtyFiles,
         files,
         unavailablePaths,
       };
@@ -264,13 +315,14 @@ export class Capture {
       id: `t-${input.seq}-${randomId()}`,
       seq: input.seq,
       sessionId: input.sessionId,
-      prompt: input.prompt,
-      userEntryId: input.userEntryId,
-      beforeLeafId: input.beforeLeafId,
+      prompt: run.prompt,
+      userEntryId: run.userEntryId,
+      beforeLeafId: run.beforeLeafId,
       finalLeafId: input.finalLeafId,
-      startedAt: this.startedAt,
+      startedAt: run.startedAt,
       settledAt: nowIso(),
       projects: changed,
+      canUndoConversation: run.canUndoConversation,
     };
   }
 }

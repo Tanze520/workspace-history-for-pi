@@ -1,10 +1,21 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { Runtime, type PiCtx, type PiLike, type SessionEntry } from "../../src/controller.ts";
+import { Runtime, type PiCtx, type PiLike } from "../../src/controller.ts";
 import { DEFAULT_SETTINGS } from "../../src/config.ts";
 import { setLang } from "../../src/i18n.ts";
 import type { RedoItem, Scope, TurnRecord } from "../../src/types.ts";
 import type { Store } from "../../src/store.ts";
+import type { GitRunner } from "../../src/git.ts";
+import type { Capture } from "../../src/capture.ts";
+
+export interface HarnessEntry {
+  id: string;
+  parentId?: string;
+  type: string;
+  message?: { role?: string; content?: unknown };
+  customType?: string;
+  data?: unknown;
+}
 
 export interface HarnessOptions {
   cwd: string;
@@ -23,7 +34,7 @@ export interface LogEntry {
 }
 
 export class Harness {
-  readonly entries: SessionEntry[] = [];
+  readonly entries: HarnessEntry[] = [];
   leafId = "";
   readonly log: LogEntry[] = [];
   status: string | undefined;
@@ -48,18 +59,18 @@ export class Harness {
     const sessionDir = path.join(opts.cwd, ".test-sessions");
     const harness = this;
     this.pi = {
-      on(event, handler) {
+      on(event: string, handler: (event: unknown, ctx: PiCtx) => unknown) {
         harness.handlers.set(event, handler as (event: unknown, ctx: PiCtx) => unknown);
       },
-      registerCommand(name, def) {
+      registerCommand(name: string, def: { description: string; handler: (args: string, ctx: PiCtx) => Promise<void> | void }) {
         harness.commands.set(name, def);
       },
-      appendEntry(customType, data) {
+      appendEntry(customType: string, data: unknown) {
         harness.anchors.push({ type: customType, data });
         harness.addEntry({ type: "custom", customType, data });
         return undefined;
       },
-    };
+    } as unknown as PiLike;
     this.ctx = {
       cwd: opts.cwd,
       mode: hasUI ? "tui" : "print",
@@ -75,16 +86,17 @@ export class Harness {
       navigateTree: async (targetId: string) => {
         const prep = { preparation: { targetId, oldLeafId: harness.leafId }, signal: undefined };
         const r = (await harness.fire("session_before_tree", prep)) as { cancel?: boolean } | undefined;
-        if (r?.cancel) throw new Error("navigation cancelled");
+        if (r?.cancel) return { cancelled: true };
         harness.leafId = targetId;
         await harness.fire("session_tree", { newLeafId: targetId, oldLeafId: prep.preparation.oldLeafId });
+        return { cancelled: false };
       },
       isProjectTrusted: () => true,
       ui: {
-        notify: (message, type = "info") => {
+        notify: (message: string, type = "info") => {
           harness.log.push({ message, type });
         },
-        setStatus: (_key, text) => {
+        setStatus: (_key: string, text: string | undefined) => {
           harness.status = text;
         },
         select: async (_title: string, options: string[]) => {
@@ -92,12 +104,12 @@ export class Harness {
           return c !== undefined && options.includes(c) ? c : c !== undefined ? c : undefined;
         },
         confirm: async () => (harness.confirms.length ? harness.confirms.shift()! : true),
-        setEditorText: (text) => {
+        setEditorText: (text: string) => {
           harness.editorText = text;
         },
         custom: async () => undefined,
       },
-    };
+    } as unknown as PiCtx;
     this.runtime = new Runtime(this.pi, ".pi");
     this.runtime.register();
     // 与 pi 一致：会话第一个 entry 是根节点（type session），用户消息总有父节点
@@ -116,23 +128,23 @@ export class Harness {
     return result;
   }
 
-  addEntry(e: Omit<SessionEntry, "id" | "parentId"> & { id?: string; parentId?: string }): SessionEntry {
-    const entry: SessionEntry = { id: e.id ?? `e${this.entries.length + 1}`, parentId: e.parentId ?? this.leafId, ...e };
+  addEntry(e: Omit<HarnessEntry, "id" | "parentId"> & { id?: string; parentId?: string }): HarnessEntry {
+    const entry: HarnessEntry = { id: e.id ?? `e${this.entries.length + 1}`, parentId: e.parentId ?? this.leafId, ...e };
     this.entries.push(entry);
     this.leafId = entry.id;
     return entry;
   }
 
-  addUser(text: string): SessionEntry {
+  addUser(text: string): HarnessEntry {
     return this.addEntry({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
   }
 
-  addAssistant(text = "ok"): SessionEntry {
+  addAssistant(text = "ok"): HarnessEntry {
     return this.addEntry({ type: "message", message: { role: "assistant", content: [{ type: "text", text }] } });
   }
 
-  branch(leafId: string): SessionEntry[] {
-    const out: SessionEntry[] = [];
+  branch(leafId: string): HarnessEntry[] {
+    const out: HarnessEntry[] = [];
     let cur = this.entries.find((e) => e.id === leafId);
     while (cur) {
       out.unshift(cur);
@@ -141,16 +153,14 @@ export class Harness {
     return out;
   }
 
-  /** 模拟一轮 agent：input → user entry → turn_start → tool_call → 改文件 → assistant → agent_settled */
+  /** 模拟一轮 agent：user entry → before_agent_start → tool_call → 改文件 → assistant → agent_settled */
   async runTurn(text: string, mutate?: () => Promise<void>): Promise<void> {
-    await this.fire("input", { type: "input", text, source: "interactive" });
     this.addUser(text);
-    await this.fire("turn_start", { type: "turn_start", turnIndex: 0, timestamp: 0 });
+    await this.fire("before_agent_start", { type: "before_agent_start", messageType: "user", prompt: text, images: [] });
     await this.fire("tool_call", { type: "tool_call", toolName: "bash" });
     if (mutate) await mutate();
     this.addAssistant();
     await this.fire("agent_settled", { type: "agent_settled", aborted: false });
-    // TUI 模式下 agent_settled 不阻塞，这里等后台记录完成，模拟命令里的 waitForIdle + settlePending
     await this.runtime.whenSettled(this.ctx);
   }
 
@@ -162,7 +172,7 @@ export class Harness {
 
   state() {
     return (this.runtime as unknown as { states: Map<string, unknown> }).states.get(this.opts.sessionId ?? "test-session") as
-      | { turns: TurnRecord[]; redo: RedoItem[]; enabled: boolean; ready: boolean; reason?: string; settings: typeof DEFAULT_SETTINGS; storage?: { stateDir: string }; store?: Store; scope?: Scope }
+      | { turns: TurnRecord[]; redo: RedoItem[]; enabled: boolean; ready: boolean; reason?: string; settings: typeof DEFAULT_SETTINGS; storage?: { stateDir: string }; store?: Store; scope?: Scope; git?: GitRunner | null; capture?: Capture | null }
       | undefined;
   }
 

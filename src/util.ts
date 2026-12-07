@@ -89,20 +89,38 @@ export type ReadContent =
   | { kind: "symlink"; target: string }
   | { kind: "absent" };
 
+function isAbsentFsError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
 export async function readContent(abs: string): Promise<ReadContent> {
   let st;
   try {
     st = await fs.lstat(abs);
-  } catch {
-    return { kind: "absent" };
+  } catch (error) {
+    if (isAbsentFsError(error)) return { kind: "absent" };
+    // Node 的 fs 错误保留 code/path；EACCES、EIO 等必须交给调用者处理。
+    throw error;
   }
   if (st.isSymbolicLink()) {
-    const target = await fs.readlink(abs).catch(() => "");
-    return { kind: "symlink", target };
+    try {
+      const target = await fs.readlink(abs);
+      return { kind: "symlink", target };
+    } catch (error) {
+      if (isAbsentFsError(error)) return { kind: "absent" };
+      throw error;
+    }
   }
+  // 快照格式只表示普通文件和符号链接；目录由路径隐含，其它特殊文件不采集。
   if (!st.isFile()) return { kind: "absent" };
-  const data = await fs.readFile(abs).catch(() => Buffer.alloc(0));
-  return { kind: "file", data, mode: st.mode & 0o7777 };
+  try {
+    const data = await fs.readFile(abs);
+    return { kind: "file", data, mode: st.mode & 0o7777 };
+  } catch (error) {
+    if (isAbsentFsError(error)) return { kind: "absent" };
+    throw error;
+  }
 }
 
 export function deflate(data: Buffer): Promise<Buffer> {

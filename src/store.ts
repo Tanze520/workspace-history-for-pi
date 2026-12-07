@@ -32,6 +32,7 @@ export class Store {
   }
 
   private blobPath(sha: string): string {
+    if (!/^[0-9a-f]{64}$/.test(sha)) throw new Error(`Invalid blob id: ${sha}`);
     return path.join(this.objectsDir, sha.slice(0, 2), sha);
   }
 
@@ -50,7 +51,9 @@ export class Store {
   }
 
   async getBlob(ref: Ref): Promise<Buffer> {
-    return fs.readFile(this.blobPath(ref.sha256));
+    const data = await fs.readFile(this.blobPath(ref.sha256));
+    if (sha256(data) !== ref.sha256 || (ref.size !== undefined && data.length !== ref.size)) throw new Error(`Blob verification failed: ${ref.sha256}`);
+    return data;
   }
 
   async blobExists(ref: Ref): Promise<boolean> {
@@ -70,33 +73,43 @@ export class Store {
   }
 
   async loadTurns(): Promise<TurnRecord[]> {
-    let text = "";
+    let text: string;
     try {
       text = await fs.readFile(this.turnsPath, "utf8");
-    } catch {
-      return [];
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
     }
     const out: TurnRecord[] = [];
-    for (const line of text.split("\n")) {
+    const lines = text.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
       if (!line.trim()) continue;
+      let turn: TurnRecord;
       try {
-        const t = JSON.parse(line) as TurnRecord;
-        if (t && typeof t === "object" && typeof t.id === "string" && Array.isArray(t.projects)) out.push(t);
-      } catch {
-        // 跳过损坏的行
+        turn = JSON.parse(line) as TurnRecord;
+      } catch (error) {
+        throw new Error(`Invalid turn history ${this.turnsPath}:${i + 1}`, { cause: error });
       }
+      if (!turn || typeof turn !== "object" || typeof turn.id !== "string" || !Array.isArray(turn.projects)) {
+        throw new Error(`Invalid turn record ${this.turnsPath}:${i + 1}`);
+      }
+      out.push(turn);
     }
     return out;
   }
 
   async readJournal(): Promise<RestoreJournal | null> {
+    let text: string;
     try {
-      const text = await fs.readFile(this.journalPath, "utf8");
-      const j = JSON.parse(text) as RestoreJournal;
-      return j && Array.isArray(j.ops) ? j : null;
-    } catch {
-      return null;
+      text = await fs.readFile(this.journalPath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
     }
+    const j = JSON.parse(text) as RestoreJournal;
+    if (!j || !Array.isArray(j.ops) || !Number.isInteger(j.done)) throw new Error(`Invalid restore journal: ${this.journalPath}`);
+    return j;
   }
 
   async writeJournal(j: RestoreJournal): Promise<void> {
@@ -108,7 +121,7 @@ export class Store {
   }
 
   async appendAction(record: GitActionResult & { project: string; at: string }): Promise<void> {
-    await fs.appendFile(this.actionsPath, `${JSON.stringify(record)}\n`, "utf8").catch(() => undefined);
+    await fs.appendFile(this.actionsPath, `${JSON.stringify(record)}\n`, "utf8");
   }
 
   async makeRescueDir(): Promise<string> {
@@ -125,8 +138,11 @@ export class Store {
     for (const e of entries) {
       if (!e.isDirectory() || e.name === this.sessionId) continue;
       const p = path.join(root, e.name);
-      const st = await fs.stat(p).catch(() => null);
-      if (st) dirs.push({ name: e.name, mtime: st.mtimeMs });
+      // 保留任何未完成恢复的会话；最近使用时间看实际文件，而不只看目录 mtime。
+      if (await exists(path.join(p, "restore-journal.json"))) continue;
+      const stamps = await Promise.all([p, path.join(p, "started-at"), path.join(p, "turns.jsonl"), path.join(p, "git-actions-journal.jsonl")].map((file) => fs.stat(file).catch(() => null)));
+      const mtime = stamps.reduce((latest, stat) => Math.max(latest, stat?.mtimeMs ?? 0), 0);
+      if (mtime > 0) dirs.push({ name: e.name, mtime });
     }
     dirs.sort((a, b) => b.mtime - a.mtime);
     const removed: string[] = [];
