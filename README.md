@@ -2,36 +2,36 @@
 
 **English** | [中文](README.zh.md)
 
-A [pi](https://pi.dev) extension: start pi in **any directory of a repo / git workspace** and get `/undo`, `/redo` and `/diff` for every agent turn.
+A [pi](https://pi.dev) extension: start pi in **any directory of a repo / git workspace** to use `/undo`, `/redo` and `/diff` for workspace changes observed during agent turns.
 It records *which files each turn changed and their before/after contents* per sub-project instead of snapshotting the whole tree, so:
 
-- ~**30 ms** per turn on a 14 GB / 60k-file repo workspace (parallel `git status`); only changed files are hashed
+- Examines Git-reported candidate paths in parallel across projects instead of hashing the whole workspace
 - Native support for the `repo` layout (`.git` is a symlink into `.repo/projects/*.git`); plain git projects work the same way
-- **Never enters the model context** (only registers commands; records are `appendEntry` custom entries)
-- **The only path that writes to your repository** is `/undo` option **[4]**, item by item after confirmation, with exactly three write commands (see below)
+- **Does not add model tools or inject history into model context**: slash commands and lifecycle hooks use local history and custom session entries
+- File restore writes working-tree files; **Git write commands** are reserved for explicit Git rollback via `/undo`
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `/undo [--files-only\|--conv-only] [--git]` | Undo the latest agent turn that changed something. In the TUI you choose: **Files + conversation / Conversation only / Files only**; if the turn touched HEAD / commits / the index, a fourth option **[4] Files + conversation + git state** is added |
+| `/undo [--files-only\|--conv-only] [--git]` | Undo the latest eligible changed turn on the current branch. In TUI, choose **Files + conversation / Conversation only / Files only** when conversation undo is available; otherwise only file undo is offered. **[4] Files + conversation + git state** is offered when conversation undo is available, `gitActions` is enabled and the turn recorded Git changes. Flags select the mode only outside TUI. |
 | `/redo` | Redo the last undo (same mode; git actions are not redone) |
-| `/diff [n]` | Show the file changes of the n-th most recent agent turn (default 1): file list with +/- line counts, then a scrollable viewer in the TUI (`↑↓`/`j k` scroll, `Space`/`b` page, `Esc`/`q` close) |
+| `/diff [n]` | Show the n-th most recent turn **with file changes on the current branch** (default 1): file list with +/- line counts, then a scrollable patch viewer in TUI (`↑↓`/`j k` scroll, `Space`/`b` page, `Esc`/`q` close). |
 | `/workspace-history on\|off\|lang zh\|en\|status` | **Project-local** toggle and language (no argument = status). `off` stops new recording, cancels unsettled observations and disables `/undo`, `/redo` and `/tree` file sync; `/diff` still works. `lang zh\|en` (alias `language`) switches the UI language immediately |
-| `/workspace-history recover` | Explicitly resume an interrupted restore after rebinding the project and checking every remaining operation; conflicts preserve the journal and workspace |
+| `/workspace-history recover` | Resume a pending **file** restore for the current session while history is enabled. Checks the remaining operations; a conflict stops recovery and leaves the journal. |
 | `/tree` *(pi built-in, extended)* | Navigating the conversation also restores files. You are asked only if something changed: Files + conversation / Conversation only / Cancel; on a dirty conflict it degrades to conversation only. Never runs git actions |
 
 Tab completion is provided for `/undo` flags and `/workspace-history` subcommands (`on`, `off`, `status`, `recover`, `lang zh`, `lang en`, `language zh`, `language en`).
 
-Print / RPC: `/undo` defaults to "files + conversation"; without `--git` it **never** runs git actions; `/tree` navigation follows files automatically and skips them with a notice on a dirty conflict. Only TUI uses the scrolling patch viewer; RPC returns textual patches through notifications.
+Outside TUI, `/undo` defaults to files + conversation (files only if conversation undo is unavailable). `--files-only` or `--conv-only` selects that mode; `--git` opts into Git rollback when eligible in the default combined mode. `/tree` follows files automatically unless there is a conflict. `/diff` lists files; an RPC client with UI support can choose a file and receive the patch in a notification.
 
 Footer status: `⟲ wh:<turns on this branch>`, `⟲ wh:3 ⚠git` (latest turn changed git state), `⟲ wh:off`.
 
 ## Scope and storage
 
-- Walk up to `.repo/project.list` → repo workspace: started **inside a sub-project** it covers only that sub-project; started at the **workspace root** it covers all sub-projects. No `.repo` → the current git repository. Neither → unavailable (`/workspace-history status` tells you why)
-- Storage is fixed **under the project root**: `.agents/state/workspace-history-for-pi/` if `.agents/` exists, otherwise `.pi/agent/state/workspace-history-for-pi/`. Arbitrary `stateDir` overrides are not accepted, so state cannot be redirected outside the project
-- The state directory contains its own `.gitignore` (`*`), so the project's own `git status` never sees it
+- With an ancestor `.repo/project.list`, use the deepest listed sub-project containing the current directory, or all valid listed projects if outside them. Without that list, use the enclosing Git worktree. If no projects qualify, `/workspace-history status` reports why.
+- State paths are built from the workspace root (the `repo` root or the Git worktree root): `.agents/state/workspace-history-for-pi/` if `.agents/` exists, otherwise `<CONFIG_DIR_NAME>/agent/state/workspace-history-for-pi/` (`CONFIG_DIR_NAME` is normally `.pi`). `stateDir` cannot be overridden in settings; existing directory symlinks still apply.
+- The extension attempts to create a state-directory `.gitignore` containing `*` to hide untracked state files from normal `git status`.
 
 ```
 <stateDir>/
@@ -41,46 +41,49 @@ Footer status: `⟲ wh:<turns on this branch>`, `⟲ wh:3 ⚠git` (latest turn c
 ├── sessions/<sessionId>/
 │   ├── turns.jsonl            # one TurnRecord per turn
 │   ├── restore-journal.json   # present while interrupted; detected on restart, resumed only via recover
-│   ├── git-actions-journal.jsonl  # command, pre-check and result of every repository write
+│   ├── git-actions-journal.jsonl  # attempted Git commands and their results
 │   └── rescue/<time>/<project>/...    # rescue copy taken before git actions (all dirty files + index listing)
 └── logs/workspace-history.log # only when settings.log = true
 ```
 
-Settings (`.pi/settings.json` → `workspaceHistoryForPi`): `enabled`, `gitActions` (default true), `untrackedFiles` (`all`|`normal`), `gitTimeoutMs` (30000), `retainSessions` (3), `maxConcurrency` (8), `log` (false), `language` (`zh`|`en`).
-Toggle priority: `config.json` (written by the command) > `settings.json` > default on.
+For trusted projects, `<CONFIG_DIR_NAME>/settings.json` → `workspaceHistoryForPi` accepts `enabled` (true), `gitActions` (true), `untrackedFiles` (`all` by default, or `normal`), `gitTimeoutMs` (30000), `retainSessions` (3), `maxConcurrency` (8), `log` (false), and `language` (`zh` or `en`).
+Toggle priority: `config.json` (written by the command) > trusted project settings > default on.
+Startup prunes older session directories according to `retainSessions`, except those with a pending restore journal. Shared blobs are not pruned by this setting.
 
 ## Language (English / 中文)
 
 - The UI is bilingual; `/workspace-history lang zh|en` (alias `language`) switches **immediately** and persists in the project-local `config.json`
-- Language priority: `config.json` (command) > `language` in `.pi/settings.json` > system locale (`LC_ALL` / `LC_MESSAGES` / `LANG`; `zh_*` → Chinese, anything else → English) > default Chinese
+- Language priority: `config.json` (command) > trusted project settings > system locale (`LC_ALL` / `LC_MESSAGES` / `LANG`; Chinese locales → Chinese, other locales → English) > default Chinese
 - The `/diff` viewer wraps and truncates by terminal display width (CJK / fullwidth = 2 columns)
-- The only thing that does not change at runtime is the command **description** shown in `/help`; it is fixed when the extension loads — run `/reload` if needed
+- Command descriptions are fixed at registration; changing the UI language does not re-register the commands
 - Git commands, file paths and diff contents are not affected by the language
 
 ## What is recorded
 
-At the start of a turn (in the background, in parallel with the model; only the first tool call waits for it, usually a few milliseconds): run `git status --porcelain=v1 -z` in every repository in scope and store the contents of the files that were **already dirty**; record HEAD, the index fingerprint and the stash pointer.
-At the end of the turn: run `status` again; candidates = start-dirty set ∪ end-dirty set ∪ (`diff --name-only <headBefore> <headAfter>` when HEAD moved); compare content hashes one by one and record only what changed. The **before** of each file comes from: the start snapshot → `headBefore:path` → the index blob (copied into the blob store so it does not depend on the source repo's GC) → absent.
-Also recorded per project: `headMoved`, actual `createdCommitShas` and a safe `resetTarget`, `commitsPushed`, `mergesInRange`, `stagingChanged` (with an index snapshot), `inProgressAfter` (MERGE_HEAD etc.), `stashChanged`. Commit summaries show short hashes instead of attributing commits already on another branch to the current turn.
-Records are persisted to `turns.jsonl`; the session only gets one `wsfp:turn` anchor entry (id, three entry ids, flags — no path lists).
+At turn start, a background observation reads Git status and saves snapshots of paths that are already dirty, along with HEAD, local branch tips, the index fingerprint and the stash pointer. Tool calls wait while this observation is pending.
+At settlement, the extension compares candidates from the before and after status and any HEAD change, checking content hashes, types and known modes. Before content comes from the start snapshot if present; otherwise from the old HEAD tree if HEAD moved, or from the starting stage-0 index if not. Paths with unreadable index blobs are skipped.
+Commit candidates are commits reachable from final HEAD but not from initial HEAD or the initial local branch tips. Pushed status is inferred from local remote-tracking refs. The record also includes the safe reset target when known, merge count, index changes and snapshot, and in-progress/stash indicators.
+Changed turns from completed observations are persisted to `turns.jsonl`; failed observations may leave no record. The session gets a `wsfp:turn` summary entry without path lists; redo state uses a separate custom entry.
 
 ## Safety boundaries
 
-**Read-only**: against the source repositories the extension only runs `status` (`-c core.optionalLocks=false`, no index refresh), `ls-files -s`, `rev-parse`, `cat-file`, `diff --name-only`, `rev-list`, `merge-base`, `ls-tree` and `diff --no-index`.
+**Read-only observation** uses Git queries such as `status` (optional locking disabled), `ls-files`, `for-each-ref`, `diff` and `rev-list`.
 
-**The only write path**: `/undo` → **[4]**; each item is executed after a `ctx.ui.confirm` that shows the **exact command** (`src/git-actions.ts`):
+**Git writes are opt-in**: choose `/undo` option **[4]** in TUI, or pass `/undo --git` outside TUI. With a UI, the planned operations require individual confirmations; without a UI, there is no prompt. The only Git write commands are defined in `src/git-actions.ts`:
 
-| Item | Trigger | Pre-check (any failure refuses that item only) | Command |
+| Item | Trigger | Checks during planning or execution | Command |
 |---|---|---|---|
-| Undo commits | commits created this turn | headBefore is an ancestor of headAfter; no merge in the range; headAfter is still HEAD; a second confirmation if pushed | `git reset --soft <headBefore>` |
-| Switch back to the branch | HEAD moved this turn | the pre-turn commit still exists; every dirty file belongs to this turn's files or the pre-turn dirty set, otherwise refuse and suggest `git stash` | `git checkout -f <ref\|sha>` |
-| Restore the index | the index changed this turn | the current index fingerprint equals the end-of-turn one (you did not stage anything since) | `git update-index -z --index-info` |
+| Undo commits | The turn recorded new commit candidates | The safe `resetTarget` must be an ancestor of the final commit; current HEAD must still match the final ref and commit; merges are refused; pushed commits or a detached HEAD trigger an extra confirmation with UI | `git reset --soft <resetTarget>` |
+| Switch back to the branch | The HEAD ref changed during the turn | The pre-turn commit must exist; if the original branch still exists, its tip must match that commit; dirty paths must belong to the turn or its pre-turn dirty set | `git checkout -f <ref\|sha>` |
+| Restore the index | The index changed and a snapshot exists | Preflight checks the end-of-turn fingerprint; execution rechecks the expected fingerprint after any preceding Git moves and verifies the resulting index | `git update-index -z --index-info` |
 
-Order: full preflight and confirmations → rescue copy → undo commits → switch back → restore turn files and the protected pre-turn dirty set → restore index → verify. Branch tips, HEAD, dirty files and the index fingerprint are checked during planning and execution. Any failure or refusal stops subsequent files, conversation and redo updates, with an explicit warning that some Git actions may already have run. Every executed step is appended to `git-actions-journal.jsonl`. Branch refs created by `repo start` / `checkout -b` are never deleted.
+Order: plan checks and any confirmations → rescue copy when dirty files exist → undo commits → switch branches → restore turn files and the protected pre-turn dirty set → restore and verify the index, as applicable. A refusal or failure stops later work, but earlier writes may remain. Executed Git commands and their results go to `git-actions-journal.jsonl`. Branch refs created by `repo start` / `checkout -b` are not deleted.
 
 Files that were already dirty before a turn but unchanged by the agent form a separate protected set: ordinary undo does not count them as agent changes, while full Git rollback replays their snapshots after checkout. A later user edit to any protected file refuses the operation before any Git write.
 
-**File restore** (`src/restore.ts`) never writes `.git`: temp file + rename, permission bits, symlinks, `unlink` (never recursive directory deletion); paths must stay inside the project, contain no `.git`, and have no symlink ancestors. Content, type and mode are checked both during preflight and immediately before every operation, including chain consistency. Journals store relative paths only and never resume automatically on restart; `/workspace-history recover` rebinds the current scope, checks every remaining step, and handles a crash between writing a file and updating the journal.
+**File restore** (`src/restore.ts`) writes working-tree files, not Git metadata. Files can be replaced via temp file + rename, modes and symlinks restored, and paths unlinked; it never recursively deletes worktree directories. Paths must stay inside the project, contain no `.git` component and have no symlink ancestors. Content, type and mode are checked at preflight and before each operation.
+
+The journal stores relative paths and never resumes automatically. `/workspace-history recover` rebinds projects, checks pending file operations and can recognize writes completed before the journal was updated. It does not complete Git rollback, conversation navigation or redo updates. Recover before starting another file restore, which can replace a pending journal.
 
 ## File map (for review)
 
@@ -89,8 +92,8 @@ extensions/index.ts   entry point, wiring only (CONFIG_DIR_NAME from pi's public
 src/controller.ts     hooks + commands; before_agent_start starts observation, settled/shutdown await persistence
 src/capture.ts        per-turn before/after observation → TurnRecord
 src/restore.ts        plan, dirty check, file restore, restore journal
-src/git-actions.ts    ★ the only module that writes to the repository (three write commands)
-src/git.ts            read-only git wrapper (child_process, Buffer-safe, -z parsing)
+src/git-actions.ts    Git rollback plans and the three Git write commands
+src/git.ts            Git runner and read-only helpers (child_process, Buffer, -z parsing)
 src/workspace.ts      scope resolution (.repo/project.list, git toplevel)
 src/config.ts         storage directory, toggle, settings
 src/store.ts          blob store, turns.jsonl, journals, rescue, cleanup
@@ -102,21 +105,23 @@ tests/                node --test; includes context-guard, real Git safety regre
 scripts/probe.ts      read-only probe of a real tree: scope, storage path, timings
 ```
 
-Tests: `npm test`; type checking: `npm run typecheck` (Node ≥ 22.19; runtime code has no third-party dependencies).
+Tests: `npm test`; type checking: `npm run typecheck`.
 Probe: `node scripts/probe.ts /path/to/workspace`.
 
 ## Known limits
 
-- Covers what `git status` sees: modified / new / deleted / renamed / mode change / symlink, including changes made by bash and scripts; **not** build outputs ignored by `.gitignore`
-- Agent ran `checkout` / `repo start` / `reset` / `commit` via bash: by default only files are restored and copyable git commands are suggested; only **[4]** reverts git state
+- Covers Git-reported paths and paths affected by HEAD changes. Ignored untracked build outputs are not recorded; `untrackedFiles: normal` can omit files within untracked directories. Changes made concurrently during a turn cannot be distinguished from agent edits.
+- Without opting into Git rollback, undo does not run Git write commands and may suggest manual Git commands.
 - `/tree` navigation never runs git actions (replaying git state across many turns is too complex); it only restores files
 - If you changed the same file between turns → `/undo` refuses (dirty check) instead of overwriting your edit
 - In a plain git project the state directory is inside the worktree (self-ignored), so `git clean -fdx` deletes it; back up important history
-- Non-UTF-8 file names are not guaranteed; pi < 1.2 is unsupported; command descriptions are fixed in the language active at load time
-- Automatic Git rollback only runs when commit ownership and a safe resetTarget can be proven; ambiguous histories are refused with manual commands
+- Non-UTF-8 file names are not guaranteed.
+- Commit rollback requires a safe `resetTarget`; stash and in-progress Git states are not replayed.
 - Installing alongside `pi-undo-redo` / `pi-workspace-history` produces `/undo:1` `/undo:2` suffixes; remove them first
 
 ## Try and install (after review)
+
+Requires Git, Node.js ≥ 22.19, and Pi (`@earendil-works/pi-coding-agent`) ≥ 1.2.0.
 
 ```bash
 # try without installing (this run only)

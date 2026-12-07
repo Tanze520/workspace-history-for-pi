@@ -2,36 +2,36 @@
 
 [English](README.md) | **中文**
 
-[pi](https://pi.dev) 扩展：在 **repo / git 工作区的任意目录**启动 pi，都能对 agent 的每一轮改动做 `/undo`、`/redo`、`/diff`。
+[pi](https://pi.dev) 扩展：在 **repo / git 工作区的任意目录**启动 pi，可用 `/undo`、`/redo`、`/diff` 处理 agent 轮次中观察到的工作区变化。
 按子项目记录"每轮改了哪些文件的前后内容"，不做整树快照，所以：
 
-- 14GB / 6 万文件的 repo 工作区，每轮开销约 **30ms**（并行 `git status`），只哈希本轮改动的文件
+- 并行检查各项目中 Git 报告的候选路径，不对整个工作区计算哈希
 - 对 `repo` 布局（`.git` 是指向 `.repo/projects/*.git` 的软链）原生支持；纯 git 项目同样支持
-- **不进入模型上下文**（只注册命令，记录用 `appendEntry` 的 custom entry）
-- **唯一会写仓库的路径**是 `/undo` 的 [4]，逐项确认后执行，且只有三条写命令（见下）
+- **不添加模型工具、不把历史注入模型上下文**：斜杠命令和生命周期钩子使用本地历史及自定义会话条目
+- 文件恢复会写入工作树；只有显式选择 `/undo` 的 Git 回退模式才执行 **Git 写命令**
 
 ## 命令
 
 | 命令 | 作用 |
 |---|---|
-| `/undo [--files-only\|--conv-only] [--git]` | 撤销最近一轮有变化的 agent 操作。TUI 下弹选择：**文件 + 对话 / 仅对话 / 仅文件**；若该轮改过 HEAD / 提交 / 暂存区，再追加 **[4] 文件 + 对话 + 回退 git 状态** |
+| `/undo [--files-only\|--conv-only] [--git]` | 撤销当前分支最近一个可撤销且有变化的轮次。TUI 下能撤销对话时可选**文件 + 对话 / 仅对话 / 仅文件**，否则仅能撤销文件；能撤销对话、`gitActions` 已开启且该轮记录了 Git 变化时，额外提供 **[4] 文件 + 对话 + 回退 Git 状态**。参数仅在非 TUI 下用于选模式。 |
 | `/redo` | 重做上一次撤销（沿用当时的模式；不重做 git 动作） |
-| `/diff [n]` | 查看第 n 个（默认 1）agent 操作的文件差异：先列文件与 +/- 行数，TUI 下可选文件进入滚动查看器（`↑↓`/`j k` 滚动，`Space`/`b` 翻页，`Esc`/`q` 关闭） |
+| `/diff [n]` | 查看当前分支倒数第 n 个**有文件变化**的轮次（默认 1）：先列文件和 +/- 行数，TUI 下可进入滚动补丁查看器（`↑↓`/`j k` 滚动，`Space`/`b` 翻页，`Esc`/`q` 关闭）。 |
 | `/workspace-history on\|off\|lang zh\|en\|status` | **本项目**开关与语言（无参 = status）。`off` 停止新记录、取消未结算观察并禁用 `/undo` `/redo` 与 `/tree` 文件联动，`/diff` 仍可看历史；`lang zh\|en`（别名 `language`）立即切换界面语言 |
-| `/workspace-history recover` | 显式续做中断的文件恢复：重新绑定项目并预检全部剩余操作；冲突时保留 journal 和现场，不自动覆盖 |
+| `/workspace-history recover` | 功能开启时，续做当前会话中断的**文件恢复**。预检剩余操作；遇到冲突即停止，并保留 journal。 |
 | `/tree`（pi 内置，本扩展增强） | 导航对话时同步恢复文件。有变化才询问：文件 + 对话 / 仅对话 / 取消；脏冲突降级为仅对话。不执行 git 动作 |
 
 `/undo` 的参数与 `/workspace-history` 的子命令（`on`、`off`、`status`、`recover`、`lang zh`、`lang en`、`language zh`、`language en`）支持 Tab 补全。
 
-print / rpc：`/undo` 默认"文件 + 对话"，不带 `--git` 时**永不**执行 git 动作；`/tree` 导航自动跟随文件，脏冲突时跳过并提示。TUI 才使用滚动 diff 查看器；RPC 选择文件后通过通知输出文本补丁。
+非 TUI 下，`/undo` 默认恢复文件和对话（不可撤销对话时仅恢复文件）。`--files-only` 或 `--conv-only` 可选模式；满足条件时，默认组合模式可用 `--git` 显式启用 Git 回退。`/tree` 自动同步文件，遇冲突时跳过。`/diff` 会列出文件；支持扩展 UI 的 RPC 客户端可选文件并通过通知接收补丁。
 
 底栏状态：`⟲ wh:<当前分支轮数>`、`⟲ wh:3 ⚠git`（最近一轮含 git 变化）、`⟲ wh:off`。
 
 ## 作用域与存储
 
-- 向上找到 `.repo/project.list` → repo 工作区：在**子项目内**启动只管该子项目；在**根目录**启动管全部子项目。没有 `.repo` → 当前 git 仓库。都不是 → 功能不可用（`/workspace-history status` 给出原因）
-- 存储目录固定在**项目根目录**下：有 `.agents/` → `.agents/state/workspace-history-for-pi/`，否则 `.pi/agent/state/workspace-history-for-pi/`；不接受任意 `stateDir` 覆盖，避免状态写出项目
-- 目录内自带 `.gitignore`（内容 `*`），项目自己的 `git status` 永远看不到它
+- 向上找到 `.repo/project.list` 时：在清单内子项目中启动则选包含当前目录的最深子项目；不在任何子项目内则覆盖全部有效项目。找不到清单时使用当前 Git 工作树。没有可用项目时，`/workspace-history status` 会报告原因。
+- 状态路径从工作区根目录（`repo` 根目录或 Git 工作树根目录）拼接：有 `.agents/` 时用 `.agents/state/workspace-history-for-pi/`，否则用 `<CONFIG_DIR_NAME>/agent/state/workspace-history-for-pi/`（`CONFIG_DIR_NAME` 通常是 `.pi`）。设置不能覆盖 `stateDir`，已有目录软链接仍会生效。
+- 扩展会尝试在状态目录创建内容为 `*` 的 `.gitignore`，让普通 `git status` 不显示该目录内未被跟踪的状态文件。
 
 ```
 <stateDir>/
@@ -41,46 +41,49 @@ print / rpc：`/undo` 默认"文件 + 对话"，不带 `--git` 时**永不**执�
 ├── sessions/<sessionId>/
 │   ├── turns.jsonl            # 每轮记录（TurnRecord）
 │   ├── restore-journal.json   # 文件恢复进行中时存在；重启只提示，需 recover 显式续做
-│   ├── git-actions-journal.jsonl  # 每次写仓库动作的命令、预检、结果
+│   ├── git-actions-journal.jsonl  # 已尝试的 Git 写命令及其结果
 │   └── rescue/<时间>/<项目>/...    # 执行 git 动作前的救援副本（当前所有脏文件 + 索引列表）
 └── logs/workspace-history.log # settings.log=true 时才写
 ```
 
-设置项（`.pi/settings.json` → `workspaceHistoryForPi`）：`enabled`、`gitActions`（默认 true）、`untrackedFiles`（`all`|`normal`）、`gitTimeoutMs`（30000）、`retainSessions`（3）、`maxConcurrency`（8）、`log`（false）、`language`（`zh`|`en`）。
-开关优先级：`config.json`（命令写入） > `settings.json` > 默认开启。
+项目受信任时，读取 `<CONFIG_DIR_NAME>/settings.json` 中的 `workspaceHistoryForPi`：`enabled`（true）、`gitActions`（true）、`untrackedFiles`（默认 `all`，也可用 `normal`）、`gitTimeoutMs`（30000）、`retainSessions`（3）、`maxConcurrency`（8）、`log`（false）、`language`（`zh` 或 `en`）。
+开关优先级：`config.json`（命令写入） > 受信任的项目设置 > 默认开启。
+启动时按 `retainSessions` 清理较早的会话目录，保留仍有待恢复 journal 的会话；此设置不会清理共享 blob。
 
 ## 语言（中文 / English）
 
 - 界面文案支持中英文，`/workspace-history lang zh|en`（别名 `language`）**立即切换**，写入项目本地的 `config.json`，重启后保持
-- 语言优先级：`config.json`（命令） > `.pi/settings.json` 的 `language` > 系统区域（`LC_ALL` / `LC_MESSAGES` / `LANG`，`zh_*` → 中文，其它 → 英文） > 默认中文
+- 语言优先级：`config.json`（命令写入） > 受信任的项目设置 > 系统区域（`LC_ALL` / `LC_MESSAGES` / `LANG`；中文区域用中文，其余用英文） > 默认中文
 - `/diff` 查看器按终端显示宽度折行与截断（CJK / 全角占 2 列）
-- 唯一不随运行时切换的是命令**描述**（`/help` 里的说明），它在扩展加载时确定；需要时 `/reload` 重新加载即可
+- 命令描述在注册时确定；切换界面语言不会重新注册命令
 - git 命令、文件路径、diff 内容本身不受语言影响
 
 ## 记录了什么
 
-每轮开始（后台，与模型思考并行，只有第一次工具调用等它，通常几毫秒）：对作用域内每个仓库跑 `git status --porcelain=v1 -z`，把**开始时就脏**的文件内容存入 blob 库；记录 HEAD、索引指纹、stash 指针。
-每轮结束：再 `status` 一次；候选 = 开始脏集 ∪ 结束脏集 ∪（HEAD 变化时 `diff --name-only <headBefore> <headAfter>`）；逐个比较内容哈希，只记有变化的。每个文件的 **before** 来源于：开始时的快照 → `headBefore:path` → 索引 blob（复制进 blob 库，不依赖源仓库 GC）→ 不存在。
-另外记录标志：`headMoved`、实际 `createdCommitShas` 与安全 `resetTarget`、`commitsPushed`、`mergesInRange`、`stagingChanged`（附索引快照）、`inProgressAfter`（MERGE_HEAD 等）、`stashChanged`。提交摘要显示短哈希，不再把已有分支的提交误算为本轮创建。
-记录持久化到 `turns.jsonl`，会话里只追加一个 `wsfp:turn` 锚点（id、三个 entry id、标志位，不含路径列表）。
+每轮开始时，在后台读取 Git 状态并保存已有脏路径的快照，同时记录 HEAD、本地分支指向、索引指纹和 stash 指针。起始观察未完成时，工具调用会等待。
+轮次结算时，从轮前、轮后 Git 状态及 HEAD 变化涉及的路径中选取候选，比较内容哈希、文件类型和已知权限位。轮前内容优先用起始快照；没有快照时，HEAD 变更则查旧 HEAD 的树，否则查轮前索引的 stage 0。索引 blob 读不到的路径会被跳过。
+提交候选是轮末 HEAD 可达、但轮前 HEAD 和轮前本地分支均不可达的提交。是否推送根据本地远程跟踪引用推断。记录还包括可确定的安全回退目标、合并提交数、索引变化及快照、进行中操作与 stash 标记。
+观察成功且有变化的轮次写入 `turns.jsonl`；观察失败可能没有记录。会话中追加不含路径列表的 `wsfp:turn` 摘要条目，redo 状态使用单独的自定义条目。
 
 ## 安全边界
 
-**只读**：对源仓库只执行 `status`（`-c core.optionalLocks=false`，不刷新 index）、`ls-files -s`、`rev-parse`、`cat-file`、`diff --name-only`、`rev-list`、`merge-base`、`ls-tree`、`diff --no-index`。
+**只读观察**使用 `status`（禁用可选锁）、`ls-files`、`for-each-ref`、`diff`、`rev-list` 等 Git 查询命令。
 
-**唯一的写仓库路径**：`/undo` → [4]，对每一项 `ctx.ui.confirm` 显示**确切命令**后执行（`src/git-actions.ts`）：
+**Git 写命令须显式启用**：TUI 下选择 `/undo` 的 **[4]**，非 TUI 下传 `/undo --git`。有 UI 时会逐项确认拟执行的操作，无 UI 时不弹确认。`src/git-actions.ts` 中仅有以下 Git 写命令：
 
-| 项 | 触发条件 | 预检（任一失败则该项拒绝，不影响其它项） | 命令 |
+| 项 | 触发条件 | 规划或执行时的检查 | 命令 |
 |---|---|---|---|
-| 撤销提交 | 本轮新建提交 | headBefore 是 headAfter 祖先；区间无 merge；headAfter 仍是当前 HEAD；已推送则二次确认 | `git reset --soft <headBefore>` |
-| 切回原分支 | 本轮 HEAD 变化 | 轮前提交仍存在；当前脏文件都属于本轮待重写文件或轮前脏文件，否则拒绝并提示 `git stash` | `git checkout -f <ref\|sha>` |
-| 恢复暂存区 | 本轮暂存区变化 | 当前索引指纹 == 轮末指纹（轮后你没暂存过） | `git update-index -z --index-info` |
+| 撤销提交 | 本轮记录了新提交候选 | 安全的 `resetTarget` 必须是轮末提交的祖先；当前 HEAD 的引用和提交仍须与轮末一致；不处理合并提交；已推送或处于 detached HEAD 时有 UI 则二次确认 | `git reset --soft <resetTarget>` |
+| 切回原分支 | 本轮 HEAD 引用变化 | 轮前提交须存在；原分支若仍存在，其 tip 必须与轮前提交一致；当前脏路径须属于本轮变化或轮前脏路径集 | `git checkout -f <ref\|sha>` |
+| 恢复暂存区 | 索引有变化且有快照 | 预检轮末索引指纹；执行时按前序 Git 动作后的预期指纹复查，并核验恢复结果 | `git update-index -z --index-info` |
 
-执行顺序：全项目预检与确认 → 救援副本 → 撤销提交 → 切回原分支 → 恢复本轮文件与轮前脏文件保护集 → 恢复暂存区 → 核验。分支 tip、HEAD、脏文件和索引指纹在计划与执行阶段都会验证；任一失败或拒绝即停止后续文件、对话和 redo 提交，并明确提示可能存在的部分 Git 动作。每步写入 `git-actions-journal.jsonl`。`repo start` / `checkout -b` 新建的分支引用不会被删除。
+执行顺序：规划检查与可用的交互确认 → 如有脏文件则制作救援副本 → 撤销提交 → 切换分支 → 恢复本轮文件和轮前脏文件保护集 → 恢复并核验暂存区，按实际适用项执行。拒绝或失败会停止后续操作，但此前写入可能保留。已执行的 Git 命令及结果写入 `git-actions-journal.jsonl`。不会删除 `repo start` / `checkout -b` 创建的分支引用。
 
 轮前已经脏、但本轮未修改的文件单独保存为保护集：普通 undo 不把它们算作本轮变化，完整 Git 回退时会在 checkout 后按快照恢复；轮后用户再次修改这些文件则会在任何 Git 写入前拒绝。
 
-**文件恢复**（`src/restore.ts`）永不写 `.git`：临时文件 + rename、恢复权限位、软链、`unlink`（绝不递归删目录）；路径必须位于项目内、不含 `.git` 且没有软链接祖先。内容、类型、权限在预检和每项执行前都检查，连续轮次也做链式校验。journal 只保存相对路径，重启不会自动续做；`/workspace-history recover` 重新绑定 scope、校验全部剩余步骤并兼容写入后未更新 journal 的崩溃点。
+**文件恢复**（`src/restore.ts`）写工作树文件，不写 Git 元数据。可用临时文件 + rename 替换文件、恢复权限和软链接，或 unlink；不递归删除工作树目录。路径不得越出项目，不得含 `.git` 路径段或软链接祖先；预检及逐项执行前都会检查内容、类型和权限。
+
+journal 只保存相对路径，不会自动续做。`/workspace-history recover` 重新绑定项目、检查剩余文件操作，并识别已写入但 journal 尚未更新的情况；不会接着执行 Git 回退、对话导航或 redo 更新。应先续做再发起其他文件恢复，否则新操作可能替换待处理的 journal。
 
 ## 文件地图（便于审核）
 
@@ -89,8 +92,8 @@ extensions/index.ts   入口，只做接线（CONFIG_DIR_NAME 来自 pi 公开�
 src/controller.ts     hook + 命令协调；before_agent_start 建立观察，agent_settled/shutdown 等待结算
 src/capture.ts        每轮前/后观察 → TurnRecord
 src/restore.ts        计划、脏检查、文件恢复、恢复 journal
-src/git-actions.ts    ★ 唯一写仓库的模块（三条写命令）
-src/git.ts            只读 git 封装（child_process，Buffer 安全，-z 解析）
+src/git-actions.ts    Git 回退计划与三条 Git 写命令
+src/git.ts            Git 执行器和只读查询（child_process、Buffer、-z 解析）
 src/workspace.ts      作用域解析（.repo/project.list、git toplevel）
 src/config.ts         存储目录、开关、设置
 src/store.ts          blob 库、turns.jsonl、journal、rescue、清理
@@ -102,21 +105,23 @@ tests/                node --test；含 context-guard、真实 Git 安全反例�
 scripts/probe.ts      只读探测真实树：作用域、存储路径、耗时
 ```
 
-测试：`npm test`；类型检查：`npm run typecheck`（Node ≥ 22.19；运行时代码无第三方依赖）。
+测试：`npm test`；类型检查：`npm run typecheck`。
 探测：`node scripts/probe.ts /path/to/workspace`。
 
 ## 已知边界
 
-- 覆盖 `git status` 看得见的改动：修改 / 新建 / 删除 / 重命名 / 权限位 / 软链，含 bash 与脚本产生的；**不含 `.gitignore` 忽略的构建产物**
-- agent 通过 bash 切分支 / `repo start` / `reset` / `commit`：默认只恢复文件并提示可复制的 git 命令；[4] 才回退 git 状态
+- 覆盖 Git 报告的路径及 HEAD 变化涉及的路径。未跟踪且被忽略的构建产物不记录；`untrackedFiles: normal` 可能漏记未跟踪目录中的文件。轮次中发生的并发修改无法与 agent 的写入区分。
+- 未显式启用 Git 回退时，撤销不执行 Git 写命令，可能提示手动 Git 命令。
 - `/tree` 导航不执行 git 动作（跨多轮重放 git 状态过于复杂），只恢复文件
 - 轮次之间你自己改过同一文件 → `/undo` 拒绝（脏检查），不会覆盖你的改动
 - 纯 git 项目的存储目录在 worktree 内（自隐），`git clean -fdx` 会删掉它；重要历史请自行备份
-- 非 UTF-8 文件名不保证；pi < 1.2 不支持；命令描述在加载时按当时语言固定
-- 自动 Git 回退只处理能够证明提交归属和安全 resetTarget 的历史；无法判断时拒绝执行并给出手动命令
+- 不保证非 UTF-8 文件名能正确处理。
+- 回退提交需要安全的 `resetTarget`；不重放 stash 或进行中的 Git 操作状态。
 - 与 `pi-undo-redo` / `pi-workspace-history` 同装会产生 `/undo:1` `/undo:2` 后缀，安装前建议移除
 
 ## 试用与安装（审核后）
+
+需要 Git、Node.js ≥ 22.19 和 Pi（`@earendil-works/pi-coding-agent`）≥ 1.2.0。
 
 ```bash
 # 不安装，只在本次运行中试用
