@@ -2,149 +2,264 @@
 
 [English](README.md) | **中文**
 
-这个 pi 扩展用 `/diff`、`/undo` 和 `/redo` 查看、撤销或重做一轮里的文件变化，支持普通 Git 仓库和 Android `repo` 工作区。它比较这一轮开始和结束时的两张快照：知道文件变了，但不知道是 Agent、编辑器还是另一个 pi 进程改的。**别把它当作备份。**
+这个 pi 扩展用来**查看、撤销、重做 Agent 在一轮对话里改过的文件**：`/diff` 看改了什么，`/undo` 把文件改回这一轮之前，`/redo` 再把撤销掉的改动做回来。普通 Git 仓库和 Android `repo` 工作区（一个根目录下有多个子仓）都能用。
 
-## 先看一个例子：端口从 8080 改成 9090
+做法很直接：Agent 开始干活前拍一张快照，干完再拍一张，两张一比就知道哪些文件变了、从什么变成了什么。但它**分不清是谁改的**——可能是 Agent，可能是你的编辑器，也可能是另一个 pi 进程。只要文件当前的内容和记录对不上，它就拒绝覆盖。**别把它当备份。**
 
-假设你让 Agent 把 `server.conf` 里的端口改成 `9090`。输入 `/diff` 可以先看改了什么，不会改工作文件。要撤销时，**文件、对话、Git 是三件事**：
+默认设置是"只记录、只查看、不改任何东西"。要真正撤销，得自己选一种模式（见下文「三种模式」）。
 
-| 撤销方式 | 文件里的端口 | pi 对话 | Git 分支、提交、暂存区 |
+## 先弄清三件互相独立的事：文件、对话、Git
+
+一次撤销可以只动其中一件，也可以组合。下表是各种组合**成功之后**的结果：
+
+| 撤销方式 | 工作区里的文件 | pi 对话 | Git（分支、提交、暂存区） |
 |---|---|---|---|
-| 仅文件 | 回到 `8080` | 保留那一轮 | 不变 |
-| 仅对话 | 仍是 `9090` | 回到你提交提示词之前 | 不变 |
-| 文件＋对话 | 回到 `8080` | 回到你提交提示词之前 | 不变 |
+| 仅文件 | 回到这一轮之前 | 不动，这一轮还留在对话里 | 不动 |
+| 仅对话 | 不动 | 退回你发这条提示词之前 | 不动 |
+| 文件 + 对话 | 回到这一轮之前 | 退回你发这条提示词之前 | 不动 |
+| 文件 + 对话 + 回退 git 状态 | 回到这一轮之前 | 退回你发这条提示词之前 | 执行确认框里列出的 Git 动作（见下文「Git 回退」） |
 
-上表说的是操作成功后的结果。如果 Agent 改到 `9090` 后，你又手动改成了 `7777`，插件检查时会发现文件已不是它记下的版本，就不会用旧快照盖掉这次编辑。
+默认的 `readonly` 模式下这些都不能用；`review` 模式只有"仅文件"；"含对话"和"Git 回退"只在 `direct` 模式下提供。
 
-含对话的撤销成功后，有输入框的客户端会把原提示词填回去，但**不会自动发送**。撤的是 pi 接下来看到的对话位置，不是替你向模型再发一条消息。
+## 举个例子：端口从 8080 改成 9090
 
-## 日常命令和默认行为
+假设你让 Agent 把 `server.conf` 里的端口改成 `9090`。
 
-| 命令 | 怎么用 |
+- 先 `/diff`：看到 `server.conf` 从 `8080` 变成 `9090`。这一步不碰任何文件。
+- 撤销时选"仅文件"：端口回到 `8080`，对话里这一轮还在，Git 也不变。（`review` 模式下没有菜单，改成先 `--dry-run` 再 `--apply=<摘要>`。）
+- 如果 Agent 改成 `9090` 之后，你自己又把它改成了 `7777`：扩展一查，文件和它记录的 `9090` 对不上，就**拒绝覆盖你的修改**，什么都不写。
+- 如果撤销包含对话：对话退回你发这条提示词之前。有输入框的客户端会把原来的提示词填回输入框，但**不会自动发送**。
+- 撤销之后可以 `/redo` 重做（`review` 模式下同样要先预览再执行）。重做只重放文件，不重放 Git 动作。
+
+## 默认（readonly 模式）能用的命令
+
+| 命令 | 作用 |
 |---|---|
-| `/diff [n]` | 看当前对话分支上，倒数第 `n` 个含文件变化的记录。省略 `n` 就看最近一个。 |
-| `/undo` | 撤销当前对话分支上最近一轮符合条件的记录。无参数时，交互终端只列出可用选项；print / RPC 默认**仅文件**。 |
-| `/redo` | 重做最近一次可重做的撤销；需要仍在对应的对话位置。提交新输入或手动切换对话分支会使旧 redo 失效。它不会重放 Git 动作。 |
-| `/workspace-history status` | 看实际子仓、根文件白名单、存储位置、树联动和最近警告。 |
-| `/workspace-history off`、`/workspace-history on` | 关闭或开启本项目的记录与恢复。关闭后仍可用 `/diff` 查旧记录；不会删除历史，也不会立即叫停另一个已运行会话的后台采集。 |
-| `/workspace-history lang zh`、`/workspace-history lang en` | 按项目设置中文或英文。 |
+| `/workspace-history diff [n]` | 看当前对话分支上倒数第 `n` 个有文件变化的记录；省略 `n` 看最近一个。先列出文件和增删行数；有界面的客户端可以再选一个文件看补丁。交互终端里是一个查看器：↑↓ 或 j/k 滚动，Space/b 翻页，g/G 跳到开头/结尾，q、Esc 或 Enter 关闭。关闭记录后仍然可用。 |
+| `/workspace-history undo --dry-run` | 只检查、不写入：核对每个文件当前的内容和保存的历史数据，逐项列出将要"创建 / 替换 / 删除"的文件及其前后状态，最后给出一个计划摘要（64 位十六进制）。 |
+| `/workspace-history status` | 显示：开关状态、模式、未跟踪文件策略、实际作用的仓库列表、根文件白名单、状态目录、逻辑状态用量、语言、`/tree` 联动开关、当前分支的记录数、最近一次警告、被跳过的子仓。 |
+| `/workspace-history settings` | 打开设置页，记录开关、模式和语言都在这里改（0.2.0 的 `on` / `off` / `lang` / `mode` 子命令已并入并移除，再输入会得到用法提示）。交互终端里是一个页面（和 pi-open-tui 的设置页用同一套组件）：`Tab`/`←`/`→` 在「开关」和「settings.json（只读）」两个页签间切换，`↑`/`↓` 移动，`Enter`/`Space` 更改，`Esc`/`q` 关闭；改动立即写入 `config.json` 并生效。关闭记录后：当前会话立即停止记录（正在进行的那一轮不会保存）；`/undo`、`/redo` 和 `/tree` 联动停用；`/diff` 还能看；不删除任何历史；另一个正在运行的会话要等它 `/reload` 才会停下采集，但它之后的恢复命令会被拒绝。模式菜单里的 `default` 会清掉设置页写入的模式标记，回落到 `.pi/settings.json`。选 `direct` 要在那一行再按一次 `Enter` 确认（RPC 里是确认框）。恢复正在进行时不能改。其他设置在第二个页签只读展示。RPC 客户端用选择对话框逐项设置；print 模式只打印当前设置和修改方法（手动编辑 `config.json` 或 `.pi/settings.json`）。 |
 
-如果 `/undo`、`/redo` 或 `/diff` 与别的扩展撞名，用 `/workspace-history undo`、`/workspace-history redo` 或 `/workspace-history diff` 来明确调用本扩展。**命令名不冲突，并不等于两个扩展不会同时动文件。**
+设置 `shortCommands: true` 之后，才会额外注册 `/undo`、`/redo`、`/diff` 三个短命令；下文为了省事都用短写。如果别的扩展也注册了同名命令，用 `/workspace-history undo` 这样的全名就能明确指向本扩展。但**命令名不冲突，不等于两个扩展不会同时改文件**。
 
-项目要先在 pi 中设为可信，否则扩展不启动 Git，也不创建历史。它不会把快照塞进模型请求，不改系统提示，也不注册模型工具。**Git 回退默认关闭，但「仅文件」撤销照样会改磁盘上的文件。** 如果只想看，先用 `/diff`。
+几个前提：
 
-### 过渡期安全控制
+- 项目必须先在 pi 里设为可信。否则扩展不执行 Git、不创建历史，`/workspace-history status` 只会显示"不可用"，原因是未信任此项目；设为可信后 `/reload`。
+- 本扩展**只认工作区根目录**（Git 仓库根或 repo 根）下的 `.pi/settings.json`，所有设置都写在它的 `workspaceHistoryForPi` 字段下。如果你在子目录里启动 pi，pi 自己读的是子目录的 `.pi/`，本扩展读的仍是根目录那一份。
+- 扩展不往模型请求里塞快照，不改系统提示词，不注册模型工具。
+- 交互终端的状态栏会显示 `⟲ wh:N`（当前对话分支上有 N 轮带变化的记录）、`⟲ wh:readonly`、`⟲ wh:off`，或者 `⟲ wh`（还没有记录）；最近一轮涉及 Git 变化时再加 `⚠git`。
 
-安全默认值现在是 `mode: "observer"`、`untrackedFiles: "no"` 和 `shortCommands: false`：只记录和查看变化，不允许本扩展恢复文件、移动对话、执行 Git 或续做恢复日志。推荐的隐私保守配置已经是默认值：
+## 三种模式：readonly（默认）、review、direct
+
+模式有两种改法：设置页 `/workspace-history settings`，改动写进状态目录的 `config.json`，当前会话立即生效；或者改工作区根目录 `.pi/settings.json` 里的 `mode`，改完要 `/reload`。设置页写入的标记优先于 `settings.json`，模式菜单里选 `default` 可以清掉它。旧名 `observer` / `restore` / `legacy` 是别名，完全等价。
+
+| `mode` | 记录历史 | `/diff`、`--dry-run` | 仅文件的撤销和重做 | 含对话的撤销、`/tree` 联动 | Git 回退 | `/workspace-history recover` |
+|---|---|---|---|---|---|---|
+| `readonly`（默认，只读） | 会 | 会 | 不会 | 不会 | 不会 | 不会 |
+| `review`（审查后写入） | 会 | 会 | 会，但要两步确认 | 不会 | 不会 | 会 |
+| `direct`（直接执行） | 会 | 会 | 会 | 要加 `treeRestore: true` | 还要加 `gitActions: true` | 会 |
+
+### readonly：只读，只记录、只查看
+
+默认值。除了上面的命令，其余一律拒绝，并提示 readonly 模式只允许记录、diff 和 dry-run。发现上次没做完的恢复日志会提示，但不会替你续做。`treeRestore`、`gitActions` 在这个模式下不起作用。
+
+### review：审查后写入，仅文件，先预览再执行
+
+用 `/workspace-history settings`（模式里选 review），或者在工作区根目录的 `.pi/settings.json` 里设置：
 
 ```json
 {
   "workspaceHistoryForPi": {
-    "mode": "observer",
-    "untrackedFiles": "no"
+    "mode": "review"
   }
 }
 ```
 
-`observer` 是写权限策略，不是 `enabled` 记录开关。采集、`/diff`、`/workspace-history status` 和文件级 `/undo --dry-run` 仍可使用。未完成 Journal 仍会显示警告，但 observer 不会续做它。`shortCommands: false` 时请使用 `/workspace-history ...` 形式；只有显式开启短命令才注册 `/undo`、`/redo` 和 `/diff`。
+然后分两步。先预览：
 
-`/undo --dry-run` 或 `/undo --files-only --dry-run` 会执行完整的文件前置检查和 blob 校验，逐项列出创建、替换、删除及计划摘要。摘要只标识这次预览，不代表后续写入授权。当前不支持对话或 Git 组合 dry-run，真正执行时仍须重新校验。
+```text
+/workspace-history undo --files-only --dry-run
+```
 
-`untrackedFiles: "no"` 会把未跟踪文件的内容排除在采集和恢复之外：撤销不会删除新建未跟踪文件，但也无法通过本扩展撤销它的创建。如果被排除文件在一轮开始前已经存在，后来又被加入 Git 索引，本轮会失败闭合，不会把它误判成轮前不存在。没有记录策略的旧历史显示为 `unknown`。
+输出里有一行"计划摘要"。看清楚之后，带着摘要执行：
 
-需要旧命令和旧撤销行为时，显式设置 `mode: "legacy"`、`untrackedFiles: "all"` 和 `shortCommands: true`。需要经过审查的仅文件写入时，改用 `mode: "restore"`：先运行 `/workspace-history undo --files-only --dry-run`，再运行 `/workspace-history undo --files-only --apply=<摘要>`；redo 同样分两步。摘要错误或过期会拒绝，执行前还会重新完整校验。当前 restore 模式有意不支持对话或 Git 组合写入；这些能力在事务协议升级前仅由 legacy 兼容模式提供。
+```text
+/workspace-history undo --files-only --apply=<计划摘要>
+```
 
-### 什么时候能撤对话？
+- 摘要不对，或者期间计划变了，都会拒绝；真正写入之前会把所有检查重新做一遍。不带 `--files-only`、或者想用它做对话 / Git 组合，也都会被拒绝。
+- `/redo` 同样两步：`/workspace-history redo --files-only --dry-run`，再 `redo --files-only --apply=<摘要>`。
+- 这个模式**有意不支持**含对话的撤销和 Git 回退。
+- 写入使用 Journal v3：每改一个文件记一次进度；中途失败时会尝试把已改的文件按相反顺序改回去，但只在该文件仍然和本次事务的目标完全一致时才改。如果中间有别的程序改过它，就停下来，保留一份 `compensating`（补偿中）状态的日志等你处理。
 
-`/tree` 是 pi 自带的对话导航命令。本扩展不替换它。默认的 `treeRestore: false` 下，本扩展不会随 `/tree` 写文件，也不提供本扩展的对话撤销。
-
-只有确定**这个工作区只由本扩展负责恢复文件**，才在工作区根的 `.pi/settings.json` 里给 `workspaceHistoryForPi` 设置 `treeRestore: true`。同一个开关同时打开「含对话的撤销」和「`/tree` 文件联动」，不是只打开其中一个。撤对话之前还要确认应该退到哪一轮。扩展会拒绝检测到的冲突，但找不到冲突不代表没有其他插件在写文件。
-
-- 明确选择模式可用 `/undo --files-only`、`/undo --conv-only`、`/undo --with-conversation`。前者只动文件，后两者分别退对话、一起退文件和对话。
-- 开启联动后，假设两轮先后把端口改成 `9090`、`9999`。用 `/tree` 回到第一轮结束处：在交互终端选择「文件＋对话」，端口也能退回 `9090`；一旦发现冲突，只能继续退对话或取消。非交互客户端触发树导航时不弹这张菜单，遇到冲突会跳过文件恢复并提示。无论哪种模式，`/tree` 联动都不会切 Git 分支。
-- 如果导航取消，本扩展不写文件。如果对话已经移走，文件随后冲突或恢复失败，会提示只完成了一部分。
-
-## Git 回退：回到 `main`，保留 `feature/x` 的提交
-
-比如轮前在 `main` 的提交 **A**。Agent 新建并切到 `feature/x`，改了 5 个文件，提交为 **B**。普通「文件＋对话」不会切分支：文件可能恢复了，Git 仍在 `feature/x` 的 B，因此可能看到未提交改动。
-
-如果选择「文件＋对话＋回退 Git 状态」，且**这一轮只涉及一个 Git 仓，能用普通切换还原轮前状态**，结果是：
-
-- 当前分支切回 `main` 的 **A**，文件和暂存区（下次提交准备使用的内容）由正常切换恢复。
-- `feature/x` 仍指向 **B**。**没有删分支、没有撤掉 B**。这次切换不进入 `/redo`，也会清掉旧的重做记录，避免把 B 的文件误写回 `main`。要继续 B 上的工作，先检查工作区，再自行切回 `feature/x`。
-- 如果 `main` 已经前进到 **C**、`feature/x` 不再是 **B**，或者文件或暂存区有后来改动，就拒绝切换。不强制覆盖。如果对话已经退回、Git 随后失败，会明确提示只做完了一部分。
-
-这个选项默认关闭。要使用它：
-
-1. 在可信项目的 `.pi/settings.json` 中，把 `workspaceHistoryForPi` 下的 `treeRestore` 和 `gitActions` 都设为 `true`。仍然只开一个负责恢复的扩展。
-2. 本轮记录了当前分支或提交的位置变化、新提交或暂存区变化，而且对话位置能核对时，菜单才会显示这个选项。**显示选项不等于保证能执行**，确认前后都还要检查实际状态。
-3. 非交互终端模式要明确传 `/undo --git`，且客户端必须支持确认。
-
-这个例子只切分支。**其他 Git 回退可能移动本地分支指向的提交或改暂存区**，执行前先看确认框里写的具体动作。
-
-## 从哪里启动，决定记录哪里
-
-- **普通 Git 仓库：** 当前目录或上层没有 `.repo/` 时，使用当前 Git 工作树。
-- **Android `repo` 工作区：** 在根目录启动，按 `.repo/project.list` 查看清单内的子仓；从一个子仓里启动，只看它所在的仓。仓库套在仓库里时，用最内层那个。如果清单出错、被改动或有子仓不可用，扩展不会拿缺了一部分的范围去恢复。用 `/workspace-history status` 看原因，解决后再重新加载。
-- **根目录散落的文件：** 即使从 repo 根目录启动，像 noddy 的 `build_f136.sh` 这样的根部脚本也不属于任何子仓。要记录它，在可信的工作区根目录的 `.pi/settings.json` 中点名：
+### direct：直接执行，0.1.x 的完整行为
 
 ```json
 {
   "workspaceHistoryForPi": {
-    "rootFiles": ["build_f136.sh"]
+    "mode": "direct",
+    "untrackedFiles": "all",
+    "shortCommands": true
   }
 }
 ```
 
-这份白名单**只在从 repo 根启动时生效**，不对根文件运行 Git。只能填具体相对文件名，不接受目录、通配符、Git 元数据、状态目录、跨界路径或和子仓重叠的路径。后来移出白名单的文件，不能靠旧记录重新取得恢复权限。子仓内默认会记录未被 Git 忽略的未跟踪文件；被忽略的内容不在普通采集范围内。
+短命令、菜单选择、含对话的撤销、`/tree` 联动（需 `treeRestore: true`）、Git 回退（还需 `gitActions: true`）都在这里。`/undo` 不带参数时，交互终端会弹菜单：文件 + 对话、仅对话、仅文件、文件 + 对话 + 回退 git 状态、取消，只列当前可用的；print 和 RPC 模式没有菜单，默认只做"仅文件"。想指定模式就加参数。文件写入使用 Journal v2：中断后只能“继续做完”，不会自动回退已经改过的文件。
 
-## 记录开销和限制
+注意：直接改文件里的 `mode`、`treeRestore`、`gitActions` 或根文件白名单之后，正在运行的会话会拒绝继续写入，直到 `/reload`；用设置页切换则当前会话立即生效，别的会话若模式不同，同样在 `/reload` 前被拒绝写入。设置页里选 `direct` 要再按一次 `Enter` 确认，提醒你它是保护最少的模式。切模式不用重录历史，之前记录的轮次直接可用。
 
-首个工具可能要等轮前采集；轮末还要检查受影响的文件和 Git 索引。即使仓库是干净的，大索引也有检查成本。**一次 `git status` 的时间不等于完整一轮的采集时间。** 如果超出限制，或者读不出需要的文件或 Git 对象，这一轮可能没有可用的历史记录，不会把「读不到」当成「原来没有这个文件」。仅有残留的 `REBASE_HEAD` 不会产生可撤销轮次。
+## 什么时候能撤对话？（仅 direct 模式）
 
-| 项目设置（`workspaceHistoryForPi`） | 默认值 | 限制什么 |
-|---|---:|---|
-| `maxFileBytes` | 16 MiB | 单个采集文件 |
-| `maxTurnBytes` / `maxPathsPerTurn` | 64 MiB / 4096 | 一轮采集的字节数和路径数 |
-| `turnTimeoutMs` | 60000 ms | 轮前与轮末采集合计，不含 Agent 执行任务的时间 |
-| `gitTimeoutMs` / `maxGitOutputBytes` | 30000 ms / 16 MiB | 每条 Git 命令的时间和输出（stdout、stderr 合计） |
-| `maxConcurrency` | 8 | 并发上限，可配置到 16 |
-| `maxStoreBytes` | 512 MiB | 共用快照对象的大小 |
-| `maxStateBytes` | 512 MiB | 整个状态目录的逻辑内容，包括配置、日志、Journal、救援副本和原子替换余量 |
-| `retainSessions` | 3 | 历史会话保留策略；不能据此删除仍在用的会话 |
+`/tree` 是 pi 自带的对话导航命令，本扩展不替换它。默认 `treeRestore: false`，本扩展既不随 `/tree` 改文件，也不提供自己的"含对话"撤销。
 
-还可设置 `enabled`、`language`、`log`、`untrackedFiles`。`/diff` 有单独的预览上限，例如单文件前后合计 1 MiB、列表最多 256 个路径、补丁最多 256 KiB / 4000 行。**预览省略不代表快照丢了。**
+要出现含对话的选项，得同时满足：
 
-## 历史放在哪；中断了怎么办
+1. `mode: "direct"`；
+2. 工作区根目录的 `.pi/settings.json` 里 `treeRestore: true`。这是你的承诺：**这个工作区只有本扩展负责恢复文件**。同一个开关同时打开"含对话的撤销"和"`/tree` 联动恢复文件"，不能只开一个；
+3. 当前对话位置正好停在这一轮的末尾——中间没有发过新提示词，也没有手动切换过分支。
 
-历史放在**工作区根目录**，不写进 pi 的全局配置目录。首次创建时，有 `.agents/` 就用 `.agents/state/workspace-history-for-pi/`，否则用 `.pi/agent/state/workspace-history-for-pi/`。已有目录会继续用；如果两个状态目录都存在，插件会拒绝自行选择。
+扩展还会查一下有没有装已知会冲突的扩展（比如 pi-undo-redo），有就拒绝。但没查到不代表没有别的扩展在写文件。另外，由扩展 API 以自定义消息触发的那一轮只能恢复文件，不能撤对话。
 
-状态可能含未提交的源码和其他敏感内容，不要共享或提交。会删除 Git 忽略文件的清理操作也可能删掉状态。用支持 Node 内置 SQLite 文件锁的本地文件系统；在 在 POSIX 上，扩展会拒绝不安全的共享可写上级目录，不会擅自改那些目录的权限。历史和动作日志另有上限，旧版救援副本和文件系统开销不算在 `maxStoreBytes` 内，但会算入 `maxStateBytes`；少量固定记账开销以及文件系统块/inode 开销除外。失败写入可能保守高估用量，离线 GC 会重新校准。物理剩余空间检查仍独立执行。已接纳的 Journal 进度和租约关闭等管理写入可以暂时超过逻辑配额，以便安全结束；后续普通写入会被拒绝。
+- 想明确指定，用 `/undo --files-only`（只动文件）、`/undo --conv-only`（只退对话）或 `/undo --with-conversation`（文件 + 对话）。
+- `/tree` 联动的例子：两轮先后把端口改成 `9090`、`9999`。用 `/tree` 回到第一轮结束处，交互终端会问：文件 + 对话，还是仅对话？选"文件 + 对话"，检查通过后端口回到 `9090`；检查发现冲突，就只能选"仅对话"或取消。非交互客户端（RPC、print）没有这个菜单：检查通过就自动恢复文件，有冲突就跳过文件恢复并提示。`/tree` 联动**不做任何 Git 动作**，不切分支。
+- 导航被取消：不写任何文件。对话已经移走、文件随后恢复失败：会提示失败，这时对话和文件可能对不上。
+- `/undo` 之后可以 `/redo`。新的提示词、手动的分支切换、完成一次 `recover` 都会让 redo 失效。
 
-**恢复不是「要么全成，要么全退」。** 插件先校验，再逐个替换文件、记录进度。`restore` 模式的仅文件写入使用 Journal v3，并固定写入前内容作为救援引用；失败时尝试逆序补偿已执行前缀，但只有文件仍精确匹配本事务目标才会写回。第三方编辑会立即停止补偿，并保留 `compensating` Journal 供显式恢复。legacy 仍使用 v2 只向前续做的行为。第三个文件写入时磁盘满了，前两个可能已经恢复，补偿本身也可能失败。锁能协调配合的 pi 进程，但不能阻止编辑器保存。如果不能容忍并发保存被覆盖，只用 `/diff` 查看，或在独立工作树里做恢复。可选隔离后端仍处于设计门槛阶段，见 `docs/worktree-backend.md`。
+## Git 回退：回到 main，保留 feature/x 和它的提交（仅 direct 模式）
 
-| 看到的日志 | 该怎么办 |
-|---|---|
-| `restore-journal.json` | 这是文件恢复进度。核对现场后，在原会话运行 `/workspace-history recover` **继续未做完的步骤**，不是把已做的回滚。其他会话有未完成的文件恢复时，新恢复会被拒绝。任何显式完成的恢复都会使 redo 条目失效，而不是猜测并重建不确定的撤销/重做意图。 |
-| `git-intent.json` | Git 回退可能只做了一部分，也可能阻止后续写入、清理或启动。保留日志，先人工核对分支、提交、暂存区和文件；`recover` 不清除或重放这份日志。 |
+假设轮前在 `main` 的提交 **A**。Agent 新建并切到 `feature/x`，改了 5 个文件，提交为 **B**。
 
-**旧版升级：** 先关闭旧会话、备份状态，新版用会话租约标记谁还在使用历史；不要让不支持这种标记的旧版跟新版同时写同一个状态目录。没有可靠轮次关联的旧记录只供 `/diff` 预览，不允许自动撤销或重做，包括仅文件模式。
+**只选"文件 + 对话"：** 扩展不切分支。文件回到轮前内容，Git 仍停在 `feature/x` 的 B，所以 `git status` 会显示未提交改动。扩展会列出可以手动执行的命令（比如 `git checkout main`、`git reset --soft <A>`），只是提示，不会替你执行。
 
-**离线维护：** 关闭所有 pi 会话后，在源码目录运行 `node scripts/maintenance.ts`，再加下列参数。不要为了让报错消失直接删除日志或租约。
+**选"文件 + 对话 + 回退 git 状态"：** 如果这一轮只涉及一个 Git 仓，并且能通过普通的分支切换还原，那么：
+
+- 确认框里写着将要执行的 `git checkout` 命令（带 `--no-overwrite-ignore --no-guess --no-recurse-submodules` 这几个保险参数），并说明保留 `feature/x` 及其提交 B。确认后切回 `main` 的 **A**，文件和暂存区（下次提交准备使用的内容）由这次切换恢复。
+- `feature/x` 仍指向 **B**。**没有删分支，也没有撤掉 B。** 这次切换不进入 `/redo`，旧的 redo 记录也会被清空，避免把 B 的文件重放到 `main` 上。想继续 B 上的工作，自己切回 `feature/x`。
+- 下面任一情况都会拒绝，绝不强制切换：`main` 已经前进到 **C**；`feature/x` 不再指向 **B**；执行当时工作区或暂存区有任何改动（包括未跟踪文件）；确认之后现场又变了。
+- 如果对话已经退回、Git 随后失败，扩展会明确提示只完成了一部分。
+
+这个例子只切分支。Git 回退还可能做别的动作，所以**执行前一定看清确认框**。Git 回退是本扩展里唯一会改动 Git 仓库的操作，而且只有下面三条命令；不强制切换、不 `stash`、不 `clean`、不 `reset --hard`，执行时还会禁用 Git 钩子。"切回原分支"和"撤销提交"都要求执行当时 `git status` 完全干净（连未跟踪文件都不能有），所以 Agent 的改动如果没全部提交，Git 回退会被拒绝，只剩文件撤销。
+
+| 动作 | 实际命令 | 什么时候会做 | 做完的结果 |
+|---|---|---|---|
+| 切回原分支 | `git checkout --no-overwrite-ignore --no-guess --no-recurse-submodules <分支> --` | 本轮 HEAD 换了分支。轮前就是 detached HEAD 时，以 detached 方式切回轮前提交；轮前的分支已经不存在或移动过，就拒绝 | 回到轮前分支，文件和暂存区由切换恢复；本轮新建的分支和提交都保留 |
+| 撤销提交 | `git reset --soft <轮前提交>` | Agent 在同一分支上提交了新提交，区间内没有 merge 提交 | 分支指针退回轮前提交；文件和暂存区先不动，随后由扩展按记录恢复。提交可能已推送、或 HEAD 是 detached 时，要二次确认 |
+| 恢复暂存区 | `git update-index -z --index-info` | 本轮暂存区变了，而且 HEAD 也动过、或者本轮没有文件变化 | 暂存区恢复到轮前快照；先在私有的 `index.lock` 里构建并核对，再替换 |
+
+要启用它：
+
+1. 在工作区根目录的 `.pi/settings.json` 里，把 `workspaceHistoryForPi` 下的 `mode` 设为 `"direct"`，`treeRestore` 和 `gitActions` 都设为 `true`。仍然只让一个扩展负责恢复文件。
+2. 菜单里只有在本轮记录到分支 / 提交 / 暂存区变化、并且对话位置能核对时，才显示这个选项。**看到选项不等于能执行**：确认前后都会重新检查实际状态。
+3. 非交互终端要明确传 `/undo --git`，而且客户端要能弹出确认框（RPC 或交互终端；print 模式不行）。
+
+## 从哪里启动，决定记录哪些仓库
+
+- **普通 Git 仓库：** 当前目录和上层都没有 `.repo/` 时，记录当前 Git 工作树。
+- **Android `repo` 工作区：** 向上找到 `.repo/` 所在的目录，作为工作区根。
+  - 从根目录启动：记录 `.repo/project.list` 列出的全部子仓（`#` 开头的行和空行忽略）。
+  - 从某个子仓里启动：只记录那个子仓；子仓嵌套时取最内层。启动目录在根目录下、却不在任何子仓里时，和从根目录启动一样记录全部子仓。
+  - 清单读不出来、启动后被改动过、或者某个子仓不是可用的 Git 工作树：扩展**不会**只拿剩下的部分去记录和恢复，而是提示原因并停手（不记录、不恢复）。用 `/workspace-history status` 看原因，修好后 `/reload`。
+- **repo 根目录下的散文件：** 根目录下不属于任何子仓的文件（比如 `build-all.sh`）默认不记录。要记录，在工作区根目录的 `.pi/settings.json` 里点名：
+
+```json
+{
+  "workspaceHistoryForPi": {
+    "rootFiles": ["build-all.sh"]
+  }
+}
+```
+
+规则：
+
+- 只在 `repo` 工作区、并且从根目录启动时生效；其他情况直接忽略。
+- 填相对根目录的准确文件路径（可以带子目录，比如 `scripts/env.sh`）。不能是目录、通配符；不能含 `.git`、`.repo` 或状态目录（`.agents/state`、`.pi/agent/state`）；不能超出工作区；不能和任何子仓（包括被跳过的）重叠；也不能位于嵌套的 Git 工作树里。填错名字会导致扩展初始化失败，`/workspace-history status` 会给出原因。
+- 文件可以还不存在：Agent 新建它会被记录，撤销时会删掉。
+- 对这些文件不执行任何 Git 命令。
+- 某个名字后来从白名单里移除，旧记录就不能再用它恢复文件。
+
+## 会记录什么，不会记录什么
+
+**一轮（turn）** 就是你发出一条提示词，到 Agent 完全停下来为止的整个过程，中间不管它调了多少次工具。每轮结束，扩展把"变了的文件 + Git 状态的变化"写成一条记录；没有任何变化的轮次不记录。
+
+会记录：
+
+- 被跟踪文件的修改、新建、删除、权限位变化、重命名；软链接（记录它指向哪里）；二进制文件（保存内容，`/diff` 里只标"二进制"）。
+- Git 状态：HEAD 有没有动、本轮新建了哪些提交（以及是否可能已推送）、暂存区有没有变、stash 有没有变、有没有进行中的 merge / rebase 等。
+- 未跟踪文件，按 `untrackedFiles` 策略：默认 `"no"` 不记录；`"all"` 或 `"normal"` 记录没有被 Git 忽略的未跟踪文件。
+
+不会记录：
+
+- 被 Git 忽略的文件（`.gitignore` 等），任何策略下都不记录。
+- 默认策略下的未跟踪文件。所以撤销**不会**删除 Agent 新建的未跟踪文件，但它的"新建"也没法通过本扩展撤销。
+
+下面这些情况会让这一轮**没有记录**——扩展宁可不留记录，也不留一份错的：
+
+- 超过下面表里的任何限制，或某条 Git 命令超时。
+- 要读的文件读不出来（权限、I/O 错误）。"读不到"不会被当成"原来没有这个文件"。
+- 碰到处理不了的东西：有未合并（冲突）条目的索引、硬链接、改动的子模块、变化路径里出现目录或特殊文件、索引里的 skip-worktree / assume-unchanged / intent-to-add 标记、路径的上级目录是软链接。
+- `untrackedFiles: "no"` 时，轮前就存在的未跟踪文件在轮内被 `git add`：扩展无法证明它轮前不存在，整轮放弃。
+
+只有残留的 `REBASE_HEAD` 而没有别的变化，不会产生记录；如果一轮有文件变化又带着它，文件照常可撤销，但那个仓库的 Git 回退会被拒绝。
+
+## 开销和限制
+
+Agent 的**第一个工具调用**会等轮前快照拍完再执行（模型的第一次请求不等）。一轮结束还要检查受影响的文件和 Git 索引；仓库是干净的也要读索引，所以**一次 `git status` 的时间不等于一整轮的采集时间**。想实测，用 `node scripts/probe.ts <目录>`。
+
+| 设置（`workspaceHistoryForPi` 下） | 默认 | 最高可设到 | 限制什么 |
+|---|---:|---:|---|
+| `maxFileBytes` | 16 MiB | 128 MiB | 单个文件的大小（包括从 Git 对象取回的旧内容） |
+| `maxTurnBytes` | 64 MiB | 512 MiB | 一轮里读取和保留的总字节数（轮前 + 轮末合计） |
+| `maxPathsPerTurn` | 4096 | 100000 | 一轮里涉及的路径数 |
+| `turnTimeoutMs` | 60000 ms | 300000 ms | 轮前 + 轮末两次观察的总时间；不含 Agent 干活的时间 |
+| `gitTimeoutMs` | 30000 ms | 300000 ms | 单条 Git 命令的超时 |
+| `maxGitOutputBytes` | 16 MiB | 64 MiB | 单条 Git 命令 stdout + stderr 合计的大小 |
+| `maxConcurrency` | 8 | 16 | 并行采集和 Git 命令的并发数 |
+| `maxStoreBytes` | 512 MiB | 32 GiB | 所有会话共用的快照对象总量 |
+| `maxStateBytes` | 512 MiB | 32 GiB | 整个状态目录的逻辑内容量：配置、日志、Journal、救援副本、原子替换的余量 |
+| `retainSessions` | 3 | — | 保留多少个会话目录（含当前会话）；正在使用的会话不会被删 |
+
+填得比上限高的值会被截到上限。其他设置：`enabled`、`language`、`log`（`true` 时在状态目录写 `logs/workspace-history.log`，最多 1 MiB）、`untrackedFiles`，以及前面讲过的 `mode`、`shortCommands`、`treeRestore`、`gitActions`、`rootFiles`。
+
+`/diff` 的预览另有自己的上限：单个文件前后两份合计 1 MiB、列表最多 256 个路径、补丁最多 256 KiB / 4000 行；超出的部分会标"已截断"或"更多文件已省略"。**预览被截断不等于快照丢了。**
+
+## 历史存在哪，怎么配额
+
+- 状态目录在**工作区根目录下**，不在 pi 的全局配置目录里。第一次创建时，根目录有 `.agents/` 就用 `.agents/state/workspace-history-for-pi/`，否则用 `.pi/agent/state/workspace-history-for-pi/`。已有的目录会继续用；两个都存在时扩展拒绝自己挑一个，初始化失败并提示，需要你手动处理。
+- 历史按 pi 会话保存：`sessions/<会话 id>/turns.jsonl` 是记录，`sessions/<会话 id>/git-actions-journal.jsonl` 是 Git 动作日志，文件内容存在 `objects/` 里（按 SHA-256 去重，所有会话共用）。`/new` 开新会话后看不到旧会话的记录；`/resume` 回到旧会话则能看。已关闭的旧会话按 `retainSessions` 保留，多余的在下次启动时清理。
+- 状态目录里有你未提交的文件内容，**不要共享或提交它**。目录权限 0700、文件 0600，并自带一个内容为 `*` 的 `.gitignore`；但"清理被 Git 忽略的文件"之类的操作会把它一起删掉。
+- 要用支持 Node 内置 SQLite 文件锁的本地文件系统。POSIX 上，状态目录的上级目录如果对同组或其他用户可写，扩展会拒绝使用，不会擅自改权限。
+- 配额：历史和动作日志有独立的上限（两个日志合计 128 MiB；`turns.jsonl` 每会话 16 MiB，`git-actions-journal.jsonl` 每会话 4 MiB），不计入 `maxStoreBytes`；它们计入 `maxStateBytes`（1 KiB 固定记账余量和文件系统块 / inode 开销除外）。写入失败时用量可能被多算，离线 `gc` 会重新核对。物理剩余空间单独检查。已接纳的 Journal 进度和关闭租约这类管理写入可以暂时超过逻辑配额，以便安全收尾；之后的普通写入会被拒绝。
+- 显示语言的优先级：设置页写入的 `config.json` > `settings.json` 的 `language` > 系统区域（`LC_ALL` / `LC_MESSAGES` / `LANG` 以 `zh` 开头用中文，否则英文）> 默认中文。设置页写入的 `enabled` 标记同样优先于 `settings.json` 的 `enabled`。
+- 模式的优先级：设置页写入的 `config.json` > `settings.json` 的 `mode` > 默认 `readonly`。设置页每一项都标明当前值来自哪里；模式菜单里的 `default` 会清掉设置页写入的标记。
+
+## 恢复不是"要么全成、要么全退"
+
+扩展先做完整检查，然后一个文件一个文件地替换，每改一个记一次进度。所以：
+
+- 改到第 3 个文件时磁盘满了，前两个可能已经改回去了；`review` 模式的补偿本身也可能失败。
+- 锁只能协调配合的 pi 进程，拦不住你的编辑器保存。如果不能接受并发保存被覆盖，只用 `/diff`，或者到另一个 worktree 里做恢复。
+- 可选的"隔离 worktree 后端"目前只是设计稿，见 `docs/worktree-backend.md`。
+
+| 看到的文件 | 它是什么 | 该怎么办 |
+|---|---|---|
+| `sessions/<会话 id>/restore-journal.json` | 文件恢复的进度。v2 只能向前继续；v3 有 `apply`（正在改）和 `compensating`（正在改回去）两个阶段。 | 先核对工作区，再在**原来的会话**里运行 `/workspace-history recover`，它会把中断的那一步接着做完：`apply` 阶段继续改，`compensating` 阶段继续改回去。别的会话有未完成的恢复时，同一工作区的新恢复都会被拒绝。任何一次显式完成的恢复都会清空 redo 记录，而不是去猜原来的撤销 / 重做意图。`readonly` 模式下 `recover` 不可用。 |
+| `git-intent.json`（在状态目录根） | Git 回退可能只做了一部分。它存在时会阻止所有文件和 Git 写入、`recover`、会话清理，甚至扩展初始化。 | 留着它，人工核对分支、提交、暂存区和文件。`recover` 不会清除，也不会重放它。 |
+
+**升级：** 先关闭旧会话、备份状态目录。这个版本用会话租约（`lease.json` + `lease.lock`）标记哪些会话还在用历史；不要让不支持租约的旧版本和新版本同时写同一个状态目录。旧版本留下的、没有可靠轮次关联的记录只能 `/diff`，不能撤销或重做，仅文件模式也不行。
+
+**离线维护：** 关闭所有 pi 会话，在扩展源码目录运行 `node scripts/maintenance.ts`，再加下面的参数。`ROOT` 填工作区的绝对路径；状态目录必须已经存在。不要为了让报错消失直接删日志或租约文件。
 
 | 参数 | 用途 |
 |---|---|
-| `gc ROOT` | 回收无引用的内容对象；会话活跃、状态不清楚或损坏时拒绝。 |
-| `inspect-tail ROOT SESSION_ID` | 检查历史尾部是否损坏，返回记录数和摘要，不打印提示词和文件内容。 |
-| `repair-tail ROOT SESSION_ID DIGEST` | 核对摘要后修复坏尾行，先保留原文件。 |
-| `release-crashed-lease ROOT SESSION_ID` | 确认旧进程已退出后处理遗留标记，不能抢走活锁。 |
-| `resume-prune ROOT` | 处理先前中断的会话清理。 |
+| `gc ROOT` | 回收没有任何记录引用的对象。有会话可能还活着、状态不确定或已损坏时拒绝。 |
+| `inspect-tail ROOT SESSION_ID` | 检查 `turns.jsonl` 末尾是否损坏，输出有效记录数和整份文件的摘要；不打印提示词和文件内容。 |
+| `repair-tail ROOT SESSION_ID DIGEST` | 摘要对得上才修复坏掉的末尾，原文件先备份成 `turns-damaged-*.bak`。有未完成的恢复日志或 Git intent 时拒绝。 |
+| `release-crashed-lease ROOT SESSION_ID` | 确认旧进程已经退出后，把它遗留的租约标记为关闭；抢不走活进程持有的锁。 |
+| `resume-prune ROOT` | 处理上次中断的会话清理。 |
 
-这里的 `ROOT` 是工作区的绝对路径。
+## 不安装，先试试
 
-## 先试用，不必安装
-
-需要 Git 和 Node ≥ 22.19。真实宿主验收使用 pi 1.8.0，不代表所有其他 pi 版本都通过验收。用可丢弃的仓库和临时 pi 配置，避免影响日常环境：
+需要 Git 和 Node ≥ 22.19。真实宿主验收用的是 pi 1.8.0，不代表其它 pi 版本也验证过。用一个可以随时丢弃的仓库和一份临时 pi 配置，免得影响日常环境：
 
 ```sh
 cd /path/to/disposable-workspace
@@ -152,7 +267,7 @@ trial_agent_dir=$(mktemp -d)
 PI_CODING_AGENT_DIR="$trial_agent_dir" pi --no-extensions -e /absolute/path/to/workspace-history-for-pi/extensions/index.ts
 ```
 
-只授信准备试用的项目。审核并试用通过后，可用 `pi install /absolute/path/to/workspace-history-for-pi` 从本地安装，或用 `pi install git:github.com/Tanze520/workspace-history-for-pi` 从 GitHub 安装。
+只给准备试用的项目授信。审过代码、试过之后，可以从本地安装：`pi install /absolute/path/to/workspace-history-for-pi`，或从 GitHub 安装：`pi install git:github.com/Tanze520/workspace-history-for-pi`。
 
 ## 开发与验收
 
@@ -166,4 +281,4 @@ PI_TEST_HOST_ROOT=/path/to/pi-coding-agent npm run verify:release
 node scripts/probe.ts /path/to/workspace
 ```
 
-`verify:release` 是 POSIX 参考发布门槛。它检查真实 pi 1.8.0 SDK 下的对话位置和文件内容、实际终端列宽、双进程互斥，以及临时目录中的磁盘故障恢复。类型检查失败、任何测试跳过或关键用例缺失，都不算通过。不要在日常仓库演练故障恢复。
+`npm test` 和 `verify:release` 会自动寻找已安装的 pi 1.8 包（通过 peer 依赖，或者 `PATH` 里的 `pi`）；找不到时用 `PI_TEST_HOST_ROOT` 指定。`verify:release` 是 POSIX 平台的发布门槛：用真实的 pi 1.8 SDK 检查对话位置和文件内容、实际终端列宽下的渲染、两个进程之间的互斥，以及在临时目录里注入磁盘错误后的恢复。类型检查失败、任何测试被跳过、关键用例缺失，都算不通过。别在日常仓库里演练故障恢复。
