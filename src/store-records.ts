@@ -45,6 +45,7 @@ export function verifyGcTurn(t: TurnRecord, session: string): void {
         !count(p.commitsCreated) || !count(p.mergesInRange) || [p.indexBeforeFp, p.indexAfterFp].some(s => typeof s !== "string") ||
         ![p.inProgressAfter, p.d0Paths, p.unavailablePaths].every(strs) || (p.createdCommitShas !== undefined && !strs(p.createdCommitShas)) ||
         (p.resetTarget != null && typeof p.resetTarget !== "string") ||
+        (p.untrackedFiles !== undefined && !["all", "normal", "no"].includes(p.untrackedFiles)) ||
         [p.headBefore, p.headAfter].some(h => !h || typeof h.ref !== "string" || (h.sha !== null && typeof h.sha !== "string"))) fail();
     for (const files of [p.files, p.preTurnDirtyFiles ?? []]) {
       for (const f of files) if (!["snapshot", "absent", "headBefore", "index"].includes(f.beforeSource) ||
@@ -64,6 +65,7 @@ export function journalRefs(j: RestoreJournal): Ref[] {
     if (!m(op.mode) || (e != null && ((e.sha256 !== null && (typeof e.sha256 !== "string" || !SHA.test(e.sha256))) ||
         !["file", "symlink"].includes(e.type) || !m(e.mode)))) throw new Error("Invalid restore journal precondition");
     ref(op.write, out); // expected.sha256 describes workspace contents, NOT a stored blob
+    if (op.rescue !== undefined) ref(op.rescue, out);
   }
   return out;
 }

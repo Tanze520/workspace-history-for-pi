@@ -30,6 +30,8 @@ export interface HarnessOptions {
   settings?: Partial<typeof DEFAULT_SETTINGS>;
   otherCommands?: string[];
   trusted?: boolean;
+  /** false uses the production configuration path without legacy test overrides. */
+  useCompatibilityDefaults?: boolean;
 }
 
 export interface LogEntry {
@@ -120,7 +122,11 @@ export class Harness {
         custom: async () => undefined,
       },
     } as unknown as PiCtx;
-    this.runtime = new Runtime(this.pi, ".pi");
+    // Most existing cases are explicit compatibility tests; safe-mode tests override these policies.
+    const policies = opts.useCompatibilityDefaults === false
+      ? opts.settings
+      : { mode: "legacy" as const, untrackedFiles: "all" as const, shortCommands: true, ...opts.settings };
+    this.runtime = new Runtime(this.pi, ".pi", policies);
     this.runtime.register();
     // Session headers are not entries in pi's tree. The first trigger has a null parent.
   }
@@ -129,7 +135,7 @@ export class Harness {
     await this.fire("session_start", { cwd: this.opts.cwd });
     const st = this.state();
     if (!st?.storage || (!st.settings.language && !await readLanguageFlag(st.storage.configPath))) setLang("zh");
-    if (this.opts.settings && st?.ready) Object.assign(st.settings, this.opts.settings);
+
   }
 
   async fire(event: string, ev: unknown): Promise<unknown> {

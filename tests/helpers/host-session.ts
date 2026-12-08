@@ -36,7 +36,7 @@ export async function runGate(manifest: string): Promise<void> {
   process.chdir(cwd);
   await fs.mkdir(path.join(cwd, ".pi"), { mode: 0o700 });
   await fs.writeFile(path.join(cwd, ".pi/settings.json"), JSON.stringify({
-    workspaceHistoryForPi: { treeRestore: true, gitActions: false },
+    workspaceHistoryForPi: { mode: "legacy", shortCommands: true, untrackedFiles: "all", treeRestore: true, gitActions: false },
     compaction: { enabled: false }, retry: { enabled: false },
   }));
   await fs.writeFile(file, versions[0]);

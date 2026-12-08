@@ -1,8 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants as F, promises as fs, type Stats } from "node:fs";
+import { closeSync, constants as F, lstatSync, openSync, promises as fs, type Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { STORE_LIMITS, within } from "./store-limits.ts";
+import { sha256 } from "./util.ts";
 
 export function errno(e: unknown, code: string): boolean {
   return (e as NodeJS.ErrnoException | null)?.code === code;
@@ -40,12 +43,131 @@ const NOFOLLOW = F.O_NOFOLLOW ?? 0;
 export class StoreFiles {
   readonly root: string;
   readonly workspace?: string;
-  constructor(root: string, workspace?: string) {
+  private readonly stateLimit?: number;
+  private readonly usagePath: string;
+  private static readonly accountingReserve = 1024;
+  constructor(root: string, workspace?: string, stateLimit?: number) {
     this.root = path.resolve(root);
     this.workspace = workspace === undefined ? undefined : path.resolve(workspace);
+    if (stateLimit !== undefined && (!Number.isSafeInteger(stateLimit) || stateLimit <= 0)) throw new Error("Invalid maxStateBytes");
+    this.stateLimit = stateLimit;
+    this.usagePath = path.join(this.root, "state-usage.json");
     if (this.root === path.parse(this.root).root || (this.workspace && !inside(this.workspace, this.root))) {
       throw new Error(`State directory must be strictly inside workspace: ${this.root}`);
     }
+  }
+
+  private stateChecksum(bytes: number): string { return sha256(`wsfp-state-bytes-v1:${bytes}`); }
+
+  /** Separate from metadata/workspace locks: config and Git-intent writers share this lock too. */
+  private async withAccountingLock<T>(fn: () => Promise<T>): Promise<T> {
+    await this.directory(this.root, true);
+    const file = path.join(this.root, "accounting.lock");
+    if (!lstatSync(file, { throwIfNoEntry: false })) {
+      try { closeSync(openSync(file, F.O_CREAT | F.O_EXCL | F.O_WRONLY | NOFOLLOW, 0o600)); }
+      catch (error) { if (!errno(error, "EEXIST")) throw error; }
+    }
+    const identity = () => {
+      const st = lstatSync(file);
+      regular(st, file);
+      if (st.size !== 0) throw new Error("Unsafe accounting lock");
+      return `${st.dev}:${st.ino}`;
+    };
+    const id = identity();
+    const until = performance.now() + 5000;
+    for (;;) {
+      let db: DatabaseSync | undefined;
+      try {
+        db = new DatabaseSync(file);
+        db.exec("PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE");
+        if (identity() !== id) throw new Error("Accounting lock changed");
+        const result = await fn();
+        const open = db;
+        db = undefined;
+        open.close();
+        return result;
+      } catch (error) {
+        db?.close();
+        const busy = [5, 6].includes((error as { errcode?: number }).errcode ?? -1);
+        if (!busy || performance.now() >= until) throw error;
+        await delay(12 + Math.random() * 16);
+      }
+    }
+  }
+
+  private async inventoryState(): Promise<number> {
+    let bytes = StoreFiles.accountingReserve;
+    const walk = async (dir: string): Promise<void> => {
+      await this.directory(dir);
+      for (const name of await fs.readdir(dir)) {
+        const file = path.join(dir, name);
+        if (file === this.usagePath) continue;
+        const st = await fs.lstat(file);
+        if (st.isDirectory()) await walk(file);
+        else { regular(st, file); bytes += st.size; }
+      }
+    };
+    await walk(this.root);
+    return bytes;
+  }
+
+  private async readStateUsage(): Promise<number | null> {
+    if (this.stateLimit === undefined) return null;
+    const raw = await optional(() => this.read(this.usagePath));
+    if (!raw) return null;
+    const value = JSON.parse(raw.toString("utf8"));
+    if (value?.version !== 1 || !Number.isSafeInteger(value.bytes) || value.bytes < 0 || value.checksum !== this.stateChecksum(value.bytes)) {
+      throw new Error("Invalid store state accounting");
+    }
+    return value.bytes;
+  }
+
+  private async setStateUsage(bytes: number): Promise<void> {
+    if (!Number.isSafeInteger(bytes) || bytes < 0) throw new Error("Invalid store state byte count");
+    await this.replace(this.usagePath, JSON.stringify({ version: 1, bytes, checksum: this.stateChecksum(bytes) }), false);
+  }
+
+  async stateUsage(): Promise<number> {
+    return await this.readStateUsage() ?? await this.inventoryState();
+  }
+
+  private async reserveState(bytes: number): Promise<void> {
+    const limit = this.stateLimit;
+    if (limit === undefined || bytes === 0) return;
+    await this.withAccountingLock(async () => {
+      const used = await this.stateUsage();
+      if (bytes > limit - used) throw new Error(`Store state quota exceeded (${used} + ${bytes} > ${limit})`);
+      await this.setStateUsage(used + bytes);
+    });
+  }
+
+  private async releaseState(bytes: number): Promise<void> {
+    if (this.stateLimit === undefined || bytes === 0) return;
+    await this.withAccountingLock(async () => {
+      const used = await this.readStateUsage();
+      if (used === null) return;
+      if (used < StoreFiles.accountingReserve + bytes) throw new Error("Invalid store state byte count");
+      await this.setStateUsage(used - bytes);
+    });
+  }
+
+  /** Reconcile logical bytes only while offline maintenance holds the workspace lock. */
+  async reconcileStateUsage(): Promise<void> {
+    if (this.stateLimit !== undefined) await this.withAccountingLock(async () => this.setStateUsage(await this.inventoryState()));
+  }
+
+  /** Bounded management writes must be able to close leases and finish an admitted journal. */
+  async replaceManagement(file: string, data: string | Buffer): Promise<void> {
+    const previous = await optional(() => this.stat(file));
+    await this.replace(file, data, false);
+    if (this.stateLimit === undefined) return;
+    await this.withAccountingLock(async () => {
+      const used = await this.readStateUsage();
+      if (used === null) return;
+      const next = used + Buffer.byteLength(data) - (previous?.size ?? 0);
+      if (next < StoreFiles.accountingReserve) throw new Error("Invalid store state byte count");
+      await this.setStateUsage(next);
+    });
   }
 
   private async checkedDir(dir: string, create: boolean, priv: boolean): Promise<void> {
@@ -161,7 +283,8 @@ export class StoreFiles {
     try { await h.sync(); } finally { await h.close(); }
   }
 
-  private async newFile(file: string, data: string | Buffer, temporary: boolean): Promise<void> {
+  private async newFile(file: string, data: string | Buffer, temporary: boolean, account = true): Promise<void> {
+    if (account) await this.reserveState(Buffer.byteLength(data));
     const h = await this.handle(file, F.O_WRONLY | F.O_CREAT | F.O_EXCL, true);
     try {
       try { await h.writeFile(data); await h.sync(); } finally { await h.close(); }
@@ -176,24 +299,29 @@ export class StoreFiles {
   create(file: string, data: string | Buffer): Promise<void> { return this.newFile(file, data, false); }
 
   /** Atomic replacement under the store mutex; reserve quota BEFORE publishing an object. */
-  async replace(file: string, data: string | Buffer): Promise<void> {
-    await optional(() => this.stat(file)); // includes dangling links and special files
+  async replace(file: string, data: string | Buffer, account = true): Promise<void> {
+    const previous = await optional(() => this.stat(file)); // includes dangling links and special files
     const dir = path.dirname(file);
     const tmp = path.join(dir, `.wsfp-tmp-${randomUUID()}`);
-    await this.newFile(tmp, data, true);
+    await this.newFile(tmp, data, true, account);
     try { await fs.rename(tmp, file); } catch (e) { await fs.unlink(tmp); throw e; }
     await this.syncDir(dir);
+    if (account && previous) await this.releaseState(previous.size);
   }
 
   async append(file: string, data: string): Promise<void> {
     if (!(await optional(() => this.stat(file)))) return this.create(file, data);
     const h = await this.handle(file, F.O_WRONLY | F.O_APPEND);
-    try { await h.writeFile(data); await h.sync(); } finally { await h.close(); }
+    try {
+      await this.reserveState(Buffer.byteLength(data));
+      await h.writeFile(data); await h.sync();
+    } finally { await h.close(); }
   }
 
   async unlink(file: string): Promise<void> {
-    await this.stat(file);
+    const previous = await this.stat(file);
     await fs.unlink(file);
     await this.syncDir(path.dirname(file));
+    await this.releaseState(previous.size);
   }
 }

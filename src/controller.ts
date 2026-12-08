@@ -6,10 +6,10 @@ import { GitRunner } from "./git.ts";
 import { assertNoPendingGitIntent, withGitCompound, planCheckoutBefore, planRestoreIndex, planUndoCommit, rescueSnapshot, type ActionDeps, type GitActionPlan } from "./git-actions.ts";
 import { configureLog, log } from "./logging.ts";
 import { getLang, isLang, setLang, t } from "./i18n.ts";
-import { appliedTurns, applyPreTurnDirtySteps, applySteps, branchIds, buildPlan, checkSteps, describeConflicts, describeSummary, planHasFiles, preflightSteps, preTurnDirtySteps, projectByRel, recoverJournal, stepsForTurn, summarizeFileChanges } from "./restore.ts";
+import { appliedTurns, applyPreTurnDirtySteps, applySteps, branchIds, buildPlan, checkSteps, describeConflicts, describeSummary, planHasFiles, preflightSteps, preTurnDirtySteps, previewSteps, projectByRel, recoverJournal, stepsForTurn, summarizeFileChanges } from "./restore.ts";
 import { Store } from "./store.ts";
 import { ROOT_FILES_REL, projectTurnHasGitChanges, turnHasChanges, type PlanStep, type Project, type ProjectTurn, type RedoItem, type Scope, type Settings, type Storage, type TurnRecord, type UndoMode } from "./types.ts";
-import { nowIso, truncateText } from "./util.ts";
+import { formatBytes, nowIso, truncateText } from "./util.ts";
 import { confirmAction, hasUI, notify, selectChoice, setStatus, showPatch, undoLabels } from "./ui.ts";
 import { checkProject, checkRootFile, checkScope, configureRootFiles, resolveScope } from "./workspace.ts";
 
@@ -122,10 +122,13 @@ export class Runtime {
   private readonly inFlight = new Set<Promise<void>>();
   private readonly pi: ExtensionAPI;
   private readonly configDirName: string;
+  private readonly policyOverrides: Partial<Settings>;
+  private aliasesRegistered = false;
 
-  constructor(pi: ExtensionAPI, configDirName: string) {
+  constructor(pi: ExtensionAPI, configDirName: string, policyOverrides: Partial<Settings> = {}) {
     this.pi = pi;
     this.configDirName = configDirName;
+    this.policyOverrides = policyOverrides;
   }
 
   private state(ctx: ExtensionContext): SessionState {
@@ -176,6 +179,10 @@ export class Runtime {
       setStatus(ctx, "⟲ wh:off");
       return;
     }
+    if (st.settings.mode === "observer") {
+      setStatus(ctx, "⟲ wh:observer");
+      return;
+    }
     const ids = branchIds(ctx.sessionManager.getBranch());
     const turns = appliedTurns(st.turns, ids).filter(turnHasChanges);
     const git = turns.at(-1)?.projects.some(projectTurnHasGitChanges) ? " ⚠git" : "";
@@ -201,18 +208,22 @@ export class Runtime {
   }
 
   private async initSession(ctx: ExtensionContext): Promise<void> {
+    const sessionId = ctx.sessionManager.getSessionId();
+    if (this.states.get(sessionId)?.closing) this.states.delete(sessionId);
     const st = this.state(ctx);
     try {
       if (!ctx.isProjectTrusted()) throw new Error(t("safe.untrusted"));
       const git = new GitRunner(DEFAULT_SETTINGS.gitTimeoutMs, DEFAULT_SETTINGS.maxConcurrency);
       const scope = await resolveScope(ctx.cwd, git);
       const storage = await resolveStorage(scope.workspaceRoot, this.configDirName, { trusted: ctx.isProjectTrusted() });
+      storage.settings = { ...storage.settings, ...this.policyOverrides };
       git.configure(storage.settings.gitTimeoutMs, storage.settings.maxConcurrency, storage.settings.maxGitOutputBytes);
       await configureRootFiles(scope, ctx.cwd, storage.settings.rootFiles);
       st.git = git;
       st.scope = scope;
       st.storage = storage;
       st.settings = storage.settings;
+      this.registerAliases(st.settings.shortCommands);
       configureLog(storage.stateDir, storage.settings.log);
       setLang(await resolveLanguage(storage));
       if (scope.kind === "none") {
@@ -221,7 +232,7 @@ export class Runtime {
         this.updateStatus(ctx);
         return;
       }
-      const store = new Store(storage.stateDir, st.sessionId, { workspaceRoot: scope.workspaceRoot, maxStoreBytes: storage.settings.maxStoreBytes });
+      const store = new Store(storage.stateDir, st.sessionId, { workspaceRoot: scope.workspaceRoot, maxStoreBytes: storage.settings.maxStoreBytes, maxStateBytes: storage.settings.maxStateBytes });
       st.store = store;
       await store.openSession();
       st.enabled = await isFeatureEnabled(storage);
@@ -245,6 +256,7 @@ export class Runtime {
       if (await store.readJournal()) this.warn(ctx, t("recover.pending"));
       if (st.enabled) await store.cleanupOldSessions(st.settings.retainSessions);
       st.ready = true;
+      if (st.settings.mode === "legacy") notify(ctx, t("safe.legacyMode"), "info");
       this.updateStatus(ctx);
       if (scope.skipped.length) this.warn(ctx, t("init.skipped", { list: scope.skipped.join(", ") }));
       void log(`session_start ok scope=${scope.kind} projects=${scope.projects.length} enabled=${st.enabled} lang=${getLang()}`);
@@ -367,7 +379,7 @@ export class Runtime {
   };
 
   private singleTreeWriter(st: SessionState): boolean {
-    if (!st.settings.treeRestore) return false;
+    if (st.settings.mode !== "legacy" || !st.settings.treeRestore) return false;
     try {
       // Command discovery can prove a collision, not absence of other hooks.
       // treeRestore is an explicit operator assertion of exclusive file restoration.
@@ -392,7 +404,10 @@ export class Runtime {
     await checkScope(scope);
     for (const p of scope.projects) if (p.rel !== ROOT_FILES_REL) await checkProject(scope, p, st.git!);
     const current = await resolveStorage(scope.workspaceRoot, this.configDirName, { trusted: ctx.isProjectTrusted() });
-    if (current.stateDir !== st.store!.stateDir || !await isFeatureEnabled(current)) throw new Error(t("safe.scopeChanged"));
+    current.settings = { ...current.settings, ...this.policyOverrides };
+    if (current.stateDir !== st.store!.stateDir || !await isFeatureEnabled(current) ||
+        current.settings.mode !== st.settings.mode || current.settings.treeRestore !== st.settings.treeRestore ||
+        current.settings.gitActions !== st.settings.gitActions) throw new Error(t("safe.scopeChanged"));
     if (scope.rootFiles?.length) {
       // A running session must not keep restore authority after a root filename is revoked.
       for (const name of scope.rootFiles) {
@@ -480,6 +495,7 @@ export class Runtime {
     const st = this.state(ctx);
     if (!st.ready || !st.store || !st.scope) { this.warn(ctx, this.unavailableMessage(st)); return; }
     if (!st.enabled || st.closing) { this.warn(ctx, t("common.disabled")); return; }
+    if (st.settings.mode === "observer") { this.warn(ctx, t("safe.observer")); return; }
     const p = st.store.withWorkspaceWrite(async () => {
       await this.assertWritable(st, ctx, recover);
       await action(st);
@@ -553,11 +569,50 @@ export class Runtime {
     return { ok: true, indexPlans };
   }
 
-  private cmdUndo = (args: string, ctx: ExtensionCommandContext): Promise<void> => this.mutate(ctx, async (st) => {
+  private previewUndo = async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
+    await ctx.waitForIdle();
+    await this.settlePending();
+    const st = this.state(ctx);
+    try {
+      if (!st.ready || !st.store || !st.scope) {
+        this.warn(ctx, this.unavailableMessage(st));
+        return;
+      }
+      await Promise.allSettled([...st.mutations]);
+      const flags = parseFlags(args);
+      if (!flags.valid || !flags.dryRun) throw new Error(t("safe.flags"));
+      if (!ctx.isProjectTrusted()) throw new Error(t("safe.untrusted"));
+      const ids = branchIds(ctx.sessionManager.getBranch());
+      const undone = new Set(st.redo.map((item) => item.turnId));
+      const turn = appliedTurns(st.turns, ids)
+        .filter((item) => item.anchorVersion === 2 && turnHasChanges(item) && !undone.has(item.id))
+        .filter((item) => item.projects.some((project) => project.files.length))
+        .at(-1);
+      if (!turn) {
+        notify(ctx, t("undo.nothing"));
+        return;
+      }
+      const steps = stepsForTurn(turn, "undo", st.scope);
+      const preview = await previewSteps(steps, st.scope, st.store);
+      notify(ctx, t("undo.preview", {
+        digest: preview.digest,
+        lines: preview.lines.join("\n"),
+        untracked: turn.projects.find((project) => project.files.length)?.untrackedFiles ?? "unknown",
+      }));
+    } catch (error) {
+      this.warn(ctx, t("undo.previewFailed", { msg: (error as Error).message }));
+    }
+  };
+
+  private cmdUndo = (args: string, ctx: ExtensionCommandContext): Promise<void> =>
+    parseFlags(args).dryRun ? this.previewUndo(args, ctx) : this.mutate(ctx, async (st) => {
     const ids = branchIds(ctx.sessionManager.getBranch());
     const undone = new Set(st.redo.map((r) => r.turnId));
     const flags = parseFlags(args);
     if (!flags.valid) throw new Error(t("safe.flags"));
+    if (st.settings.mode === "restore" && (!flags.filesOnly || flags.convOnly || flags.withConversation || flags.git || !flags.apply)) {
+      throw new Error(t("safe.applyRequired"));
+    }
     const turns = appliedTurns(st.turns, ids).filter((tp) => tp.anchorVersion === 2 && turnHasChanges(tp) && !undone.has(tp.id));
     const explicitFile = flags.filesOnly || (ctx.mode !== "tui" && !flags.convOnly && !flags.withConversation && !flags.git);
     const turn = turns.filter((tp) => !explicitFile || tp.projects.some((p) => p.files.length)).at(-1);
@@ -584,6 +639,10 @@ export class Runtime {
       onlyProject.headBefore.ref !== onlyProject.headAfter.ref && onlyProject.commitsCreated > 0;
     const steps = stepsForTurn(turn, "undo", st.scope!);
     const protectedSteps = mode === "files+conv+git" ? preTurnDirtySteps(turn, st.scope!) : [];
+    if (st.settings.mode === "restore") {
+      const preview = await previewSteps(steps, st.scope!, st.store!);
+      if (preview.digest !== flags.apply) throw new Error(t("safe.planChanged"));
+    }
     if (mode.includes("files")) await preflightSteps([...steps, ...protectedSteps], st.scope!, st.store!);
     let moved = false, completed = false;
     const move = async () => {
@@ -602,7 +661,7 @@ export class Runtime {
         if (preserveSourceTip) return true; // Git already verified the restored files and index.
       } else if (!(await move())) return false;
       if (mode.includes("files") && steps.length) {
-        const summary = await applySteps(steps, st.scope!, st.store!, { allowAlreadyWritten: mode === "files+conv+git" });
+        const summary = await applySteps(steps, st.scope!, st.store!, { allowAlreadyWritten: mode === "files+conv+git", compensateOnFailure: st.settings.mode === "restore" && mode === "files" });
         notify(ctx, t("undo.filesRestored", { summary: describeSummary(summary) }));
       }
       if (protectedSteps.length) await applyPreTurnDirtySteps(protectedSteps, st.scope!, st.store!);
@@ -638,7 +697,34 @@ export class Runtime {
     if (hints.length) notify(ctx, t("undo.gitHints", { mode, hints: hints.join("\n  ") }));
   }
 
-  private cmdRedo = (_args: string, ctx: ExtensionCommandContext): Promise<void> => this.mutate(ctx, async (st) => {
+  private previewRedo = async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
+    await ctx.waitForIdle();
+    await this.settlePending();
+    const st = this.state(ctx);
+    try {
+      if (!st.ready || !st.store || !st.scope) { this.warn(ctx, this.unavailableMessage(st)); return; }
+      const flags = parseFlags(args);
+      if (!flags.valid || !flags.dryRun) throw new Error(t("safe.flags"));
+      if (!ctx.isProjectTrusted()) throw new Error(t("safe.untrusted"));
+      const item = st.redo.at(-1);
+      if (!item) { notify(ctx, t("redo.nothing")); return; }
+      if (item.originLeaf !== semanticLeaf(ctx)) throw new Error(t("safe.redoOrigin"));
+      const turn = st.turns.find((entry) => entry.id === item.turnId);
+      if (!turn || turn.anchorVersion !== 2 || item.mode !== "files") throw new Error(t("safe.previewFilesOnly"));
+      const steps = stepsForTurn(turn, "redo", st.scope);
+      const preview = await previewSteps(steps, st.scope, st.store);
+      notify(ctx, t("undo.preview", {
+        digest: preview.digest,
+        lines: preview.lines.join("\n"),
+        untracked: turn.projects.find((project) => project.files.length)?.untrackedFiles ?? "unknown",
+      }));
+    } catch (error) {
+      this.warn(ctx, t("undo.previewFailed", { msg: (error as Error).message }));
+    }
+  };
+
+  private cmdRedo = (args: string, ctx: ExtensionCommandContext): Promise<void> =>
+    parseFlags(args).dryRun ? this.previewRedo(args, ctx) : this.mutate(ctx, async (st) => {
     const item = st.redo.at(-1);
     if (!item) { notify(ctx, t("redo.nothing")); return; }
     if (item.originLeaf !== semanticLeaf(ctx)) { this.warn(ctx, t("safe.redoOrigin")); return; }
@@ -647,6 +733,12 @@ export class Runtime {
     const withConv = item.mode.includes("conv");
     if (withConv && !this.singleTreeWriter(st)) { this.warn(ctx, t("safe.owner")); return; }
     const steps = item.mode.includes("files") ? stepsForTurn(turn, "redo", st.scope!) : [];
+    if (st.settings.mode === "restore") {
+      const flags = parseFlags(args);
+      if (!flags.valid || item.mode !== "files" || !flags.filesOnly || !flags.apply) throw new Error(t("safe.applyRequired"));
+      const preview = await previewSteps(steps, st.scope!, st.store!);
+      if (preview.digest !== flags.apply) throw new Error(t("safe.planChanged"));
+    }
     if (steps.length) await preflightSteps(steps, st.scope!, st.store!);
     let moved = false, completed = false;
     try {
@@ -656,7 +748,7 @@ export class Runtime {
         if (!moved) { this.warn(ctx, t("safe.navCancelled")); return; }
       }
       if (steps.length) {
-        const summary = await applySteps(steps, st.scope!, st.store!);
+        const summary = await applySteps(steps, st.scope!, st.store!, { compensateOnFailure: st.settings.mode === "restore" && item.mode === "files" });
         notify(ctx, t("redo.files", { summary: describeSummary(summary) }));
       }
       st.redo.pop();
@@ -703,6 +795,11 @@ export class Runtime {
 
   private cmdRecover = (ctx: ExtensionCommandContext): Promise<void> => this.mutate(ctx, async (st) => {
     const summary = await recoverJournal(st.store!, st.scope!);
+    if (summary) {
+      // Recovery cannot reconstruct the user's original redo intent safely; invalidate it explicitly.
+      st.redo = [];
+      await this.persistRedo(st);
+    }
     notify(ctx, summary ? t("recover.done", { summary: describeSummary(summary) }) : t("recover.none"));
   }, true);
 
@@ -715,7 +812,7 @@ export class Runtime {
     const parts = args.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const sub = parts[0] ?? "";
     if (sub === "undo") return this.cmdUndo(parts.slice(1).join(" "), ctx);
-    if (sub === "redo") return this.cmdRedo("", ctx);
+    if (sub === "redo") return this.cmdRedo(parts.slice(1).join(" "), ctx);
     if (sub === "diff") return this.cmdDiff(parts.slice(1).join(" "), ctx);
     if (sub === "recover") {
       await this.cmdRecover(ctx);
@@ -753,12 +850,15 @@ export class Runtime {
     const ids = branchIds(ctx.sessionManager.getBranch());
     const turns = appliedTurns(st.turns, ids);
     const last = turns.filter(turnHasChanges).at(-1);
+    const stateBytes = await st.store!.stateUsage().catch(() => -1);
     const lines = [
       t("status.line1", { state: st.enabled ? t("status.on") : t("status.off"), gitActions: st.settings.gitActions ? "" : t("status.gitActionsOff") }),
+      t("status.policy", { mode: st.settings.mode, untracked: st.settings.untrackedFiles }),
       st.scope
         ? st.scope.kind === "none" ? t("status.scopeNone") : t("status.scope", { kind: st.scope.kind === "repo" ? t("scope.repoKind") : t("scope.gitKind"), root: st.scope.workspaceRoot, n: st.scope.projects.filter((p) => p.rel !== ROOT_FILES_REL).length, list: st.scope.projects.filter((p) => p.rel !== ROOT_FILES_REL).map((p) => p.rel).join(", ") })
         : t("status.scopeNone"),
       t("status.storage", { dir: st.storage.stateDir }),
+      t("status.quota", { used: stateBytes < 0 ? "unknown" : formatBytes(stateBytes), max: formatBytes(st.settings.maxStateBytes) }),
       t("status.language", { lang: langName(getLang()) }),
       t("safe.scope", { tree: this.singleTreeWriter(st) ? "on" : "off", files: st.scope?.rootFiles?.join(", ") || "—" }),
       t("status.branch", { n: turns.length, last: last ? t("status.last", { n: last.projects.reduce((acc, p) => acc + p.files.length, 0), git: last.projects.some(projectTurnHasGitChanges) ? t("status.lastGit") : "" }) : "" }),
@@ -767,6 +867,18 @@ export class Runtime {
     if (st.scope?.skipped.length) lines.push(t("status.skipped", { list: st.scope.skipped.join(", ") }));
     notify(ctx, lines.join("\n"));
   };
+
+  private registerAliases(enabled: boolean): void {
+    if (!enabled || this.aliasesRegistered) return;
+    this.pi.registerCommand("undo", {
+      description: t("cmd.undo"),
+      handler: this.cmdUndo,
+      getArgumentCompletions: (prefix) => ["--files-only", "--conv-only", "--with-conversation", "--git", "--dry-run", "--apply="].filter((f) => f.startsWith(prefix)).map((value) => ({ value, label: value })),
+    });
+    this.pi.registerCommand("redo", { description: t("cmd.redo"), handler: this.cmdRedo });
+    this.pi.registerCommand("diff", { description: t("cmd.diff"), handler: this.cmdDiff });
+    this.aliasesRegistered = true;
+  }
 
   register(): void {
     this.pi.on("session_start", this.onSessionStart);
@@ -778,13 +890,6 @@ export class Runtime {
     this.pi.on("session_before_tree", this.onSessionBeforeTree);
     this.pi.on("session_tree", this.onSessionTree);
 
-    this.pi.registerCommand("undo", {
-      description: t("cmd.undo"),
-      handler: this.cmdUndo,
-      getArgumentCompletions: (prefix) => ["--files-only", "--conv-only", "--with-conversation", "--git"].filter((f) => f.startsWith(prefix)).map((value) => ({ value, label: value })),
-    });
-    this.pi.registerCommand("redo", { description: t("cmd.redo"), handler: this.cmdRedo });
-    this.pi.registerCommand("diff", { description: t("cmd.diff"), handler: this.cmdDiff });
     this.pi.registerCommand("workspace-history", {
       description: t("cmd.workspaceHistory"),
       handler: this.cmdWorkspaceHistory,
@@ -800,7 +905,16 @@ function langName(lang: string): string {
 function parseFlags(args: string) {
   const toks = args.trim().split(/\s+/).filter(Boolean);
   const filesOnly = toks.includes("--files-only"), convOnly = toks.includes("--conv-only"), withConversation = toks.includes("--with-conversation"), git = toks.includes("--git");
-  return { filesOnly, convOnly, withConversation, git, valid: [filesOnly, convOnly, withConversation || git].filter(Boolean).length <= 1 && toks.every((s) => ["--files-only", "--conv-only", "--with-conversation", "--git"].includes(s)) };
+  const dryRun = toks.includes("--dry-run");
+  const applyFlags = toks.filter((token) => token.startsWith("--apply="));
+  const apply = applyFlags.length === 1 && /^--apply=[0-9a-f]{64}$/.test(applyFlags[0]) ? applyFlags[0].slice(8) : undefined;
+  return {
+    filesOnly, convOnly, withConversation, git, dryRun, apply,
+    valid: [filesOnly, convOnly, withConversation || git].filter(Boolean).length <= 1 &&
+      applyFlags.length <= 1 && (!applyFlags.length || apply !== undefined) &&
+      (!dryRun || (!convOnly && !withConversation && !git && !applyFlags.length)) &&
+      toks.every((s) => ["--files-only", "--conv-only", "--with-conversation", "--git", "--dry-run"].includes(s) || s.startsWith("--apply=")),
+  };
 }
 
 export function createExtension(pi: ExtensionAPI, configDirName: string): Runtime {

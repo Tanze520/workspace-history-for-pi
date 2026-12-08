@@ -4,7 +4,7 @@ import { checkVisibility, convertedPaths, fallbackBlobs, regularMode, verifyAbse
 import { checkedPath, isWithin, readLink, readRegular, statOrAbsent } from "./capture-io.ts";
 import { checkProject, checkRootFile, checkScope } from "./workspace.ts";
 import type { Store } from "./store.ts";
-import { ROOT_FILES_REL, projectTurnHasGitChanges, type Content, type FileChange, type HeadInfo, type IndexEntry, type Project, type ProjectTurn, type Scope, type Settings, type TurnRecord } from "./types.ts";
+import { ROOT_FILES_REL, projectTurnHasGitChanges, type Content, type FileChange, type HeadInfo, type IndexEntry, type Project, type ProjectTurn, type Scope, type Settings, type TurnRecord, type UntrackedFiles } from "./types.ts";
 import { t } from "./i18n.ts";
 import { isBinary, nowIso, randomId, sha256 } from "./util.ts";
 
@@ -41,6 +41,7 @@ interface Observation {
   git: GitRunner;
   budget: CaptureBudget;
   before: Promise<ProjectBefore[] | null>;
+  untrackedFiles: UntrackedFiles;
   settling: boolean;
 }
 
@@ -113,7 +114,7 @@ export class Capture {
     if (this.run) return false;
     this.lastFailure = undefined;
     const budget = new CaptureBudget(this.settings);
-    const run: Observation = { info: { ...info }, budget, git: this.git.fork(budget.signal, this.settings.maxGitOutputBytes), before: Promise.resolve(null), settling: false };
+    const run: Observation = { info: { ...info }, budget, git: this.git.fork(budget.signal, this.settings.maxGitOutputBytes), before: Promise.resolve(null), untrackedFiles: this.settings.untrackedFiles, settling: false };
     this.run = run;
     run.before = budget.phase(() => this.track(this.before(run))).catch((error) => {
       if (this.run === run) this.report(error, true);
@@ -158,7 +159,8 @@ export class Capture {
   }
 
   private async dirty(run: Observation, project: Project, ignored?: Set<string>): Promise<Set<string>> {
-    const { git, budget } = run, { untrackedFiles: uf, maxPathsPerTurn: cap } = this.settings;
+    const { git, budget, untrackedFiles: uf } = run;
+    const { maxPathsPerTurn: cap } = this.settings;
     const remember = ignored && ((path: string) => {
       const rel = path.replace(/\/$/, "");
       if (!ignored.has(rel)) {
@@ -166,7 +168,9 @@ export class Capture {
         ignored.add(rel);
       }
     });
-    let entries = await git.statusPorcelain(project.root, uf, cap, remember);
+    // Git rejects --ignored=matching with --untracked-files=no. Before a no-policy turn,
+    // collect excluded names with normal (never their contents) so a later git add cannot make them look absent.
+    let entries = await git.statusPorcelain(project.root, uf === "no" && ignored ? "normal" : uf, cap, remember);
     if (uf === "normal" && entries.some((e) => e.untracked && e.path.endsWith("/"))) {
       // Let Git enumerate descendants with its own ignore/nested-worktree semantics.
       entries = await git.statusPorcelain(project.root, "all", cap, remember);
@@ -174,6 +178,10 @@ export class Capture {
     const paths = new Set<string>();
     for (const e of entries) {
       if (e.unmerged) throw new Error(`Unmerged Git index: ${e.path}`);
+      if (uf === "no" && e.untracked) {
+        remember?.(e.path);
+        continue;
+      }
       for (const rel of e.origPath ? [e.path, e.origPath] : [e.path]) {
         if (rel.endsWith("/")) throw new Error(`Incomplete Git status: unexpanded directory or embedded repository ${rel}`);
         budget.path(project.rel, rel);
@@ -256,7 +264,8 @@ export class Capture {
     const { git, budget } = run, p = b.project, root = p.root;
     const pt: ProjectTurn = { project: p.rel, headBefore: b.head, headAfter: b.head, headMoved: false, commitsCreated: 0, createdCommitShas: [],
       commitsPushed: false, resetTarget: null, mergesInRange: 0, stagingChanged: false, indexBefore: null, indexBeforeFp: b.indexFp, indexAfterFp: b.indexFp,
-      inProgressAfter: [], stashChanged: false, d0Paths: [], preTurnDirtyFiles: [], files: [], unavailablePaths: [] };
+      inProgressAfter: [], stashChanged: false, d0Paths: [], preTurnDirtyFiles: [], files: [],
+      untrackedFiles: p.rel === ROOT_FILES_REL ? undefined : run.untrackedFiles, unavailablePaths: [] };
     if (p.rel === ROOT_FILES_REL) {
       if (b.d0.size !== this.scope.rootFiles?.length || !this.scope.rootFiles.every((name) => b.d0.has(name))) throw new Error("rootFiles scope changed");
       for (const [rel, pre] of b.d0) {

@@ -2,13 +2,16 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { Settings, Storage } from "./types.ts";
 import { detectLang, isLang, type Lang } from "./i18n.ts";
-import { atomicWrite, exists, Mutex, readContent } from "./util.ts";
+import { exists, Mutex, readContent } from "./util.ts";
+import { StoreFiles } from "./store-fs.ts";
 
 export const STATE_DIR_NAME = "workspace-history-for-pi";
 export const SETTINGS_KEY = "workspaceHistoryForPi";
 
 export const DEFAULT_SETTINGS: Settings = {
   enabled: true,
+  mode: "observer",
+  shortCommands: false,
   gitActions: false,
   treeRestore: false,
   rootFiles: [],
@@ -18,7 +21,8 @@ export const DEFAULT_SETTINGS: Settings = {
   turnTimeoutMs: 60000,
   maxGitOutputBytes: 16 * 1024 * 1024,
   maxStoreBytes: 512 * 1024 * 1024,
-  untrackedFiles: "all",
+  maxStateBytes: 512 * 1024 * 1024,
+  untrackedFiles: "no",
   gitTimeoutMs: 30000,
   retainSessions: 3,
   maxConcurrency: 8,
@@ -30,15 +34,17 @@ function mergeSettings(raw: unknown): Settings {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
   const o = raw as Record<string, unknown>;
   if (typeof o.enabled === "boolean") out.enabled = o.enabled;
+  if (o.mode === "legacy" || o.mode === "observer" || o.mode === "restore") out.mode = o.mode;
+  if (typeof o.shortCommands === "boolean") out.shortCommands = o.shortCommands;
   if (typeof o.gitActions === "boolean") out.gitActions = o.gitActions;
   if (typeof o.treeRestore === "boolean") out.treeRestore = o.treeRestore;
   if (Array.isArray(o.rootFiles) && o.rootFiles.every((s) => typeof s === "string")) out.rootFiles = [...new Set(o.rootFiles as string[])];
-  const limits = { maxFileBytes: 128 * 2**20, maxTurnBytes: 512 * 2**20, maxPathsPerTurn: 100000, turnTimeoutMs: 300000, maxGitOutputBytes: 64 * 2**20, maxStoreBytes: 32 * 2**30 };
+  const limits = { maxFileBytes: 128 * 2**20, maxTurnBytes: 512 * 2**20, maxPathsPerTurn: 100000, turnTimeoutMs: 300000, maxGitOutputBytes: 64 * 2**20, maxStoreBytes: 32 * 2**30, maxStateBytes: 32 * 2**30 };
   for (const key of Object.keys(limits) as Array<keyof typeof limits>) {
     const value = o[key];
     if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) out[key] = Math.min(value, limits[key]);
   }
-  if (o.untrackedFiles === "all" || o.untrackedFiles === "normal") out.untrackedFiles = o.untrackedFiles;
+  if (o.untrackedFiles === "all" || o.untrackedFiles === "normal" || o.untrackedFiles === "no") out.untrackedFiles = o.untrackedFiles;
   if (typeof o.gitTimeoutMs === "number" && Number.isSafeInteger(o.gitTimeoutMs) && o.gitTimeoutMs > 0) out.gitTimeoutMs = Math.min(o.gitTimeoutMs, 300000);
   if (typeof o.retainSessions === "number" && o.retainSessions >= 1) out.retainSessions = Math.floor(o.retainSessions);
   if (typeof o.maxConcurrency === "number" && o.maxConcurrency >= 1) out.maxConcurrency = Math.min(16, Math.floor(o.maxConcurrency));
@@ -142,7 +148,8 @@ async function writeConfig(storage: Storage, patch: Record<string, unknown>): Pr
     await ensureStateDir(storage.stateDir);
     const data = await readConfig(storage.configPath);
     const next = { ...data, ...patch, updatedAt: new Date().toISOString() };
-    await atomicWrite(storage.configPath, Buffer.from(`${JSON.stringify(next, null, 2)}\n`, "utf8"));
+    const files = new StoreFiles(storage.stateDir, undefined, storage.settings.maxStateBytes);
+    await files.replace(storage.configPath, `${JSON.stringify(next, null, 2)}\n`);
   });
 }
 

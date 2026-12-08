@@ -8,6 +8,9 @@ export interface Ref {
 /** null 表示文件不存在 */
 export type Content = Ref | null;
 
+export type OperationMode = "legacy" | "observer" | "restore";
+export type UntrackedFiles = "all" | "normal" | "no";
+
 export type BeforeSource = "snapshot" | "headBefore" | "index" | "absent";
 
 export interface FileChange {
@@ -54,6 +57,8 @@ export interface ProjectTurn {
   /** 轮前已脏但本轮未改的文件；checkout 后必须单独恢复，普通 undo 不把它们算作本轮变化 */
   preTurnDirtyFiles?: FileChange[];
   files: FileChange[];
+  /** 本轮开始时的未跟踪文件覆盖策略；旧记录缺省表示策略未知 */
+  untrackedFiles?: UntrackedFiles;
   unavailablePaths: string[];
 }
 
@@ -104,6 +109,8 @@ export interface Scope {
 
 export interface Settings {
   enabled: boolean;
+  mode: OperationMode;
+  shortCommands: boolean;
   gitActions: boolean;
   /** Explicit operator assertion: no other extension restores files on tree navigation. */
   treeRestore: boolean;
@@ -114,7 +121,9 @@ export interface Settings {
   turnTimeoutMs: number;
   maxGitOutputBytes: number;
   maxStoreBytes: number;
-  untrackedFiles: "all" | "normal";
+  /** 整个状态目录的逻辑内容配额；不代替物理剩余空间检查 */
+  maxStateBytes: number;
+  untrackedFiles: UntrackedFiles;
   gitTimeoutMs: number;
   retainSessions: number;
   maxConcurrency: number;
@@ -174,13 +183,19 @@ export interface FileOp {
   mode?: number;
   /** 写入前必须匹配的状态；null 表示路径必须不存在 */
   expected?: { sha256: string | null; type: "file" | "symlink"; mode?: number } | null;
+  /** v3 补偿恢复所需的轮前/当前内容引用；必须由 expected 再次校验 */
+  rescue?: Content;
+  rescueType?: "file" | "symlink";
+  rescueMode?: number;
 }
 
 export interface RestoreJournal {
   txId?: string;
-  /** 当前安全格式为 2；旧格式只允许提示，不允许自动执行 */
-  version?: 2;
+  /** v2 仅向前续做；v3 支持带精确状态检查的失败补偿 */
+  version?: 2 | 3;
+  phase?: "apply" | "compensating";
   ops: FileOp[];
+  /** apply 为已完成前缀；compensating 为仍待补偿的前缀 */
   done: number;
 }
 

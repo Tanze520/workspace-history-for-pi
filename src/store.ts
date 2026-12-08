@@ -14,7 +14,7 @@ import { decode, journalRefs, parseJournal, parseTurns, SHA, turnRefs, type Turn
 
 export type { TurnHistory } from "./store-records.ts";
 export { STORE_LIMITS } from "./store-limits.ts";
-export interface StoreOptions { workspaceRoot?: string; maxStoreBytes?: number }
+export interface StoreOptions { workspaceRoot?: string; maxStoreBytes?: number; maxStateBytes?: number }
 
 /** One private stateDir per workspace. All participants must use this protocol on a local
  * filesystem supporting SQLite locking. Never run old non-leasing writers alongside it. */
@@ -29,6 +29,7 @@ export class Store {
   private readonly files: StoreFiles;
   private readonly lease = new SessionLease();
   private readonly limit: number;
+  readonly maxStateBytes: number;
   private readonly activity = new AsyncLocalStorage<{ active: boolean }>();
   private readonly pending = new Set<Promise<unknown>>();
   private closing?: Promise<void>;
@@ -36,9 +37,11 @@ export class Store {
 
   constructor(stateDir: string, sessionId: string, options: StoreOptions = {}) {
     sessionName(sessionId);
-    this.files = new StoreFiles(stateDir, options.workspaceRoot);
     this.limit = options.maxStoreBytes ?? DEFAULT_SETTINGS.maxStoreBytes;
+    this.maxStateBytes = options.maxStateBytes ?? DEFAULT_SETTINGS.maxStateBytes;
     if (!Number.isSafeInteger(this.limit) || this.limit < 0) throw new Error("Invalid maxStoreBytes");
+    if (!Number.isSafeInteger(this.maxStateBytes) || this.maxStateBytes <= 0) throw new Error("Invalid maxStateBytes");
+    this.files = new StoreFiles(stateDir, options.workspaceRoot, this.maxStateBytes);
     this.stateDir = this.files.root;
     this.sessionId = sessionId;
     this.objectsDir = path.join(this.stateDir, "objects");
@@ -91,6 +94,8 @@ export class Store {
       catch (e) { await this.lease.close(this.files, this.sessionDir); throw e; }
     }));
   }
+
+  stateUsage(): Promise<number> { return this.run(() => this.files.stateUsage()); }
 
   close(): Promise<void> {
     if (this.activity.getStore()?.active) return Promise.reject(new Error("Cannot close a store from its own active operation"));
@@ -267,9 +272,14 @@ export class Store {
         const old = parseJournal(prev, this.journalPath);
         const same = old.txId !== undefined ? old.txId === j.txId : old.version === 2 && legacy.get(this.journalPath) === sha256(prev);
         const ops = (record: RestoreJournal) => record.ops.map(({ abs: _ignored, ...op }) => op);
-        if (!same || old.version !== j.version || j.done < old.done || !isDeepStrictEqual(ops(j), ops(old))) throw new Error("Restore journal transaction mismatch");
+        const progress = old.version === 3
+          ? ((old.phase ?? "apply") === "apply" && (j.phase ?? "apply") === "apply" && j.done >= old.done) ||
+            ((old.phase ?? "apply") === "apply" && j.phase === "compensating" && j.done === old.done) ||
+            (old.phase === "compensating" && j.phase === "compensating" && j.done <= old.done)
+          : j.done >= old.done;
+        if (!same || old.version !== j.version || !progress || !isDeepStrictEqual(ops(j), ops(old))) throw new Error("Restore journal transaction mismatch");
         await reserveSpace(this.stateDir, length, 0); // progress may use reserved space
-        await this.files.replace(this.journalPath, line);
+        await this.files.replaceManagement(this.journalPath, line);
       } else {
         if (legacy.has(this.journalPath)) throw new Error("Missing previously observed restore journal");
         if (exclusive && j.done !== 0) throw new Error("Cannot start a partially completed restore journal");
@@ -298,7 +308,12 @@ export class Store {
       if (j.txId !== txId || (txId === undefined && (j.version !== 2 || legacy.get(this.journalPath) !== sha256(bytes)))) {
         throw new Error("Restore journal transaction mismatch");
       }
-      await this.files.unlink(this.journalPath);
+      try { await this.files.unlink(this.journalPath); }
+      catch (error) {
+        // unlink may have landed before directory fsync/accounting failed. Never report failure when a stale journal still exists.
+        if (await optional(() => this.files.stat(this.journalPath))) throw error;
+        await this.files.syncDir(path.dirname(this.journalPath));
+      }
       legacy.delete(this.journalPath);
     });
   }

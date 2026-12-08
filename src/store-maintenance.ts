@@ -100,7 +100,7 @@ async function sessionRoots(f: StoreFiles, dir: string, mark: (r: Ref) => void):
       }
     } else if (name === "restore-journal.json") {
       const j = parseJournal(await f.read(file, STORE_LIMITS.journalFile), file);
-      if (j.version !== 2) throw new Error(`Unknown restore journal version: ${file}`);
+      if (j.version !== 2 && j.version !== 3) throw new Error(`Unknown restore journal version: ${file}`);
       for (const r of journalRefs(j)) mark(r);
       additionalRefs(j, mark);
     } else if (name === "git-actions-journal.jsonl") {
@@ -165,6 +165,7 @@ export async function garbage(f: StoreFiles): Promise<{ removed: number; bytes: 
   for (const o of dead) { await f.unlink(o.file); bytes += o.bytes; }
   await setUsage(f, kept); // after durable deletions; an interruption is safe to rerun
   await setUsage(f, logs, "log");
+  await f.reconcileStateUsage();
   return { removed: dead.length, bytes };
 }
 
@@ -180,7 +181,7 @@ async function directoryId(dir: string): Promise<string> {
 export async function resumePrune(f: StoreFiles): Promise<void> {
   await noGitIntent(f);
   const raw = await optional(() => f.read(prunePath(f)));
-  if (!raw) { await noPendingPrune(f); return; }
+  if (!raw) { await noPendingPrune(f); await f.reconcileStateUsage(); return; }
   const j: PruneIntent = JSON.parse(decode(raw));
   if (j?.version !== 1 || typeof j.session !== "string" || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(j.nonce) ||
     typeof j.inode !== "string" || !/^\d+:\d+$/.test(j.inode)) throw new Error("Invalid prune intent");
@@ -196,6 +197,7 @@ export async function resumePrune(f: StoreFiles): Promise<void> {
     await f.syncDir(f.root);
   }
   await f.unlink(prunePath(f));
+  await f.reconcileStateUsage();
 }
 
 export async function prune(f: StoreFiles, current: string, retain: number): Promise<string[]> {

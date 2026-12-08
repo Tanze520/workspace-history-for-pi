@@ -20,7 +20,7 @@ try {
   if (process.env.PI_TEST_HOST_ROOT) env.PI_TEST_HOST_ROOT = path.resolve(process.env.PI_TEST_HOST_ROOT);
   const p = spawn(process.execPath, ["--test", "--test-concurrency=3", "--test-timeout=90000", "--test-reporter=tap", "tests/*.test.ts"], { cwd: root, env, stdio: ["ignore", "pipe", "inherit"] });
   const closed = new Promise<number>((resolve, reject) => { p.once("error", reject); p.once("close", (code) => resolve(code ?? 1)); });
-  const gates = [/Pi 1\.8 SDK:/, /render with installed pi-tui:/, /processes: live\/dangling/, /injected ENOSPC after real file rename/];
+  const gates = [/Pi 1\.8 SDK: repeated writes/, /observer, restore apply digests/, /render with installed pi-tui:/, /processes: live\/dangling/, /injected ENOSPC after real file rename/];
   let tests = 0, skipped = -1;
   for await (const line of readline.createInterface({ input: p.stdout })) {
     console.log(line);

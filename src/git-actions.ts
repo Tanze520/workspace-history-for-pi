@@ -9,7 +9,7 @@ import type { GitRunner } from "./git.ts";
 import { preflightSteps } from "./restore.ts";
 import type { Store } from "./store.ts";
 import { StoreFiles } from "./store-fs.ts";
-import { ROOT_FILES_REL, type GitActionKind, type GitActionResult, type HeadInfo, type PlanStep, type Project, type ProjectTurn } from "./types.ts";
+import { ROOT_FILES_REL, type GitActionKind, type GitActionResult, type HeadInfo, type PlanStep, type Project, type ProjectTurn, type UntrackedFiles } from "./types.ts";
 import { getLang, t } from "./i18n.ts";
 import { nowIso, safeJoin, sha256 } from "./util.ts";
 
@@ -73,7 +73,7 @@ export async function withGitCompound(store: Store, turnId: string, fn: () => Pr
     await assertNoPendingGitIntent(store);
     if (await store.readJournal()) throw new Error(t("recover.pending"));
     if (owner(store)) return fn();
-    const c: Compound = { store, files: new StoreFiles(store.stateDir), turnId, txId: randomUUID(), intents: [], receipts: new Map(), finalChecks: new Map(), open: true, busy: false, unresolved: false };
+    const c: Compound = { store, files: new StoreFiles(store.stateDir, undefined, store.maxStateBytes), turnId, txId: randomUUID(), intents: [], receipts: new Map(), finalChecks: new Map(), open: true, busy: false, unresolved: false };
     return active.run(c, async () => {
       try {
         const ok = await fn();
@@ -165,7 +165,7 @@ async function requireClean(git: GitRunner, p: Project): Promise<void> {
 
 export interface RescueInfo { dir: string; files: number }
 /** A path list and ls-files dump are not a backup. Never use them to justify overwriting dirty data. */
-export async function rescueSnapshot(deps: ActionDeps, projects: Project[], _untrackedFiles: "all" | "normal"): Promise<RescueInfo | null> {
+export async function rescueSnapshot(deps: ActionDeps, projects: Project[], _untrackedFiles: UntrackedFiles): Promise<RescueInfo | null> {
   let paths = 0, bytes = 0;
   check(projects.length <= MAX_PATHS, limitError());
   for (const p of projects) {
@@ -339,7 +339,7 @@ async function checkoutProof(deps: ActionDeps, p: Project, pt: ProjectTurn, step
     { kind: "git", workspaceRoot: local.root, projects: [local], skipped: [] }, deps.store);
 }
 
-export async function planCheckoutBefore(deps: ActionDeps, p: Project, pt: ProjectTurn, step: PlanStep | undefined, _uf: "all" | "normal", preserveSourceTip = false): Promise<GitActionPlan> {
+export async function planCheckoutBefore(deps: ActionDeps, p: Project, pt: ProjectTurn, step: PlanStep | undefined, _uf: UntrackedFiles, preserveSourceTip = false): Promise<GitActionPlan> {
   const kind = "checkout", { ref, sha: base } = pt.headBefore, { ref: sourceRef, sha: head } = pt.headAfter;
   const commits = pt.createdCommitShas ?? [];
   if (!coherent(pt)) return skipped(kind, true, unsupported());

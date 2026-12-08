@@ -1,6 +1,6 @@
 {
   "name": "workspace-history-for-pi",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "repo/git 工作区的每轮文件撤销、重做与 diff（pi 扩展）",
   "type": "module",
   "pi": {
@@ -24,6 +24,8 @@
     "extensions",
     "src",
     "scripts",
+    "docs",
+    "CHANGELOG.md",
     "README.md",
     "README.zh.md"
   ],

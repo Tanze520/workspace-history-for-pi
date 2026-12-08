@@ -4,7 +4,7 @@
  */
 import { spawn } from "node:child_process";
 import { exactText as decode } from "./capture-io.ts";
-import type { HeadInfo, IndexEntry, StatusEntry } from "./types.ts";
+import type { HeadInfo, IndexEntry, StatusEntry, UntrackedFiles } from "./types.ts";
 
 export interface GitResult {
   code: number;
@@ -169,7 +169,7 @@ export class GitRunner {
 
   // ---- 只读查询 ----
 
-  async statusPorcelain(cwd: string, untrackedFiles: "all" | "normal" = "all", maxPaths = Infinity, ignored?: (path: string) => void): Promise<StatusEntry[]> {
+  async statusPorcelain(cwd: string, untrackedFiles: UntrackedFiles = "all", maxPaths = Infinity, ignored?: (path: string) => void): Promise<StatusEntry[]> {
     const r = await this.checked(cwd, ["status", "--porcelain=v1", "--ignore-submodules=none", ...(ignored ? ["--ignored=matching"] : []), "-z", `--untracked-files=${untrackedFiles}`]);
     return parseStatusPorcelain(r.stdout, maxPaths, ignored);
   }

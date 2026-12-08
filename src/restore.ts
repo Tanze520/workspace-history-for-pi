@@ -123,6 +123,9 @@ function stepOps(steps: PlanStep[]): Op[] {
       project: s.project.rel, path: f.path, abs: "", write: undo ? f.before : f.after,
       type: undo ? f.beforeType : f.afterType, mode: undo ? f.modeBefore : f.modeAfter,
       expected: undo ? stateOf(f.after, f.afterType, f.modeAfter) : stateOf(f.before, f.beforeType, f.modeBefore),
+      rescue: undo ? f.after : f.before,
+      rescueType: undo ? f.afterType : f.beforeType,
+      rescueMode: undo ? f.modeAfter : f.modeBefore,
     }));
   });
 }
@@ -132,6 +135,10 @@ function validateOp(op: FileOp): asserts op is Op {
       !validContent(op.write) || !fileType(op.type) || !validMode(op.mode) ||
       (op.expected !== null && (!op.expected || typeof op.expected.sha256 !== "string" || !digest.test(op.expected.sha256) ||
         !fileType(op.expected.type) || !validMode(op.expected.mode)))) throw new Error(t("restore.legacyJournal"));
+  if (op.rescue !== undefined) {
+    if (!validContent(op.rescue) || !fileType(op.rescueType) || !validMode(op.rescueMode) ||
+        !same(stateOf(op.rescue, op.rescueType, op.rescueMode), op.expected ?? null)) throw new Error(t("restore.blobCorrupt"));
+  }
 }
 
 function missing(e: unknown): boolean { return (e as NodeJS.ErrnoException).code === "ENOENT"; }
@@ -195,21 +202,26 @@ async function current(op: Address, scope: Scope): Promise<State> {
   return value;
 }
 
-async function verifiedBlob(store: Store, op: Op): Promise<Buffer> {
-  const ref = op.write!;
+async function verifiedContent(store: Store, ref: NonNullable<Content>, type: "file" | "symlink", label: string): Promise<Buffer> {
   const data = await store.getBlob(ref);
-  if (sha256(data) !== ref.sha256 || data.length !== ref.size || (op.type === "symlink" && (!data.length || data.includes(0)))) {
-    throw new Error(`${t("restore.blobCorrupt")}: ${op.path}`);
+  if (sha256(data) !== ref.sha256 || data.length !== ref.size || (type === "symlink" && (!data.length || data.includes(0)))) {
+    throw new Error(`${t("restore.blobCorrupt")}: ${label}`);
   }
   return data;
+}
+
+async function verifiedBlob(store: Store, op: Op): Promise<Buffer> {
+  return verifiedContent(store, op.write!, op.type, op.path);
 }
 
 async function verifyBlobs(store: Store, ops: Op[]): Promise<void> {
   const checked = new Set<string>();
   for (const op of ops) {
-    if (!op.write) continue;
-    const key = `${op.type}:${op.write.sha256}:${op.write.size}`;
-    if (!checked.has(key)) { await verifiedBlob(store, op); checked.add(key); }
+    for (const [ref, type] of [[op.write, op.type], [op.rescue, op.rescueType]] as const) {
+      if (!ref || !type) continue;
+      const key = `${type}:${ref.sha256}:${ref.size}`;
+      if (!checked.has(key)) { await verifiedContent(store, ref, type, op.path); checked.add(key); }
+    }
   }
 }
 
@@ -267,6 +279,40 @@ async function preflight(ops: Op[], scope: Scope, store: Store, done: number, po
 export async function preflightSteps(steps: PlanStep[], scope: Scope, store: Store): Promise<void> {
   if (await store.readJournal()) throw new Error(t("recover.pending"));
   await preflight(stepOps(steps), scope, store, 0, "strict");
+}
+
+export interface RestorePreview {
+  digest: string;
+  lines: string[];
+}
+
+function previewState(state: State): string {
+  if (state === null) return "absent";
+  const hash = state.sha256?.slice(0, 12) ?? "unknown";
+  const mode = (state.mode ?? 0o644).toString(8).padStart(4, "0");
+  return `${state.type}@${hash} mode=${mode}`;
+}
+
+/** Read-only full file plan. The digest identifies a plan, never authorizes a later write. */
+export async function previewSteps(steps: PlanStep[], scope: Scope, store: Store): Promise<RestorePreview> {
+  await preflightSteps(steps, scope, store);
+  const ops = stepOps(steps);
+  const operations = ops.map(({ abs: _abs, ...op }) => op);
+  const turns = steps.map((step) => ({
+    turnId: step.turnId,
+    seq: step.seq,
+    kind: step.kind,
+    project: step.project.rel,
+  }));
+  const digest = sha256(JSON.stringify({ version: 1, workspaceRoot: scope.workspaceRoot, turns, operations }));
+  const lines: string[] = [];
+  for (const op of ops) {
+    const action = op.expected === null ? "create" : op.write === null ? "delete" : "replace";
+    const where = op.project === ROOT_FILES_REL ? "[root]" : op.project;
+    lines.push(`${action} ${where}/${op.path}`);
+    lines.push(`  ${previewState(op.expected)} -> ${previewState(target(op))}`);
+  }
+  return { digest, lines };
 }
 
 async function syncDir(dir: string): Promise<void> {
@@ -329,30 +375,72 @@ async function applyOne(store: Store, op: Op, scope: Scope, mayHaveLanded: boole
 
 function emptySummary(): RestoreSummary { return { restored: 0, created: 0, deleted: 0, modes: 0, conflicts: [], unavailable: [] }; }
 
+async function compensate(store: Store, scope: Scope, j: RestoreJournal, ops: Op[]): Promise<RestoreSummary> {
+  const summary = emptySummary();
+  if (j.phase !== "compensating") {
+    await store.writeJournal({ ...j, version: 3, phase: "compensating" });
+    j = { ...j, version: 3, phase: "compensating" };
+  }
+  for (let i = Math.min(j.done, ops.length - 1); i >= 0; i--) {
+    const op = ops[i];
+    if (op.rescue === undefined || !op.rescueType) throw new Error(t("restore.legacyJournal"));
+    const original = stateOf(op.rescue, op.rescueType, op.rescueMode);
+    const cur = await current(op, scope);
+    if (!same(cur, original)) {
+      if (!same(cur, target(op))) throw conflict(op, t("conflict.modified"));
+      const reverse: Op = {
+        ...op, write: op.rescue, type: op.rescueType, mode: op.rescueMode,
+        expected: target(op), rescue: op.write, rescueType: op.type, rescueMode: op.mode,
+      };
+      await applyOne(store, reverse, scope, true);
+    }
+    await store.writeJournal({ ...j, version: 3, phase: "compensating", done: i });
+    j = { ...j, version: 3, phase: "compensating", done: i };
+  }
+  await store.clearJournal(j.txId);
+  return summary;
+}
+
 async function execute(store: Store, scope: Scope, j: RestoreJournal, ops: Op[], recovering: boolean): Promise<RestoreSummary> {
   const summary = emptySummary();
   const start = j.done;
-  for (let i = start; i < ops.length; i++) {
-    try {
-      const change = await applyOne(store, ops[i], scope, recovering && i === start);
-      if (change !== "noop") summary[change]++;
-    } catch (e) { if (e instanceof RestoreConflictError) throw new RestoreConflictError(e.conflicts, true); throw e; }
-    await store.writeJournal({ ...j, done: i + 1 }); // also durable for an already-landed/no-op step
+  try {
+    for (let i = start; i < ops.length; i++) {
+      try {
+        const change = await applyOne(store, ops[i], scope, recovering && i === start);
+        if (change !== "noop") summary[change]++;
+      } catch (e) { if (e instanceof RestoreConflictError) throw new RestoreConflictError(e.conflicts, true); throw e; }
+      await store.writeJournal({ ...j, done: i + 1 }); // also durable for an already-landed/no-op step
+    }
+    const conflicts = await inspect(ops, scope, ops.length, "strict");
+    if (conflicts.length) throw new RestoreConflictError(conflicts, true);
+  } catch (error) {
+    if (j.version === 3) {
+      const latest = await store.readJournal();
+      const persistedOps = latest?.ops.map(({ abs: _abs, ...op }) => op);
+      const ownOps = j.ops.map(({ abs: _abs, ...op }) => op);
+      if (!latest || latest.version !== 3 || latest.txId !== j.txId ||
+          !Number.isSafeInteger(latest.done) || latest.done < 0 || latest.done > ops.length ||
+          JSON.stringify(persistedOps) !== JSON.stringify(ownOps)) throw error;
+      await compensate(store, scope, latest, ops);
+      throw new Error(t("restore.compensated"), { cause: error });
+    }
+    throw error;
   }
-  const conflicts = await inspect(ops, scope, ops.length, "strict");
-  if (conflicts.length) throw new RestoreConflictError(conflicts, true);
   await store.clearJournal(j.txId);
   if (await store.readJournal()) throw new Error(t("recover.pending"));
   return summary;
 }
 
-export async function applySteps(steps: PlanStep[], scope: Scope, store: Store, options: { allowAlreadyWritten?: boolean } = {}): Promise<RestoreSummary> {
+export async function applySteps(steps: PlanStep[], scope: Scope, store: Store, options: { allowAlreadyWritten?: boolean; compensateOnFailure?: boolean } = {}): Promise<RestoreSummary> {
   return store.withWorkspaceWrite(async () => {
     if (await store.readJournal()) throw new Error(t("recover.pending"));
     const ops = stepOps(steps);
     await preflight(ops, scope, store, 0, options.allowAlreadyWritten ? "checkout" : "strict");
     if (!ops.length) return emptySummary();
-    const journal: RestoreJournal = { version: 2, txId: randomUUID(), ops, done: 0 };
+    const journal: RestoreJournal = options.compensateOnFailure
+      ? { version: 3, phase: "apply", txId: randomUUID(), ops, done: 0 }
+      : { version: 2, txId: randomUUID(), ops, done: 0 };
     await store.beginJournal(journal);
     return execute(store, scope, journal, ops, false);
   });
@@ -367,9 +455,14 @@ export async function recoverJournal(store: Store, scope: Scope): Promise<Restor
   return store.withWorkspaceWrite(async () => {
     const j = await store.readJournal();
     if (!j) return null;
-    if (j.version !== 2 || !Array.isArray(j.ops) || !Number.isSafeInteger(j.done) || j.done < 0 || j.done > j.ops.length ||
+    if ((j.version !== 2 && j.version !== 3) || !Array.isArray(j.ops) || !Number.isSafeInteger(j.done) || j.done < 0 || j.done > j.ops.length ||
         (j.txId !== undefined && (typeof j.txId !== "string" || !j.txId))) throw new Error(t("restore.legacyJournal"));
     const ops = j.ops.map((op) => { validateOp(op); return { ...op, abs: "" }; });
+    if (j.version === 3) {
+      if (!j.txId || (j.phase !== "apply" && j.phase !== "compensating") || ops.some((op) => op.rescue === undefined)) throw new Error(t("restore.legacyJournal"));
+      await verifyBlobs(store, ops);
+      if (j.phase === "compensating") return compensate(store, scope, { ...j, ops }, ops);
+    }
     await preflight(ops, scope, store, j.done, "recovery");
     // A v2 journal without txId is safe only while this workspace lease stays held (no release/re-begin gap).
     return execute(store, scope, { ...j, ops }, ops, true);

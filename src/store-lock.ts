@@ -138,7 +138,7 @@ export class SessionLease {
     if (!this.held) return;
     try {
       await this.assert(files, dir);
-      await files.replace(leaseFile(dir), JSON.stringify({ ...this.held.lease, status: "closed", at: Date.now() }));
+      await files.replaceManagement(leaseFile(dir), JSON.stringify({ ...this.held.lease, status: "closed", at: Date.now() }));
     } finally { this.held.guard.release(); this.held = undefined; }
   }
 }
@@ -153,7 +153,7 @@ export async function recoverLease(files: StoreFiles, dir: string): Promise<void
   try {
     if (previous?.status === "closed") return;
     const lease: Lease = { version: 1, status: "closed", token: randomUUID(), guard: guard.id, at: Date.now() };
-    await files.replace(leaseFile(dir), JSON.stringify(lease));
+    await files.replaceManagement(leaseFile(dir), JSON.stringify(lease));
   } finally { guard.release(); }
 }
 

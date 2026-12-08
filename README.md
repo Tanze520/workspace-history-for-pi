@@ -33,6 +33,27 @@ If another extension also provides `/undo`, `/redo`, or `/diff`, use `/workspace
 
 Pi must trust the project first. Otherwise this extension does not run Git or create history. The extension does not add snapshots to model requests, change the system prompt, or register model tools. **Git rollback is off by default, but files-only undo still changes files on disk.** Use `/diff` if you only want to look.
 
+### Transition safety controls
+
+The safe defaults are `mode: "observer"`, `untrackedFiles: "no"` and `shortCommands: false`. They capture history without permitting this extension to restore files, move the conversation, run Git actions or recover a journal. The recommended privacy-conscious configuration is therefore already the default:
+
+```json
+{
+  "workspaceHistoryForPi": {
+    "mode": "observer",
+    "untrackedFiles": "no"
+  }
+}
+```
+
+`observer` is a write policy, not the `enabled` recording switch. Capture, `/diff`, `/workspace-history status` and file-only `/undo --dry-run` remain available. An unfinished journal is still reported, but observer mode does not continue it. With `shortCommands: false`, use the `/workspace-history ...` form; `/undo`, `/redo` and `/diff` are registered only when short commands are explicitly enabled.
+
+Use `/undo --dry-run` or `/undo --files-only --dry-run` to run the full file precondition and blob checks and print every planned create, replace and delete operation with a plan digest. The digest identifies the preview; it does not authorize a later write. Conversation and Git dry-run modes are not yet supported, and execution always requires fresh validation.
+
+`untrackedFiles: "no"` excludes untracked file contents from capture and restoration. A new untracked file therefore is not deleted by undo, but its creation cannot be undone through this extension either. If an excluded file already existed before a turn and is later added to the Git index, capture fails closed instead of treating it as absent. Old records without a recorded policy are shown as `unknown`.
+
+For the old command and undo behavior, explicitly set `mode: "legacy"`, `untrackedFiles: "all"` and `shortCommands: true`. For reviewed files-only writes, use `mode: "restore"` instead: run `/workspace-history undo --files-only --dry-run`, then `/workspace-history undo --files-only --apply=<digest>`. Redo uses the same two-step flow. A wrong or stale digest is refused, and execution repeats all preconditions. The current restore mode intentionally does not support conversation or Git compound writes; those remain available only in legacy mode while their transaction protocol is upgraded.
+
 ### When can I undo the conversation?
 
 `/tree` is pi's built-in conversation navigator. This extension does not replace it. With the default `treeRestore: false`, this extension neither restores files on `/tree` navigation nor offers its own conversation undo.
@@ -88,7 +109,8 @@ The first tool may wait for the before snapshot. At the end of the turn, the ext
 | `turnTimeoutMs` | 60000 ms | Before/after observation combined, not the agent's work time |
 | `gitTimeoutMs` / `maxGitOutputBytes` | 30000 ms / 16 MiB | Time and combined stdout + stderr per Git command |
 | `maxConcurrency` | 8 | Concurrency, configurable up to 16 |
-| `maxStoreBytes` | 512 MiB | Shared snapshot objects, not the entire state directory |
+| `maxStoreBytes` | 512 MiB | Shared snapshot objects |
+| `maxStateBytes` | 512 MiB | Logical contents of the whole state directory, including configuration, logs, journals, rescue copies and atomic-replacement headroom |
 | `retainSessions` | 3 | Session retention; not permission to remove a live session |
 
 Other settings include `enabled`, `language`, `log`, and `untrackedFiles`. Diff previews have their own limits, such as 1 MiB across both versions of one file, up to 256 paths in the list, and up to 256 KiB / 4000 lines of patch output. **A shortened preview does not mean a snapshot is missing.**
@@ -97,13 +119,13 @@ Other settings include `enabled`, `language`, `log`, and `untrackedFiles`. Diff 
 
 State lives under the **workspace root**, not in pi's global configuration directory. On first use, an existing `.agents/` selects `.agents/state/workspace-history-for-pi/`; otherwise the extension uses `.pi/agent/state/workspace-history-for-pi/`. An existing state directory is reused. If both exist, the extension will not choose one for you.
 
-State can contain sensitive uncommitted files. Do not share or commit it. A cleanup that removes Git-ignored files can remove it, too. Use a local filesystem that supports Node's built-in SQLite file locks. On POSIX, unsafe group- or world-writable parents above the state directory are refused, not silently fixed. History and action logs have separate limits; old rescue copies and filesystem overhead do not count toward `maxStoreBytes`.
+State can contain sensitive uncommitted files. Do not share or commit it. A cleanup that removes Git-ignored files can remove it, too. Use a local filesystem that supports Node's built-in SQLite file locks. On POSIX, unsafe group- or world-writable parents above the state directory are refused, not silently fixed. History and action logs have separate limits; old rescue copies and filesystem overhead do not count toward `maxStoreBytes`. They do count toward `maxStateBytes`, except for a small fixed accounting allowance and filesystem block/inode overhead. Failed writes may conservatively over-count until offline GC reconciles usage. Physical free-space checks remain separate. Admitted journal progress and lease-close management writes may exceed the logical quota to finish safely; subsequent ordinary writes are refused.
 
-**A restore is not all-or-nothing.** The extension checks first, then replaces files and records progress one at a time. If the disk fills while writing the third file, the first two might already have been restored. Locks coordinate cooperating pi processes, not your editor. If you cannot risk overwriting a concurrent edit, stick to `/diff` or restore files in a separate worktree.
+**A restore is not all-or-nothing.** The extension checks first, then replaces files and records progress one at a time. Files-only writes in `restore` mode use Journal v3 and pin the pre-write contents as rescue references. On failure, the extension tries to compensate the applied prefix in reverse order, but only while each file still exactly matches this transaction's target. A third-party edit stops compensation and preserves a `compensating` journal for explicit recovery. Legacy mode retains the v2 continue-only behavior. If the disk fills while writing the third file, the first two might already have been restored, and compensation itself can also fail. Locks coordinate cooperating pi processes, not your editor. If you cannot risk overwriting a concurrent edit, stick to `/diff` or restore files in a separate worktree. The optional isolated backend remains design-gated; see `docs/worktree-backend.md`.
 
 | Journal | What to do |
 |---|---|
-| `restore-journal.json` | File-restore progress. Inspect the worktree, then run `/workspace-history recover` in the original session to **continue**, not roll back. A different session's unfinished file restore blocks new restores in the same workspace. |
+| `restore-journal.json` | File-restore progress. Inspect the worktree, then run `/workspace-history recover` in the original session to **continue**, not roll back. A different session's unfinished file restore blocks new restores in the same workspace. Any explicitly completed recovery invalidates redo entries rather than reconstructing uncertain undo/redo intent. |
 | `git-intent.json` | A Git rollback may be partial, and the intent can block writes, cleanup, or startup. Keep it and manually check refs, the index, and files. `recover` does not clear or replay Git intent. |
 
 **Upgrading:** Close old sessions and back up their state first. This version uses a session lease to track which sessions still use the history. Do not let an older version without this protection write to the same state directory at the same time. Old records without a verified link to their turn are for `/diff` only, not automatic undo or redo, even in files-only mode.

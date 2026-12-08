@@ -33,6 +33,27 @@
 
 项目要先在 pi 中设为可信，否则扩展不启动 Git，也不创建历史。它不会把快照塞进模型请求，不改系统提示，也不注册模型工具。**Git 回退默认关闭，但「仅文件」撤销照样会改磁盘上的文件。** 如果只想看，先用 `/diff`。
 
+### 过渡期安全控制
+
+安全默认值现在是 `mode: "observer"`、`untrackedFiles: "no"` 和 `shortCommands: false`：只记录和查看变化，不允许本扩展恢复文件、移动对话、执行 Git 或续做恢复日志。推荐的隐私保守配置已经是默认值：
+
+```json
+{
+  "workspaceHistoryForPi": {
+    "mode": "observer",
+    "untrackedFiles": "no"
+  }
+}
+```
+
+`observer` 是写权限策略，不是 `enabled` 记录开关。采集、`/diff`、`/workspace-history status` 和文件级 `/undo --dry-run` 仍可使用。未完成 Journal 仍会显示警告，但 observer 不会续做它。`shortCommands: false` 时请使用 `/workspace-history ...` 形式；只有显式开启短命令才注册 `/undo`、`/redo` 和 `/diff`。
+
+`/undo --dry-run` 或 `/undo --files-only --dry-run` 会执行完整的文件前置检查和 blob 校验，逐项列出创建、替换、删除及计划摘要。摘要只标识这次预览，不代表后续写入授权。当前不支持对话或 Git 组合 dry-run，真正执行时仍须重新校验。
+
+`untrackedFiles: "no"` 会把未跟踪文件的内容排除在采集和恢复之外：撤销不会删除新建未跟踪文件，但也无法通过本扩展撤销它的创建。如果被排除文件在一轮开始前已经存在，后来又被加入 Git 索引，本轮会失败闭合，不会把它误判成轮前不存在。没有记录策略的旧历史显示为 `unknown`。
+
+需要旧命令和旧撤销行为时，显式设置 `mode: "legacy"`、`untrackedFiles: "all"` 和 `shortCommands: true`。需要经过审查的仅文件写入时，改用 `mode: "restore"`：先运行 `/workspace-history undo --files-only --dry-run`，再运行 `/workspace-history undo --files-only --apply=<摘要>`；redo 同样分两步。摘要错误或过期会拒绝，执行前还会重新完整校验。当前 restore 模式有意不支持对话或 Git 组合写入；这些能力在事务协议升级前仅由 legacy 兼容模式提供。
+
 ### 什么时候能撤对话？
 
 `/tree` 是 pi 自带的对话导航命令。本扩展不替换它。默认的 `treeRestore: false` 下，本扩展不会随 `/tree` 写文件，也不提供本扩展的对话撤销。
@@ -88,7 +109,8 @@
 | `turnTimeoutMs` | 60000 ms | 轮前与轮末采集合计，不含 Agent 执行任务的时间 |
 | `gitTimeoutMs` / `maxGitOutputBytes` | 30000 ms / 16 MiB | 每条 Git 命令的时间和输出（stdout、stderr 合计） |
 | `maxConcurrency` | 8 | 并发上限，可配置到 16 |
-| `maxStoreBytes` | 512 MiB | 共用快照对象的大小，不是整个状态目录的磁盘配额 |
+| `maxStoreBytes` | 512 MiB | 共用快照对象的大小 |
+| `maxStateBytes` | 512 MiB | 整个状态目录的逻辑内容，包括配置、日志、Journal、救援副本和原子替换余量 |
 | `retainSessions` | 3 | 历史会话保留策略；不能据此删除仍在用的会话 |
 
 还可设置 `enabled`、`language`、`log`、`untrackedFiles`。`/diff` 有单独的预览上限，例如单文件前后合计 1 MiB、列表最多 256 个路径、补丁最多 256 KiB / 4000 行。**预览省略不代表快照丢了。**
@@ -97,13 +119,13 @@
 
 历史放在**工作区根目录**，不写进 pi 的全局配置目录。首次创建时，有 `.agents/` 就用 `.agents/state/workspace-history-for-pi/`，否则用 `.pi/agent/state/workspace-history-for-pi/`。已有目录会继续用；如果两个状态目录都存在，插件会拒绝自行选择。
 
-状态可能含未提交的源码和其他敏感内容，不要共享或提交。会删除 Git 忽略文件的清理操作也可能删掉状态。用支持 Node 内置 SQLite 文件锁的本地文件系统；在 在 POSIX 上，扩展会拒绝不安全的共享可写上级目录，不会擅自改那些目录的权限。历史和动作日志另有上限，旧版救援副本和文件系统开销不算在 `maxStoreBytes` 内。
+状态可能含未提交的源码和其他敏感内容，不要共享或提交。会删除 Git 忽略文件的清理操作也可能删掉状态。用支持 Node 内置 SQLite 文件锁的本地文件系统；在 在 POSIX 上，扩展会拒绝不安全的共享可写上级目录，不会擅自改那些目录的权限。历史和动作日志另有上限，旧版救援副本和文件系统开销不算在 `maxStoreBytes` 内，但会算入 `maxStateBytes`；少量固定记账开销以及文件系统块/inode 开销除外。失败写入可能保守高估用量，离线 GC 会重新校准。物理剩余空间检查仍独立执行。已接纳的 Journal 进度和租约关闭等管理写入可以暂时超过逻辑配额，以便安全结束；后续普通写入会被拒绝。
 
-**恢复不是「要么全成，要么全退」。** 插件先校验，再逐个替换文件、记录进度；比如第三个文件写入时磁盘满了，前两个可能已经恢复了。锁能协调配合的 pi 进程，但不能阻止编辑器保存。如果不能容忍并发保存被覆盖，只用 `/diff` 查看，或在独立工作树里做恢复。
+**恢复不是「要么全成，要么全退」。** 插件先校验，再逐个替换文件、记录进度。`restore` 模式的仅文件写入使用 Journal v3，并固定写入前内容作为救援引用；失败时尝试逆序补偿已执行前缀，但只有文件仍精确匹配本事务目标才会写回。第三方编辑会立即停止补偿，并保留 `compensating` Journal 供显式恢复。legacy 仍使用 v2 只向前续做的行为。第三个文件写入时磁盘满了，前两个可能已经恢复，补偿本身也可能失败。锁能协调配合的 pi 进程，但不能阻止编辑器保存。如果不能容忍并发保存被覆盖，只用 `/diff` 查看，或在独立工作树里做恢复。可选隔离后端仍处于设计门槛阶段，见 `docs/worktree-backend.md`。
 
 | 看到的日志 | 该怎么办 |
 |---|---|
-| `restore-journal.json` | 这是文件恢复进度。核对现场后，在原会话运行 `/workspace-history recover` **继续未做完的步骤**，不是把已做的回滚。其他会话有未完成的文件恢复时，新恢复会被拒绝。 |
+| `restore-journal.json` | 这是文件恢复进度。核对现场后，在原会话运行 `/workspace-history recover` **继续未做完的步骤**，不是把已做的回滚。其他会话有未完成的文件恢复时，新恢复会被拒绝。任何显式完成的恢复都会使 redo 条目失效，而不是猜测并重建不确定的撤销/重做意图。 |
 | `git-intent.json` | Git 回退可能只做了一部分，也可能阻止后续写入、清理或启动。保留日志，先人工核对分支、提交、暂存区和文件；`recover` 不清除或重放这份日志。 |
 
 **旧版升级：** 先关闭旧会话、备份状态，新版用会话租约标记谁还在使用历史；不要让不支持这种标记的旧版跟新版同时写同一个状态目录。没有可靠轮次关联的旧记录只供 `/diff` 预览，不允许自动撤销或重做，包括仅文件模式。
