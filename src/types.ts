@@ -111,7 +111,6 @@ export interface Scope {
 export interface Settings {
   enabled: boolean;
   mode: OperationMode;
-  shortCommands: boolean;
   gitActions: boolean;
   /** Explicit operator assertion: no other extension restores files on tree navigation. */
   treeRestore: boolean;

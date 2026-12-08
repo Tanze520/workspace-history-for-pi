@@ -35,12 +35,13 @@
 
 | 命令 | 作用 |
 |---|---|
-| `/workspace-history diff [n]` | 看当前对话分支上倒数第 `n` 个有文件变化的记录；省略 `n` 看最近一个。先列出文件和增删行数；有界面的客户端可以再选一个文件看补丁。交互终端里是一个查看器：↑↓ 或 j/k 滚动，Space/b 翻页，g/G 跳到开头/结尾，q、Esc 或 Enter 关闭。关闭记录后仍然可用。 |
-| `/workspace-history undo --dry-run` | 只检查、不写入：核对每个文件当前的内容和保存的历史数据，逐项列出将要"创建 / 替换 / 删除"的文件及其前后状态，最后给出一个计划摘要（64 位十六进制）。 |
+| `/diff [n]` | 看当前对话分支上倒数第 `n` 个有文件变化的记录；省略 `n` 看最近一个。先列出文件和增删行数；有界面的客户端可以再选一个文件看补丁。交互终端里是一个查看器：↑↓ 或 j/k 滚动，Space/b 翻页，g/G 跳到开头/结尾，q、Esc 或 Enter 关闭。关闭记录后仍然可用。 |
+| `/undo --dry-run` | 只检查、不写入：核对每个文件当前的内容和保存的历史数据，逐项列出将要"创建 / 替换 / 删除"的文件及其前后状态，最后给出一个计划摘要（64 位十六进制）。 |
+| `/undo`、`/redo` | 撤销 / 重做。默认的 readonly 模式会拒绝并提示；review 模式要分两步；direct 模式有菜单。见下文「三种模式」。 |
 | `/workspace-history status` | 显示：开关状态、模式、未跟踪文件策略、实际作用的仓库列表、根文件白名单、状态目录、逻辑状态用量、语言、`/tree` 联动开关、当前分支的记录数、最近一次警告、被跳过的子仓。 |
-| `/workspace-history settings` | 打开设置页，记录开关、模式和语言都在这里改（0.2.0 的 `on` / `off` / `lang` / `mode` 子命令已并入并移除，再输入会得到用法提示）。交互终端里是一个页面（和 pi-open-tui 的设置页用同一套组件）：`Tab`/`←`/`→` 在「开关」和「settings.json（只读）」两个页签间切换，`↑`/`↓` 移动，`Enter`/`Space` 更改，`Esc`/`q` 关闭；改动立即写入 `config.json` 并生效。关闭记录后：当前会话立即停止记录（正在进行的那一轮不会保存）；`/undo`、`/redo` 和 `/tree` 联动停用；`/diff` 还能看；不删除任何历史；另一个正在运行的会话要等它 `/reload` 才会停下采集，但它之后的恢复命令会被拒绝。模式菜单里的 `default` 会清掉设置页写入的模式标记，回落到 `.pi/settings.json`。选 `direct` 要在那一行再按一次 `Enter` 确认（RPC 里是确认框）。恢复正在进行时不能改。其他设置在第二个页签只读展示。RPC 客户端用选择对话框逐项设置；print 模式只打印当前设置和修改方法（手动编辑 `config.json` 或 `.pi/settings.json`）。 |
+| `/workspace-history settings` | 打开设置页，记录开关、模式和语言都在这里改（0.2.0 的 `on` / `off` / `lang` / `mode` 子命令已并入并移除；`undo` / `redo` / `diff` 改为独立命令 `/undo` / `/redo` / `/diff`，再输入旧写法会得到用法提示）。交互终端里是一个页面（和 pi-open-tui 的设置页用同一套组件）：`Tab`/`←`/`→` 在「开关」和「settings.json（只读）」两个页签间切换，`↑`/`↓` 移动，`Enter`/`Space` 更改，`Esc`/`q` 关闭；改动立即写入 `config.json` 并生效。关闭记录后：当前会话立即停止记录（正在进行的那一轮不会保存）；`/undo`、`/redo` 和 `/tree` 联动停用；`/diff` 还能看；不删除任何历史；另一个正在运行的会话要等它 `/reload` 才会停下采集，但它之后的恢复命令会被拒绝。模式菜单里的 `default` 会清掉设置页写入的模式标记，回落到 `.pi/settings.json`。选 `direct` 要在那一行再按一次 `Enter` 确认（RPC 里是确认框）。恢复正在进行时不能改。其他设置在第二个页签只读展示。RPC 客户端用选择对话框逐项设置；print 模式只打印当前设置和修改方法（手动编辑 `config.json` 或 `.pi/settings.json`）。 |
 
-设置 `shortCommands: true` 之后，才会额外注册 `/undo`、`/redo`、`/diff` 三个短命令；下文为了省事都用短写。如果别的扩展也注册了同名命令，用 `/workspace-history undo` 这样的全名就能明确指向本扩展。但**命令名不冲突，不等于两个扩展不会同时改文件**。
+`/undo`、`/redo`、`/diff` 就是本扩展的命令，没有 `/workspace-history` 长名；`/workspace-history` 只剩 `settings | status | recover`。如果别的扩展或提示模板也注册了同名命令（比如 pi-undo-redo 的 `/undo`），pi 会把**所有**同名的都加上数字后缀（`/undo:1`、`/undo:2`），裸的 `/undo` 谁也调不到；本扩展启动时会提示自己被改成了哪个名字。不想看到这种情况，只能卸载或禁用另一个同名扩展。但**命令名不冲突，不等于两个扩展不会同时改文件**。
 
 几个前提：
 
@@ -78,17 +79,17 @@
 然后分两步。先预览：
 
 ```text
-/workspace-history undo --files-only --dry-run
+/undo --files-only --dry-run
 ```
 
 输出里有一行"计划摘要"。看清楚之后，带着摘要执行：
 
 ```text
-/workspace-history undo --files-only --apply=<计划摘要>
+/undo --files-only --apply=<计划摘要>
 ```
 
 - 摘要不对，或者期间计划变了，都会拒绝；真正写入之前会把所有检查重新做一遍。不带 `--files-only`、或者想用它做对话 / Git 组合，也都会被拒绝。
-- `/redo` 同样两步：`/workspace-history redo --files-only --dry-run`，再 `redo --files-only --apply=<摘要>`。
+- `/redo` 同样两步：`/redo --files-only --dry-run`，再 `/redo --files-only --apply=<摘要>`。
 - 这个模式**有意不支持**含对话的撤销和 Git 回退。
 - 写入使用 Journal v3：每改一个文件记一次进度；中途失败时会尝试把已改的文件按相反顺序改回去，但只在该文件仍然和本次事务的目标完全一致时才改。如果中间有别的程序改过它，就停下来，保留一份 `compensating`（补偿中）状态的日志等你处理。
 
@@ -98,8 +99,7 @@
 {
   "workspaceHistoryForPi": {
     "mode": "direct",
-    "untrackedFiles": "all",
-    "shortCommands": true
+    "untrackedFiles": "all"
   }
 }
 ```
@@ -218,7 +218,7 @@ Agent 的**第一个工具调用**会等轮前快照拍完再执行（模型的�
 | `maxStateBytes` | 512 MiB | 32 GiB | 整个状态目录的逻辑内容量：配置、日志、Journal、救援副本、原子替换的余量 |
 | `retainSessions` | 3 | — | 保留多少个会话目录（含当前会话）；正在使用的会话不会被删 |
 
-填得比上限高的值会被截到上限。其他设置：`enabled`、`language`、`log`（`true` 时在状态目录写 `logs/workspace-history.log`，最多 1 MiB）、`untrackedFiles`，以及前面讲过的 `mode`、`shortCommands`、`treeRestore`、`gitActions`、`rootFiles`。
+填得比上限高的值会被截到上限。其他设置：`enabled`、`language`、`log`（`true` 时在状态目录写 `logs/workspace-history.log`，最多 1 MiB）、`untrackedFiles`，以及前面讲过的 `mode`、`treeRestore`、`gitActions`、`rootFiles`。
 
 `/diff` 的预览另有自己的上限：单个文件前后两份合计 1 MiB、列表最多 256 个路径、补丁最多 256 KiB / 4000 行；超出的部分会标"已截断"或"更多文件已省略"。**预览被截断不等于快照丢了。**
 

@@ -73,7 +73,16 @@ export class Harness {
       registerCommand(name: string, def: { description: string; handler: (args: string, ctx: PiCtx) => Promise<void> | void }) {
         harness.commands.set(name, def);
       },
-      getCommands: () => [...harness.commands.keys(), ...(opts.otherCommands ?? [])].map((name) => ({ name, sourceInfo: { path: "test-extension" } })),
+      // Emulate pi: when another extension owns the same base name, every duplicate gets a numeric suffix
+      // (ours :2, theirs :1 or whatever was given), and getCommands() reports those invocation names.
+      getCommands: () => {
+        const others = opts.otherCommands ?? [];
+        const base = (name: string) => name.replace(/:\d+$/, "");
+        return [
+          ...[...harness.commands.keys()].map((name) => ({ name: others.some((other) => base(other) === name) ? `${name}:2` : name, sourceInfo: { path: "test-extension" } })),
+          ...others.map((name) => ({ name, sourceInfo: { path: "other-extension" } })),
+        ];
+      },
       appendEntry(customType: string, data: unknown) {
         harness.anchors.push({ type: customType, data });
         harness.addEntry({ type: "custom", customType, data });
@@ -127,7 +136,7 @@ export class Harness {
     // Most existing cases are explicit compatibility tests; safe-mode tests override these policies.
     const policies = opts.useCompatibilityDefaults === false
       ? opts.settings
-      : { mode: "direct" as const, untrackedFiles: "all" as const, shortCommands: true, ...opts.settings };
+      : { mode: "direct" as const, untrackedFiles: "all" as const, ...opts.settings };
     this.runtime = new Runtime(this.pi, ".pi", policies);
     this.runtime.register();
     // Session headers are not entries in pi's tree. The first trigger has a null parent.

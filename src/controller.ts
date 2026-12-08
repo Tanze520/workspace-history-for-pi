@@ -231,9 +231,9 @@ export class Runtime {
       st.scope = scope;
       st.storage = storage;
       st.settings = storage.settings;
-      this.registerAliases(st.settings.shortCommands);
       configureLog(storage.stateDir, storage.settings.log);
       setLang(await resolveLanguage(storage));
+      this.registerAliases(ctx);
       if (scope.kind === "none") {
         st.ready = false;
         st.reason = scope.reason;
@@ -819,9 +819,6 @@ export class Runtime {
     }
     const parts = args.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const sub = parts[0] ?? "";
-    if (sub === "undo") return this.cmdUndo(parts.slice(1).join(" "), ctx);
-    if (sub === "redo") return this.cmdRedo(parts.slice(1).join(" "), ctx);
-    if (sub === "diff") return this.cmdDiff(parts.slice(1).join(" "), ctx);
     if (sub === "recover") {
       await this.cmdRecover(ctx);
       return;
@@ -900,7 +897,6 @@ export class Runtime {
       file: [
         { key: "treeRestore", value: flag(s.treeRestore), gloss: t("settings.file.treeRestore") },
         { key: "gitActions", value: flag(s.gitActions), gloss: t("settings.file.gitActions") },
-        { key: "shortCommands", value: flag(s.shortCommands), gloss: t("settings.file.shortCommands") },
         { key: "untrackedFiles", value: s.untrackedFiles, gloss: t("settings.file.untrackedFiles") },
         { key: "log", value: flag(s.log), gloss: t("settings.file.log") },
         { key: "rootFiles", value: s.rootFiles.length ? s.rootFiles.join(", ") : t("settings.file.none"), gloss: t("settings.file.rootFiles") },
@@ -933,8 +929,12 @@ export class Runtime {
     await openSettings(ctx, model);
   }
 
-  private registerAliases(enabled: boolean): void {
-    if (!enabled || this.aliasesRegistered) return;
+  /** /undo, /redo and /diff are this extension's commands (there is no /workspace-history form). When another
+   * extension registers the same name, pi suffixes every duplicate (/undo:1, /undo:2); the warning below names
+   * the one that belongs to us. Command discovery proves a collision, not its absence. */
+  private registerAliases(ctx: ExtensionContext): void {
+    if (this.aliasesRegistered) return;
+    this.aliasesRegistered = true;
     this.pi.registerCommand("undo", {
       description: t("cmd.undo"),
       handler: this.cmdUndo,
@@ -942,7 +942,13 @@ export class Runtime {
     });
     this.pi.registerCommand("redo", { description: t("cmd.redo"), handler: this.cmdRedo });
     this.pi.registerCommand("diff", { description: t("cmd.diff"), handler: this.cmdDiff });
-    this.aliasesRegistered = true;
+    try {
+      const all = this.pi.getCommands();
+      const mine = all.find((command) => command.name.replace(/:\d+$/, "") === "workspace-history")?.sourceInfo?.path;
+      if (mine === undefined) return;
+      const renamed = all.filter((command) => command.sourceInfo?.path === mine && command.name !== command.name.replace(/:\d+$/, ""));
+      if (renamed.length) this.warn(ctx, t("init.commandsRenamed", { list: renamed.map((command) => `/${command.name}`).join(", ") }));
+    } catch { /* a host without command discovery: nothing to report */ }
   }
 
   register(): void {

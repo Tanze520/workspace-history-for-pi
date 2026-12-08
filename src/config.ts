@@ -11,7 +11,6 @@ export const SETTINGS_KEY = "workspaceHistoryForPi";
 export const DEFAULT_SETTINGS: Settings = {
   enabled: true,
   mode: "readonly",
-  shortCommands: false,
   gitActions: false,
   treeRestore: false,
   rootFiles: [],
@@ -47,7 +46,6 @@ function mergeSettings(raw: unknown): Settings {
   if (typeof o.enabled === "boolean") out.enabled = o.enabled;
   const mode = canonicalMode(o.mode);
   if (mode) out.mode = mode;
-  if (typeof o.shortCommands === "boolean") out.shortCommands = o.shortCommands;
   if (typeof o.gitActions === "boolean") out.gitActions = o.gitActions;
   if (typeof o.treeRestore === "boolean") out.treeRestore = o.treeRestore;
   if (Array.isArray(o.rootFiles) && o.rootFiles.every((s) => typeof s === "string")) out.rootFiles = [...new Set(o.rootFiles as string[])];

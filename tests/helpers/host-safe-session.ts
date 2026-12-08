@@ -76,30 +76,30 @@ export async function runSafeGate(manifest: string): Promise<void> {
   try {
     await runtime.session.prompt("Write one safe change");
     assert.equal(await fs.readFile(file, "utf8"), "v1\n");
-    await command(runtime.session, "/workspace-history undo --files-only");
+    await command(runtime.session, "/undo --files-only");
     assert.equal(await fs.readFile(file, "utf8"), "v1\n", "readonly must block writes");
     let before = notifications.length;
-    await command(runtime.session, "/workspace-history undo --files-only --dry-run");
+    await command(runtime.session, "/undo --files-only --dry-run");
     latestDigest(before);
   } finally { await runtime.dispose(); }
 
   await fs.mkdir(path.join(cwd, ".pi"), { mode: 0o700, recursive: true });
   await fs.writeFile(path.join(cwd, ".pi", "settings.json"), JSON.stringify({
-    workspaceHistoryForPi: { mode: "review", shortCommands: false, untrackedFiles: "no" },
+    workspaceHistoryForPi: { mode: "review", untrackedFiles: "no" },
   }));
   runtime = await open(manager);
   try {
     let before = notifications.length;
-    await command(runtime.session, "/workspace-history undo --files-only --dry-run");
+    await command(runtime.session, "/undo --files-only --dry-run");
     const undoDigest = latestDigest(before);
-    await command(runtime.session, `/workspace-history undo --files-only --apply=${undoDigest}`);
+    await command(runtime.session, `/undo --files-only --apply=${undoDigest}`);
     assert.equal(await fs.readFile(file, "utf8"), "v0\n");
 
     before = notifications.length;
-    await command(runtime.session, "/workspace-history redo --files-only --dry-run");
+    await command(runtime.session, "/redo --files-only --dry-run");
     const redoDigest = latestDigest(before);
     assert.notEqual(redoDigest, undoDigest);
-    await command(runtime.session, `/workspace-history redo --files-only --apply=${redoDigest}`);
+    await command(runtime.session, `/redo --files-only --apply=${redoDigest}`);
     assert.equal(await fs.readFile(file, "utf8"), "v1\n");
     assert.deepEqual(errors, []);
   } finally { await runtime.dispose(); }

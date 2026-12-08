@@ -35,12 +35,13 @@ Suppose you ask the agent to change the port in `server.conf` to `9090`.
 
 | Command | What it does |
 |---|---|
-| `/workspace-history diff [n]` | Show the n-th most recent record with file changes on the current conversation branch; omit `n` for the latest. It first lists the files with added/removed line counts; a client with a UI can then pick one file to see its patch. In the interactive terminal this is a viewer: ↑↓ or j/k scroll, Space/b page, g/G jump to the start/end, q, Esc or Enter close. Still works when recording is off. |
-| `/workspace-history undo --dry-run` | Check only, write nothing: compare each file's current content with the stored history, list every planned create / replace / delete with its before and after state, and print a plan digest (64 hex characters). |
+| `/diff [n]` | Show the n-th most recent record with file changes on the current conversation branch; omit `n` for the latest. It first lists the files with added/removed line counts; a client with a UI can then pick one file to see its patch. In the interactive terminal this is a viewer: ↑↓ or j/k scroll, Space/b page, g/G jump to the start/end, q, Esc or Enter close. Still works when recording is off. |
+| `/undo --dry-run` | Check only, write nothing: compare each file's current content with the stored history, list every planned create / replace / delete with its before and after state, and print a plan digest (64 hex characters). |
+| `/undo`, `/redo` | Undo / redo. The default readonly mode refuses with a hint; review mode takes two steps; direct mode has a menu. See "Three modes" below. |
 | `/workspace-history status` | Show: on/off state, mode, untracked-file policy, the repositories actually in scope, the root-file allowlist, the state directory, logical state usage, language, the `/tree` switch, the number of records on the current branch, the last warning, and skipped projects. |
-| `/workspace-history settings` | Open the settings page; recording, mode and language are all changed here (the 0.2.0 `on` / `off` / `lang` / `mode` subcommands were folded into it and removed; typing them now prints the usage). In the interactive terminal it is a page built from the same widgets as pi-open-tui's settings: `Tab`/`←`/`→` switch between the "Switches" and "settings.json (read-only)" tabs, `↑`/`↓` move, `Enter`/`Space` change, `Esc`/`q` close; every change is saved to `config.json` and applies immediately. After recording is turned off: the current session stops recording immediately (the turn in progress is not saved); `/undo`, `/redo` and `/tree` file sync are off; `/diff` still works; no history is deleted; another running session keeps capturing until it runs `/reload`, but its restore commands are refused from then on. `default` in the mode menu clears the mode flag written by the page and falls back to `.pi/settings.json`. Picking `direct` takes a second `Enter` on that row (a confirmation dialog over RPC). Changes are refused while a restoration is running. The other settings are shown read-only on the second tab. RPC clients get selection dialogs instead; print mode only prints the current settings and how to change them (edit `config.json` or `.pi/settings.json` by hand). |
+| `/workspace-history settings` | Open the settings page; recording, mode and language are all changed here (the 0.2.0 `on` / `off` / `lang` / `mode` subcommands were folded into it and removed, and `undo` / `redo` / `diff` became the standalone `/undo` / `/redo` / `/diff` commands; typing the old forms now prints the usage). In the interactive terminal it is a page built from the same widgets as pi-open-tui's settings: `Tab`/`←`/`→` switch between the "Switches" and "settings.json (read-only)" tabs, `↑`/`↓` move, `Enter`/`Space` change, `Esc`/`q` close; every change is saved to `config.json` and applies immediately. After recording is turned off: the current session stops recording immediately (the turn in progress is not saved); `/undo`, `/redo` and `/tree` file sync are off; `/diff` still works; no history is deleted; another running session keeps capturing until it runs `/reload`, but its restore commands are refused from then on. `default` in the mode menu clears the mode flag written by the page and falls back to `.pi/settings.json`. Picking `direct` takes a second `Enter` on that row (a confirmation dialog over RPC). Changes are refused while a restoration is running. The other settings are shown read-only on the second tab. RPC clients get selection dialogs instead; print mode only prints the current settings and how to change them (edit `config.json` or `.pi/settings.json` by hand). |
 
-Only with `shortCommands: true` are the short commands `/undo`, `/redo` and `/diff` registered as well; the rest of this document uses the short forms for brevity. If another extension registers the same names, use the full form `/workspace-history undo` to address this one. **Different command names do not stop both extensions from writing files.**
+`/undo`, `/redo` and `/diff` are this extension's commands; there is no `/workspace-history` form of them, and `/workspace-history` keeps only `settings | status | recover`. If another extension or prompt template registers the same name (for example pi-undo-redo's `/undo`), pi suffixes **every** duplicate (`/undo:1`, `/undo:2`) and plain `/undo` stops working for everyone; at startup this extension reports the name it ended up with. The only way to avoid that is to remove or disable the other extension with the same command. **Different command names do not stop both extensions from writing files.**
 
 A few preconditions:
 
@@ -78,17 +79,17 @@ Run `/workspace-history settings` (pick review in the mode menu), or set this in
 Then do it in two steps. Preview first:
 
 ```text
-/workspace-history undo --files-only --dry-run
+/undo --files-only --dry-run
 ```
 
 The output contains a "Plan digest" line. Once you have read the plan, run it with the digest:
 
 ```text
-/workspace-history undo --files-only --apply=<digest>
+/undo --files-only --apply=<digest>
 ```
 
 - A wrong digest, or a plan that changed in the meantime, is refused; every check is repeated before anything is written. Omitting `--files-only`, or trying a conversation / Git combination, is refused too.
-- `/redo` uses the same two steps: `/workspace-history redo --files-only --dry-run`, then `redo --files-only --apply=<digest>`.
+- `/redo` uses the same two steps: `/redo --files-only --dry-run`, then `/redo --files-only --apply=<digest>`.
 - This mode **intentionally does not support** conversation undo or Git rollback.
 - Writes use Journal v3: progress is recorded after each file. On failure the extension tries to put the already-written files back in reverse order, but only while each file still matches this transaction's target exactly. If something else edited a file in between, it stops and keeps a `compensating` journal for you to handle.
 
@@ -98,8 +99,7 @@ The output contains a "Plan digest" line. Once you have read the plan, run it wi
 {
   "workspaceHistoryForPi": {
     "mode": "direct",
-    "untrackedFiles": "all",
-    "shortCommands": true
+    "untrackedFiles": "all"
   }
 }
 ```
@@ -218,7 +218,7 @@ The agent's **first tool call** waits for the before-snapshot to finish (the fir
 | `maxStateBytes` | 512 MiB | 32 GiB | Logical content of the whole state directory: configuration, logs, journals, rescue copies, atomic-replacement headroom |
 | `retainSessions` | 3 | — | How many session directories to keep (including the current one); a session in use is never removed |
 
-Values above the maximum are clamped to it. Other settings: `enabled`, `language`, `log` (`true` writes `logs/workspace-history.log` in the state directory, up to 1 MiB), `untrackedFiles`, and the `mode`, `shortCommands`, `treeRestore`, `gitActions` and `rootFiles` discussed above.
+Values above the maximum are clamped to it. Other settings: `enabled`, `language`, `log` (`true` writes `logs/workspace-history.log` in the state directory, up to 1 MiB), `untrackedFiles`, and the `mode`, `treeRestore`, `gitActions` and `rootFiles` discussed above.
 
 `/diff` previews have their own limits: 1 MiB across both versions of one file, up to 256 paths in the list, and up to 256 KiB / 4000 lines of patch output; anything beyond is marked "truncated" or "more files omitted". **A shortened preview does not mean a snapshot is missing.**
 

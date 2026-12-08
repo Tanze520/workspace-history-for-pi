@@ -31,11 +31,11 @@ test('same prompt twice binds distinct real entries, including null parent; redo
   const users = h.entries.filter((e) => e.message?.role === 'user');
   assert.deepEqual([one.userEntryId, two.userEntryId], users.map((e) => e.id));
   assert.equal(users[0].parentId, null);
-  await h.command('workspace-history', 'undo --with-conversation');
+  await h.command('undo', '--with-conversation');
   assert.equal(await content(root), 'one');
   assert.ok(h.branch(h.leafId).some(e => e.id === one.finalLeafId));
   assert.ok(!h.branch(h.leafId).some(e => e.id === two.userEntryId));
-  await h.command('workspace-history','redo');
+  await h.command('redo');
   assert.equal(await content(root), 'two');
   assert.ok(h.branch(h.leafId).some(e => e.id === two.finalLeafId));
 }));
@@ -45,7 +45,7 @@ test('tree recovery is opt-in; a known competing extension also blocks explicit 
     await h.runTurn('edit', () => write(root,'a.c','new'));
     const user = h.state()!.turns[0].userEntryId;
     const leaf = h.leafId;
-    await h.command('workspace-history','undo --with-conversation');
+    await h.command('undo','--with-conversation');
     assert.equal(h.leafId,leaf); assert.equal(await content(root),'new');
     await h.ctx.navigateTree(user);
     assert.equal(h.leafId,null); assert.equal(await content(root),'new');

@@ -27,7 +27,7 @@ async function withHarness<T>(opts: Omit<HarnessOptions, "cwd">, fn: (h: H, root
   }
 }
 
-const USAGE = /用法：\/workspace-history settings\|status\|recover\|undo\|redo\|diff/;
+const USAGE = /用法：\/workspace-history settings\|status\|recover（撤销、重做、看差异直接用 \/undo \/redo \/diff/;
 
 test("print 模式：settings 打印当前设置、只读设置和修改方法（含 config.json 路径）", async () => withHarness({ useCompatibilityDefaults: false }, async (h) => {
   await h.command("workspace-history", "settings");
@@ -114,7 +114,7 @@ test("TUI 页面：改记录、改模式立即生效并写入 config.json；Esc 
 
   // Files-only undo in the same session follows the new mode.
   await h.runTurn("edit", () => write(h.opts.cwd, "a.c", "agent\n"));
-  await h.command("workspace-history", "undo --files-only");
+  await h.command("undo", "--files-only");
   assert.match(logs(h), /review 模式先运行 --dry-run/);
 
   page.input("\x1b");
@@ -249,7 +249,7 @@ test("改为 readonly 后当前会话立即停止写入，/diff 仍可用", asyn
 }));
 
 test("已移除的 on/off/lang/mode 子命令给出用法，不再改任何设置", async () => withHarness({ useCompatibilityDefaults: false }, async (h) => {
-  for (const args of ["on", "off", "lang en", "language zh", "mode review", "mode"]) {
+  for (const args of ["on", "off", "lang en", "language zh", "mode review", "mode", "undo", "redo --files-only", "diff 2"]) {
     await h.command("workspace-history", args);
     assert.match(logs(h).split("\n").at(-1)!, USAGE, args);
   }

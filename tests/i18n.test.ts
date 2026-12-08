@@ -87,9 +87,9 @@ test("settings.json 的 language 在没有 config.json 时生效；已移除的 
   await write(ws.root, ".pi/settings.json", JSON.stringify({ workspaceHistoryForPi: { language: "en" } }));
   const h = await createHarness({ cwd: ws.root });
   await h.command("workspace-history", "lang fr");
-  assert.match(logs(h), /Usage: \/workspace-history settings\|status\|recover\|undo\|redo\|diff/);
+  assert.match(logs(h), /Usage: \/workspace-history settings\|status\|recover \(undo, redo and diff are the \/undo \/redo \/diff commands\)/);
   await h.command("workspace-history", "language zh");
-  assert.match(logs(h), /Usage: \/workspace-history settings\|status\|recover\|undo\|redo\|diff/);
+  assert.match(logs(h), /Usage: \/workspace-history settings\|status\|recover \(undo, redo and diff are the \/undo \/redo \/diff commands\)/);
   await h.command("workspace-history", "status");
   assert.match(logs(h), /Language: English/);
   await fs.rm(ws.root, { recursive: true, force: true });

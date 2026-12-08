@@ -134,6 +134,7 @@ export const STRINGS = {
   "turn.inProgress": ["进行中：{list}", "In progress: {list}"],
   "init.recovered": ["检测到上次未完成的文件恢复，已续做：{summary}", "Found an unfinished file restore from last time; completed it: {summary}"],
   "init.skipped": ["以下项目不是可用的 git 工作树，已跳过：{list}", "These projects are not usable git worktrees and were skipped: {list}"],
+  "init.commandsRenamed": ["其他扩展也注册了同名命令，pi 已把本扩展的改名为 {list}；输入时带上后缀即可。", "Other extensions register the same command names; pi renamed this extension's commands to {list}. Type them with the suffix."],
   "init.failed": ["workspace-history-for-pi 初始化失败：{msg}", "workspace-history-for-pi failed to initialize: {msg}"],
   "settle.failed": ["记录本轮改动失败：{msg}", "Failed to record this turn: {msg}"],
   "tree.title": ["切换对话位置{note}", "Switch conversation position{note}"],
@@ -174,7 +175,7 @@ export const STRINGS = {
   "diff.only": ["当前分支只有 {n} 个带文件改动的操作。", "Only {n} operation(s) with file changes on this branch."],
   "diff.title": ["第 {seq} 轮：{prompt}", "Turn {seq}: {prompt}"],
   "status.unavailable": ["Workspace history：不可用（{reason}）", "Workspace history: unavailable ({reason})"],
-  "status.usage": ["用法：/workspace-history settings|status|recover|undo|redo|diff（开关、语言、模式都在 settings 里）", "Usage: /workspace-history settings|status|recover|undo|redo|diff (recording, language and mode live in settings)"],
+  "status.usage": ["用法：/workspace-history settings|status|recover（撤销、重做、看差异直接用 /undo /redo /diff）", "Usage: /workspace-history settings|status|recover (undo, redo and diff are the /undo /redo /diff commands)"],
   "status.line1": ["Workspace history：{state}{gitActions}", "Workspace history: {state}{gitActions}"],
   "status.policy": ["模式：{mode}（{name}）；未跟踪文件策略：{untracked}", "Mode: {mode} ({name}); untracked-file policy: {untracked}"],
   "status.on": ["开启", "enabled"],
@@ -194,7 +195,7 @@ export const STRINGS = {
   "cmd.undo": ["撤销最近一轮 agent 的文件改动（可选同时回退对话与 git 状态）", "Undo the latest agent turn's file changes (optionally also the conversation and git state)"],
   "cmd.redo": ["重做上一次撤销", "Redo the last undo"],
   "cmd.diff": ["查看第 n 个（默认 1）agent 操作的文件差异", "Show file changes of the n-th (default 1) agent operation"],
-  "cmd.workspaceHistory": ["本项目设置与状态：settings | status | recover | undo | redo | diff", "Project-local settings and status: settings | status | recover | undo | redo | diff"],
+  "cmd.workspaceHistory": ["本项目设置与状态：settings | status | recover", "Project-local settings and status: settings | status | recover"],
 
   // ---- mode names and confirmation (used by /workspace-history settings) ----
   "mode.name.readonly": ["只读", "view only"],
@@ -235,7 +236,6 @@ export const STRINGS = {
   "settings.file.hint": ["改工作区根目录的 .pi/settings.json，然后 /reload", "Edit the workspace root's .pi/settings.json, then /reload"],
   "settings.file.treeRestore": ["含对话撤销、/tree 联动（仅 direct 模式）", "conversation undo and /tree sync (direct mode only)"],
   "settings.file.gitActions": ["Git 回退（仅 direct 模式）", "Git rollback (direct mode only)"],
-  "settings.file.shortCommands": ["注册 /undo /redo /diff 短命令", "register the /undo /redo /diff short commands"],
   "settings.file.untrackedFiles": ["未跟踪文件策略：no 不记录；all / normal 记录", "untracked files: no = skip; all / normal = record"],
   "settings.file.log": ["在状态目录写 logs/workspace-history.log", "write logs/workspace-history.log in the state directory"],
   "settings.file.rootFiles": ["repo 根目录下要记录的散文件", "loose files under the repo root to record"],

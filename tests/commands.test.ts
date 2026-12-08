@@ -91,7 +91,46 @@ test("/diff 在 TUI 下可进入查看器（选择文件 → custom 被调用）
 test("/workspace-history 非法参数给出用法", async () => {
   const { h } = await setup();
   await h.command("workspace-history", "enable");
-  assert.match(logs(h), /用法：\/workspace-history settings\|status\|recover\|undo\|redo\|diff/);
+  assert.match(logs(h), /用法：\/workspace-history settings\|status\|recover（撤销、重做、看差异直接用 \/undo \/redo \/diff/);
+});
+
+test("/undo、/redo、/diff 默认注册；/workspace-history undo|redo|diff 长名已移除并给出用法", async () => {
+  const ws = await makeRepoWorkspace(["app/core"]);
+  const core = path.join(ws.root, "app/core");
+  const h = await createHarness({ cwd: ws.root, useCompatibilityDefaults: false });
+  try {
+    assert.deepEqual([...h.commands.keys()].sort(), ["diff", "redo", "undo", "workspace-history"]);
+    await h.runTurn("edit", () => write(core, "main.c", "changed\n"));
+    await h.command("diff");
+    assert.match(logs(h), /第 1 轮：edit/);
+    await h.command("undo", "--dry-run");
+    assert.match(logs(h), /文件恢复 dry-run/);
+    for (const args of ["undo --dry-run", "redo", "diff"]) {
+      await h.command("workspace-history", args);
+      assert.match(logs(h).split("\n").at(-1)!, /用法：\/workspace-history settings\|status\|recover/, args);
+    }
+    assert.doesNotMatch(logs(h), /改名/);
+  } finally {
+    await h.fire("session_shutdown", {});
+    await fs.rm(ws.root, { recursive: true, force: true });
+  }
+});
+
+test("其他扩展也注册 /undo 时本扩展照样注册，并提示 pi 给本扩展改成的名字", async () => {
+  const ws = await makeRepoWorkspace(["app/core"]);
+  const core = path.join(ws.root, "app/core");
+  const h = await createHarness({ cwd: ws.root, useCompatibilityDefaults: false, otherCommands: ["undo"] });
+  try {
+    assert.ok(h.commands.has("undo"), "不跳过、不让位");
+    assert.match(logs(h), /pi 已把本扩展的改名为 \/undo:2/);
+    assert.doesNotMatch(logs(h), /\/diff:\d|\/redo:\d/, "没撞名的命令照常");
+    await h.runTurn("edit", () => write(core, "main.c", "changed\n"));
+    await h.command("undo", "--dry-run");
+    assert.match(logs(h), /文件恢复 dry-run/);
+  } finally {
+    await h.fire("session_shutdown", {});
+    await fs.rm(ws.root, { recursive: true, force: true });
+  }
 });
 
 test("TUI 下 /undo 弹三选一；取消则什么都不做", async () => {

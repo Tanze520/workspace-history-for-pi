@@ -36,7 +36,7 @@ export async function runGate(manifest: string): Promise<void> {
   process.chdir(cwd);
   await fs.mkdir(path.join(cwd, ".pi"), { mode: 0o700 });
   await fs.writeFile(path.join(cwd, ".pi/settings.json"), JSON.stringify({
-    workspaceHistoryForPi: { mode: "direct", shortCommands: true, untrackedFiles: "all", treeRestore: true, gitActions: false },
+    workspaceHistoryForPi: { mode: "direct", untrackedFiles: "all", treeRestore: true, gitActions: false },
     compaction: { enabled: false }, retry: { enabled: false },
   }));
   await fs.writeFile(file, versions[0]);
@@ -157,11 +157,11 @@ export async function runGate(manifest: string): Promise<void> {
     const current = manager.getLeafId();
     await command(session, "/undo", 1, current); // print default: files only
     await command(session, "/redo", 2, current);
-    await command(session, "/workspace-history undo --with-conversation", 1, manager.getEntry(two.userEntryId)!.parentId, two.userEntryId);
+    await command(session, "/undo --with-conversation", 1, manager.getEntry(two.userEntryId)!.parentId, two.userEntryId);
     await command(session, "/redo", 2, two.finalLeafId, two.finalLeafId);
     await command(session, "/undo --with-conversation", 1, manager.getEntry(two.userEntryId)!.parentId, two.userEntryId);
     await command(session, "/undo --with-conversation", 0, manager.getEntry(one.userEntryId)!.parentId, one.userEntryId);
-    await command(session, "/workspace-history redo", 1, one.finalLeafId, one.finalLeafId);
+    await command(session, "/redo", 1, one.finalLeafId, one.finalLeafId);
     await command(session, "/redo", 2, two.finalLeafId, two.finalLeafId);
 
     session.setActiveToolsByName([]);

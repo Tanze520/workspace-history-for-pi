@@ -9,9 +9,11 @@
 ### Removed
 
 - `/workspace-history on`, `/workspace-history off`, `/workspace-history lang` and `/workspace-history language` are replaced by `/workspace-history settings`; typing them now prints the usage. In print mode, edit `<state directory>/config.json` (`enabled`, `language`, `mode`) or `.pi/settings.json` by hand.
+- `/workspace-history undo`, `/workspace-history redo` and `/workspace-history diff` are gone; the commands are `/undo`, `/redo` and `/diff`, and `/workspace-history` keeps `settings | status | recover`. The `shortCommands` setting is gone with them: the three commands are always registered.
 
 ### Changed
 
+- When another extension or prompt template registers the same command name, pi suffixes every duplicate (`/undo:1`, `/undo:2`) and plain `/undo` stops working for everyone; at startup this extension reports the name it ended up with. The only way to avoid that is to remove or disable the other extension with the same command.
 - Modes are renamed: `observer` → `readonly`, `restore` → `review`, `legacy` → `direct`. The old names remain accepted as aliases in `settings.json` and `config.json`, and are stored under the new names. Status and `/workspace-history status` show the Chinese or English gloss next to the name.
 
 ## 0.2.0

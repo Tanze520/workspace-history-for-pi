@@ -84,24 +84,24 @@ test("restore applies only the reviewed file plan and redo also needs its own di
   const h = await createHarness({ cwd: root, settings: { mode: "review", treeRestore: true } });
   try {
     await h.runTurn("edit", () => write(root, "a.c", "agent\n"));
-    await h.command("workspace-history", "undo --files-only");
+    await h.command("undo", "--files-only");
     assert.equal(await read(root, "a.c"), "agent\n");
 
-    await h.command("workspace-history", "undo --files-only --dry-run");
+    await h.command("undo", "--files-only --dry-run");
     const undoText = h.log.map((entry) => entry.message).join("\n");
     const undoDigest = undoText.match(/[0-9a-f]{64}/)?.[0];
     assert.ok(undoDigest);
-    await h.command("workspace-history", `undo --files-only --apply=${"0".repeat(64)}`);
+    await h.command("undo", `--files-only --apply=${"0".repeat(64)}`);
     assert.equal(await read(root, "a.c"), "agent\n");
-    await h.command("workspace-history", `undo --files-only --apply=${undoDigest}`);
+    await h.command("undo", `--files-only --apply=${undoDigest}`);
     assert.equal(await read(root, "a.c"), "int a;\n");
 
-    await h.command("workspace-history", "redo --files-only --dry-run");
+    await h.command("redo", "--files-only --dry-run");
     const redoText = h.log.map((entry) => entry.message).join("\n");
     const redoDigest = redoText.match(/[0-9a-f]{64}/g)?.at(-1);
     assert.ok(redoDigest);
     assert.notEqual(redoDigest, undoDigest);
-    await h.command("workspace-history", `redo --files-only --apply=${redoDigest}`);
+    await h.command("redo", `--files-only --apply=${redoDigest}`);
     assert.equal(await read(root, "a.c"), "agent\n");
     await h.ctx.navigateTree(h.state()!.turns[0].userEntryId);
     assert.equal(await read(root, "a.c"), "agent\n", "restore mode cannot bypass apply through tree navigation");
@@ -113,13 +113,13 @@ test("restore applies only the reviewed file plan and redo also needs its own di
 
 test("revoking write permission in project settings blocks an already-running direct session (aliases accepted)", async () => {
   const { root } = await makePlainGit();
-  const policy = (mode: string) => write(root, ".pi/settings.json", JSON.stringify({ workspaceHistoryForPi: { mode, shortCommands: true, untrackedFiles: "all", treeRestore: true, gitActions: true } }));
+  const policy = (mode: string) => write(root, ".pi/settings.json", JSON.stringify({ workspaceHistoryForPi: { mode, untrackedFiles: "all", treeRestore: true, gitActions: true } }));
   await policy("legacy");
   const h = await createHarness({ cwd: root, useCompatibilityDefaults: false });
   try {
     await h.runTurn("edit", () => write(root, "a.c", "agent\n"));
     await policy("observer");
-    await h.command("workspace-history", "undo --files-only");
+    await h.command("undo", "--files-only");
     assert.equal(await read(root, "a.c"), "agent\n");
     assert.match(h.log.map((entry) => entry.message).join("\n"), /权限范围已变更|scope changed/);
   } finally {
@@ -128,13 +128,14 @@ test("revoking write permission in project settings blocks an already-running di
   }
 });
 
-test("short commands are optional while the namespaced command remains available", async () => {
+test("there is no shortCommands setting any more: /undo /redo /diff are always registered", async () => {
   const { root } = await makePlainGit();
-  const h = await createHarness({ cwd: root, settings: { shortCommands: false } });
+  const h = await createHarness({ cwd: root, useCompatibilityDefaults: false });
   try {
-    assert.deepEqual([...h.commands.keys()], ["workspace-history"]);
+    assert.deepEqual([...h.commands.keys()].sort(), ["diff", "redo", "undo", "workspace-history"]);
     await h.command("workspace-history", "status");
     assert.match(h.log.map((entry) => entry.message).join("\n"), /逻辑状态用量/);
+    assert.doesNotMatch(h.log.map((entry) => entry.message).join("\n"), /shortCommands/);
   } finally {
     await h.fire("session_shutdown", {});
     await fs.rm(root, { recursive: true, force: true });
