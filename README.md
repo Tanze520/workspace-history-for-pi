@@ -174,7 +174,7 @@ Rules:
 - Applies only in a `repo` workspace and only when pi starts at the root; otherwise it is silently ignored.
 - Use exact file paths relative to the root (subdirectories are fine, e.g. `scripts/env.sh`). Not directories or globs; nothing containing `.git`, `.repo` or a state directory (`.agents/state`, `.pi/agent/state`); nothing outside the workspace; nothing overlapping any project, including skipped ones; and nothing inside a nested Git worktree. An invalid name makes the extension fail to initialize, and `/workspace-history status` shows the reason.
 - The file may not exist yet: if the agent creates it, that is recorded, and undo deletes it.
-- No Git commands are run for these files.
+- No Git commands are run for these files. `/diff`, the undo menu, dry-run and the patch title all show them by their path relative to the workspace root (for example `envsetup.sh`, `scripts/env.sh`) with no prefix; files inside projects carry their `project/` prefix.
 - Once a name is removed from the allowlist, old records can no longer restore it.
 
 ## What is recorded and what is not

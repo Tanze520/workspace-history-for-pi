@@ -308,8 +308,8 @@ export async function previewSteps(steps: PlanStep[], scope: Scope, store: Store
   const lines: string[] = [];
   for (const op of ops) {
     const action = op.expected === null ? "create" : op.write === null ? "delete" : "replace";
-    const where = op.project === ROOT_FILES_REL ? "[root]" : op.project;
-    lines.push(`${action} ${where}/${op.path}`);
+    // Paths are relative to the workspace root: project files carry their project prefix, root loose files none.
+    lines.push(`${action} ${op.project === ROOT_FILES_REL || op.project === "." ? "" : `${op.project}/`}${op.path}`);
     lines.push(`  ${previewState(op.expected)} -> ${previewState(target(op))}`);
   }
   return { digest, lines };

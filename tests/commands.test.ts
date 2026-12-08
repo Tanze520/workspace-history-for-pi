@@ -88,6 +88,25 @@ test("/diff 在 TUI 下可进入查看器（选择文件 → custom 被调用）
   assert.equal(customCalled, 1);
 });
 
+test("根目录散文件：/diff、撤销菜单、dry-run 里都显示为相对工作区根目录的路径，不带 [root] 前缀", async () => {
+  const ws = await makeRepoWorkspace(["app/core"]);
+  const h = await createHarness({ cwd: ws.root, settings: { rootFiles: ["Readme.txt"] } });
+  try {
+    assert.ok(h.state()!.ready, h.state()!.reason);
+    await h.runTurn("edit", () => write(ws.root, "Readme.txt", "changed\n"));
+    await h.command("diff");
+    assert.match(logs(h), /\d+\. Readme\.txt\s+\[修改\]/);
+    await h.command("undo", "--dry-run");
+    assert.match(logs(h), /replace Readme\.txt\n/);
+    assert.doesNotMatch(logs(h), /\[root\]/);
+    await h.command("undo"); // TUI-less harness: files only
+    assert.equal(await fs.readFile(path.join(ws.root, "Readme.txt"), "utf8"), "workspace\n");
+  } finally {
+    await h.fire("session_shutdown", {});
+    await fs.rm(ws.root, { recursive: true, force: true });
+  }
+});
+
 test("/workspace-history 非法参数给出用法", async () => {
   const { h } = await setup();
   await h.command("workspace-history", "enable");

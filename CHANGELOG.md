@@ -14,6 +14,7 @@
 
 ### Changed
 
+- Root loose files (`rootFiles`) are shown everywhere by their path relative to the workspace root (`envsetup.sh`), like `/diff` always did; the undo menu, dry-run and patch title no longer add a `[root]` prefix.
 - The default language is English when nothing is configured (it used to be Chinese); `zh` keeps meaning Simplified Chinese.
 - When another extension or prompt template registers the same command name, pi suffixes every duplicate (`/undo:1`, `/undo:2`) and plain `/undo` stops working for everyone; at startup this extension reports the name it ended up with. The only way to avoid that is to remove or disable the other extension with the same command.
 - Modes are renamed: `observer` → `readonly`, `restore` → `review`, `legacy` → `direct`. The old names remain accepted as aliases in `settings.json` and `config.json`, and are stored under the new names. Status and `/workspace-history status` show the Chinese or English gloss next to the name.

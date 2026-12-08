@@ -93,7 +93,8 @@ function treeTarget(ctx: ExtensionContext, id: string): { leaf: string | null } 
 function describeTurn(turn: TurnRecord): string {
   const lines: string[] = [];
   for (const pt of turn.projects) {
-    const where = pt.project === ROOT_FILES_REL ? "[root] " : pt.project === "." ? "" : `${pt.project}/`;
+    // Root loose files are shown by their path relative to the workspace root, exactly like /diff and dry-run.
+    const where = pt.project === ROOT_FILES_REL || pt.project === "." ? "" : `${pt.project}/`;
     lines.push(`${where}${pt.files.length > 0 ? summarizeFileChanges(pt.files) : t("changes.none")}`);
     if (pt.unavailablePaths.length) lines.push(`  ${t("turn.unavailable", { n: pt.unavailablePaths.length })}`);
     if (pt.headMoved) lines.push(`  ${t("turn.head", { a: headLabel(pt.headBefore), b: headLabel(pt.headAfter) })}`);
@@ -797,7 +798,7 @@ export class Runtime {
     const entry = diff.files.find((_, i) => fileLabel(diff.files[i], i) === choice);
     if (!entry) return;
     const lines = await renderFilePatch(st.store, st.git, entry);
-    if (ctx.mode === "tui") await showPatch(ctx, header, entry.project === ROOT_FILES_REL ? `[root] ${entry.file.path}` : entry.project === "." ? entry.file.path : `${entry.project}/${entry.file.path}`, lines);
+    if (ctx.mode === "tui") await showPatch(ctx, header, entry.project === ROOT_FILES_REL || entry.project === "." ? entry.file.path : `${entry.project}/${entry.file.path}`, lines);
     else notify(ctx, lines.join("\n"));
   };
 
