@@ -14,6 +14,7 @@
 
 ### Changed
 
+- Owner and permission bits are no longer checked anywhere: not for the state directory's ancestors (refusing group- or world-writable parents, which umask 0002 produces for every project directory, made the extension unusable on ordinary developer machines), not for the state directory or its files, and not for lock files. Any user can use it in any permission configuration; only structural problems are still refused (symlinks, non-directories, non-regular files, hard links). New directories and files are still created 0700 / 0600; an existing state tree is used with its own modes.
 - Root loose files (`rootFiles`) are shown everywhere by their path relative to the workspace root (`envsetup.sh`), like `/diff` always did; the undo menu, dry-run and patch title no longer add a `[root]` prefix.
 - The default language is English when nothing is configured (it used to be Chinese); `zh` keeps meaning Simplified Chinese.
 - When another extension or prompt template registers the same command name, pi suffixes every duplicate (`/undo:1`, `/undo:2`) and plain `/undo` stops working for everyone; at startup this extension reports the name it ended up with. The only way to avoid that is to remove or disable the other extension with the same command.

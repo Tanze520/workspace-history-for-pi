@@ -12,9 +12,9 @@ import { errno, optional, StoreFiles } from "./store-fs.ts";
  * on POSIX that could release this process's advisory locks. All creation/close below is
  * synchronous for this reason. Permanent lock names must never be replaced or unlinked. */
 function lockIdentity(file: string): string {
+  // Owner and mode are not checked (any user, any permission configuration); only the shape of the file matters.
   const st = lstatSync(file, { bigint: true });
-  if (!st.isFile() || st.nlink !== 1n || st.size !== 0n || (process.getuid &&
-    (st.uid !== BigInt(process.getuid()) || (st.mode & 0o7777n) !== 0o600n))) throw new Error(`Unsafe store lock: ${file}`);
+  if (!st.isFile() || st.nlink !== 1n || st.size !== 0n) throw new Error(`Unsafe store lock: ${file}`);
   for (const suffix of ["-journal", "-wal", "-shm"]) {
     if (lstatSync(file + suffix, { throwIfNoEntry: false })) throw new Error(`Unexpected store lock sidecar: ${file}${suffix}`);
   }

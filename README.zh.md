@@ -227,7 +227,7 @@ Agent 的**第一个工具调用**会等轮前快照拍完再执行（模型的�
 - 状态目录在**工作区根目录下**，不在 pi 的全局配置目录里。第一次创建时，根目录有 `.agents/` 就用 `.agents/state/workspace-history-for-pi/`，否则用 `.pi/agent/state/workspace-history-for-pi/`。已有的目录会继续用；两个都存在时扩展拒绝自己挑一个，初始化失败并提示，需要你手动处理。
 - 历史按 pi 会话保存：`sessions/<会话 id>/turns.jsonl` 是记录，`sessions/<会话 id>/git-actions-journal.jsonl` 是 Git 动作日志，文件内容存在 `objects/` 里（按 SHA-256 去重，所有会话共用）。`/new` 开新会话后看不到旧会话的记录；`/resume` 回到旧会话则能看。已关闭的旧会话按 `retainSessions` 保留，多余的在下次启动时清理。
 - 状态目录里有你未提交的文件内容，**不要共享或提交它**。目录权限 0700、文件 0600，并自带一个内容为 `*` 的 `.gitignore`；但"清理被 Git 忽略的文件"之类的操作会把它一起删掉。
-- 要用支持 Node 内置 SQLite 文件锁的本地文件系统。POSIX 上，状态目录的上级目录如果对同组或其他用户可写，扩展会拒绝使用，不会擅自改权限。
+- 要用支持 Node 内置 SQLite 文件锁的本地文件系统。**任何用户、任何权限配置都能用**：扩展不检查上级目录、状态目录和状态文件的所有者与权限位，只拒绝软链接、非目录、非普通文件和硬链接这类会导致“写错地方”的结构问题。自己新建的状态目录是 0700、文件 0600；别人已建好的照原样使用，不会去改它的权限。唯一的限制是物理上的：你得能往工作区写（只读的工作区没法记录也没法撤销）。代价是同机其他用户若能写状态目录的上级，理论上可以替换它——这是有意接受的取舍。
 - 配额：历史和动作日志有独立的上限（两个日志合计 128 MiB；`turns.jsonl` 每会话 16 MiB，`git-actions-journal.jsonl` 每会话 4 MiB），不计入 `maxStoreBytes`；它们计入 `maxStateBytes`（1 KiB 固定记账余量和文件系统块 / inode 开销除外）。写入失败时用量可能被多算，离线 `gc` 会重新核对。物理剩余空间单独检查。已接纳的 Journal 进度和关闭租约这类管理写入可以暂时超过逻辑配额，以便安全收尾；之后的普通写入会被拒绝。
 - 显示语言的优先级：设置页写入的 `config.json` > `settings.json` 的 `language` > 系统区域 > 默认**英文**。语言有三种：简体中文（`zh`）、繁體中文（`zh-Hant`）、English（`en`）。系统区域（`LC_ALL` / `LC_MESSAGES` / `LANG`）以 `zh` 开头时，`zh_TW` / `zh_HK` / `zh-MO` / `zh-Hant` 选繁体，其余选简体；不是 `zh` 开头选英文。`settings.json` 里写成 `zh-TW`、`zh_HK` 这类区域写法也会被规范化。设置页的「语言」行每按一次 `Enter` 按 简体 → 繁体 → 英文 循环。设置页写入的 `enabled` 标记同样优先于 `settings.json` 的 `enabled`。
 - 模式的优先级：设置页写入的 `config.json` > `settings.json` 的 `mode` > 默认 `readonly`。设置页每一项都标明当前值来自哪里；模式菜单里的 `default` 会清掉设置页写入的标记。

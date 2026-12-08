@@ -27,13 +27,16 @@ export function sessionName(id: string): void {
   }
 }
 
-function owner(st: Stats, file: string): void {
-  if (process.getuid && st.uid !== process.getuid()) throw new Error(`Unsafe state owner: ${file}`);
-}
-
+/** Ownership and permission bits are deliberately NOT checked anywhere in this file: the extension must run for
+ * any user in any directory (umask 0002 trees, root-owned parents, shared workspaces). What is still refused is
+ * structural: links, non-regular files and hard links, because those make writes land somewhere else. */
 function regular(st: Stats, file: string): void {
   if (!st.isFile() || st.nlink !== 1) throw new Error(`Unsafe state file (link or non-regular): ${file}`);
-  owner(st, file);
+}
+
+/** Tighten a directory or file we created; one owned by somebody else (shared workspace) is used with its own mode. */
+async function tighten(h: FileHandle, mode: number): Promise<void> {
+  try { await h.chmod(mode); } catch (e) { if (!errno(e, "EPERM") && !errno(e, "EACCES")) throw e; }
 }
 
 export const TEMP_NAME = /^\.wsfp-tmp-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
@@ -179,19 +182,16 @@ export class StoreFiles {
     if (!st) { await fs.lstat(dir); throw new Error(`Missing state directory: ${dir}`); }
     if (!st.isDirectory()) throw new Error(`Unsafe state directory (link or non-directory): ${dir}`);
     if (!priv) {
-      // A 0700 state dir is not an anchor when a different user can rename its parent.
-      // Permit the normal sticky, root-owned temp ancestor on POSIX; never chmod ancestors.
-      if (process.getuid && ((st.uid !== 0 && st.uid !== process.getuid()) ||
-          ((st.mode & 0o022) !== 0 && !(st.uid === 0 && (st.mode & 0o1000))))) throw new Error(`Unsafe writable state ancestor: ${dir}`);
+      // Ancestors: no owner or permission-bit checks at all (umask 0002 project trees, root-owned parents and
+      // shared workspaces all work). Only a symlinked or non-directory ancestor is refused, by the checks above.
       return;
     }
-    owner(st, dir);
     if (process.platform !== "win32" && (st.mode & 0o7777) !== 0o700) {
       const h = await fs.open(dir, F.O_RDONLY | F.O_DIRECTORY | NOFOLLOW);
       try {
         const current = await h.stat();
         if (current.dev !== st.dev || current.ino !== st.ino) throw new Error(`State directory changed: ${dir}`);
-        await h.chmod(0o700);
+        await tighten(h, 0o700);
       } finally { await h.close(); }
     }
   }
@@ -234,7 +234,7 @@ export class StoreFiles {
       const st = await h.stat();
       regular(st, file);
       if (prev && (prev.dev !== st.dev || prev.ino !== st.ino)) throw new Error(`State file changed: ${file}`);
-      if (process.platform !== "win32" && (st.mode & 0o7777) !== 0o600) await h.chmod(0o600);
+      if (process.platform !== "win32" && (st.mode & 0o7777) !== 0o600) await tighten(h, 0o600);
       return h;
     } catch (e) { await h.close(); throw e; }
   }

@@ -230,8 +230,19 @@ test("private state, no symlink/path/hardlink escape including dangling lease an
   await assert.rejects(store.appendTurn(turn("no")), /Unsafe state file/);
   assert.equal(await fs.readFile(victim, "utf8"), "victim"); assert.equal((await fs.stat(victim)).mode & 0o777, 0o644);
   const loose = path.join(root, "group-writable"); await fs.mkdir(loose); await fs.chmod(loose, 0o777);
-  await assert.rejects(new Store(path.join(loose, "state"), "s", { workspaceRoot: root }).init(), /writable state ancestor/);
-  await assert.rejects(fs.stat(path.join(loose, "state")), { code: "ENOENT" });
+  const relaxed = new Store(path.join(loose, "state"), "s", { workspaceRoot: root }); await relaxed.init();
+  assert.equal((await fs.stat(path.join(loose, "state"))).mode & 0o777, 0o700);
+  assert.equal((await fs.stat(loose)).mode & 0o777, 0o777, "ancestors are never chmod-ed");
+  await relaxed.close();
+  // Owner and permission bits are never a reason to refuse: a state tree that already exists with loose modes is
+  // used as-is and tightened where we own it; only links and non-regular files still fail.
+  const shared = path.join(root, "shared", "state"); await fs.mkdir(path.join(shared, "sessions"), { recursive: true });
+  await fs.chmod(shared, 0o777); await fs.writeFile(path.join(shared, "metadata.lock"), "", { mode: 0o666 });
+  const lockMode = (await fs.stat(path.join(shared, "metadata.lock"))).mode & 0o777; // 0666 & ~umask
+  const inherited = new Store(shared, "s", { workspaceRoot: root }); await inherited.init();
+  assert.equal((await fs.stat(shared)).mode & 0o777, 0o700, "a directory we own is tightened");
+  assert.equal((await fs.stat(path.join(shared, "metadata.lock"))).mode & 0o777, lockMode, "lock files are never re-chmod-ed");
+  await inherited.putBlob(Buffer.from("shared")); await inherited.close();
   const other = make("closed"); await other.init(); await other.close();
   const lease = path.join(other.sessionDir, "lease.json"); await fs.unlink(lease); await fs.symlink(path.join(outside, "missing"), lease);
   await assert.rejects(other.openSession(), /Unsafe state file/);
