@@ -35,7 +35,7 @@ test("print 模式：settings 打印当前设置、只读设置和修改方法�
   assert.match(text, /当前设置/);
   assert.match(text, /记录：开启/);
   assert.match(text, /模式：readonly（只读）/);
-  assert.match(text, /语言：中文/);
+  assert.match(text, /语言：简体中文/);
   assert.match(text, /settings\.json（只读）：.*treeRestore=false.*maxStateBytes=/);
   assert.match(text, new RegExp(`修改：.*\\/workspace-history settings；print 模式下只能手动编辑 ${h.state()!.storage!.configPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}（enabled / language / mode）`));
 }));
@@ -64,10 +64,14 @@ test("RPC 模式：settings 用选择对话框逐项设置；切 direct 需确�
   assert.equal((await config(h)).mode, undefined, "default 清除标记");
   assert.equal(h.state()!.settings.mode, "readonly", "回落到默认");
 
-  h.choices.push("语言", "English");
+  h.choices.push("语言", "繁體中文");
+  await h.command("workspace-history", "settings");
+  assert.equal((await config(h)).language, "zh-Hant");
+  assert.match(logs(h), /已更新：语言 = 繁體中文/);
+  h.choices.push("語言", "English");
   await h.command("workspace-history", "settings");
   assert.equal((await config(h)).language, "en");
-  assert.match(logs(h), /Updated/);
+  assert.match(logs(h), /Updated: 語言 = English/);
 
   // Labels follow the new language.
   h.choices.push("Recording", "Off");
@@ -153,11 +157,16 @@ test("TUI 页面：选 direct 要再按一次 Enter；移开即撤销待确认�
   assert.equal(page.closed(), 1);
 }));
 
-test("TUI 页面：切换语言后页面文案随之切换；记录仍在", async () => withHarness({ hasUI: true, useCompatibilityDefaults: false }, async (h) => {
+test("TUI 页面：语言按 简体 → 繁体 → 英文 循环，页面文案随之切换；记录仍在", async () => withHarness({ hasUI: true, useCompatibilityDefaults: false }, async (h) => {
   const page = h.mountCustom();
   await h.command("workspace-history", "settings");
   page.input("\x1b[B"); page.input("\x1b[B"); // 语言
-  page.input(" "); // Space 也能改
+  page.input(" "); // Space 也能改：简体 → 繁体
+  await shows(page, /Workspace history 設定/);
+  assert.equal((await config(h)).language, "zh-Hant");
+  assert.match(page.text(), /繁體中文/);
+  assert.match(page.text(), /開關/);
+  page.input("\r"); // 繁体 → 英文
   await shows(page, /Workspace history settings/);
   assert.equal((await config(h)).language, "en");
   assert.match(page.text(), /English/);

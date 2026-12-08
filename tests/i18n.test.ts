@@ -4,16 +4,20 @@ import path from "node:path";
 import { test } from "node:test";
 import { makeRepoWorkspace, write } from "./helpers/fixture.ts";
 import { Harness, createHarness, type Harness as H } from "./helpers/harness.ts";
-import { detectLang, setLang, t } from "../src/i18n.ts";
+import { canonicalLang, detectLang, setLang, STRINGS, STRINGS_HANT, t } from "../src/i18n.ts";
 import { displayWidth, truncateWidth, wrapPlain } from "../src/util.ts";
 import { undoLabels } from "../src/ui.ts";
 
 const logs = (h: H) => h.log.map((l) => l.message).join("\n");
 
-test("t() 随语言切换；插值在两种语言下都生效", () => {
+test("t() 随语言切换；插值在三种语言下都生效", () => {
   setLang("zh");
   assert.equal(t("undo.cancel"), "取消");
   assert.equal(t("summary.restored", { n: 3 }), "3 个文件恢复");
+  setLang("zh-Hant");
+  assert.equal(t("undo.cancel"), "取消");
+  assert.equal(t("summary.restored", { n: 3 }), "3 個檔案還原");
+  assert.equal(undoLabels().filesConvGit, "檔案 + 對話 + 回退 git 狀態");
   setLang("en");
   assert.equal(t("undo.cancel"), "Cancel");
   assert.equal(t("summary.restored", { n: 3 }), "3 restored");
@@ -21,11 +25,45 @@ test("t() 随语言切换；插值在两种语言下都生效", () => {
   setLang("zh");
 });
 
-test("detectLang：zh_* → zh，其它 → en，缺失 → zh", () => {
+test("detectLang：zh_TW / zh_HK / zh-Hant → 繁体，其它 zh → 简体，其它 → en，缺失 → en", () => {
   assert.equal(detectLang({ LANG: "zh_CN.UTF-8" }), "zh");
+  assert.equal(detectLang({ LANG: "zh-CN" }), "zh");
+  assert.equal(detectLang({ LANG: "zh" }), "zh");
+  assert.equal(detectLang({ LANG: "zh_TW.UTF-8" }), "zh-Hant");
+  assert.equal(detectLang({ LANG: "zh_HK" }), "zh-Hant");
+  assert.equal(detectLang({ LANG: "zh-MO" }), "zh-Hant");
+  assert.equal(detectLang({ LANG: "zh_Hant" }), "zh-Hant");
+  assert.equal(detectLang({ LC_MESSAGES: "zh_TW.UTF-8", LANG: "C" }), "zh-Hant");
   assert.equal(detectLang({ LC_ALL: "C", LANG: "zh_CN.UTF-8" }), "en");
   assert.equal(detectLang({ LANG: "en_US.UTF-8" }), "en");
-  assert.equal(detectLang({}), "zh");
+  assert.equal(detectLang({ LANG: "C" }), "en");
+  assert.equal(detectLang({}), "en", "没有区域变量时默认英文");
+});
+
+test("canonicalLang：常用区域写法规范化；非法值不是语言", () => {
+  assert.equal(canonicalLang("zh"), "zh");
+  assert.equal(canonicalLang("zh-CN"), "zh");
+  assert.equal(canonicalLang("zh-Hans"), "zh");
+  assert.equal(canonicalLang("zh-TW"), "zh-Hant");
+  assert.equal(canonicalLang("zh_HK"), "zh-Hant");
+  assert.equal(canonicalLang("zh-Hant"), "zh-Hant");
+  assert.equal(canonicalLang("Hant"), "zh-Hant");
+  assert.equal(canonicalLang("EN"), "en");
+  assert.equal(canonicalLang("fr"), undefined);
+  assert.equal(canonicalLang(undefined), undefined);
+});
+
+test("繁体文案表：每个键都有、占位符与简体一致、没有漏翻的简体字", () => {
+  const keys = Object.keys(STRINGS);
+  const placeholders = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort().join(",");
+  // 这些字在繁体里写法不同；出现在繁体表里就说明漏翻了。
+  const simplifiedOnly = "设软体数据扩时间关开对记录这个们来说为从会过还进运门问题图国变实现务删隐认误报码页节钩缩词预览键终镜应该让将单维确复边与后么仅记触发现场载参续旧执链签弹";
+  for (const key of keys) {
+    assert.ok(STRINGS_HANT[key as keyof typeof STRINGS], `${key} 缺少繁体文案`);
+    assert.equal(placeholders(STRINGS_HANT[key as keyof typeof STRINGS]), placeholders(STRINGS[key as keyof typeof STRINGS][0]), `${key} 占位符不一致`);
+    const leftover = [...STRINGS_HANT[key as keyof typeof STRINGS]].filter((ch) => simplifiedOnly.includes(ch));
+    assert.deepEqual(leftover, [], `${key} 仍含简体字`);
+  }
 });
 
 test("显示宽度：CJK 记 2 列，折行/截断按显示宽度", () => {
@@ -42,28 +80,37 @@ async function settled(h: H, condition: () => Promise<boolean>): Promise<void> {
   assert.ok(await condition(), "settings change was not saved");
 }
 
-/** 语言行是第三项：下两次再 Enter。 */
+/** 语言行是第三项：下两次再 Enter。每按一次按 简体 → 繁体 → 英文 → 简体 循环。 */
 function toggleLanguage(page: { input(data: string): void }): void {
   page.input("\x1b[B"); page.input("\x1b[B"); page.input("\r");
 }
 
-test("设置页切换英文：立即生效并写入项目 config.json；重启后保持；再切回中文", async () => {
+test("设置页切换语言：简体 → 繁体 → 英文，立即生效并写入项目 config.json；重启后保持", async () => {
   const ws = await makeRepoWorkspace();
   const core = path.join(ws.root, "app/core");
   const h = await createHarness({ cwd: ws.root, hasUI: true });
   await h.runTurn("edit", () => write(core, "main.c", "changed\n"));
   const page = h.mountCustom();
   await h.command("workspace-history", "settings");
-  toggleLanguage(page);
   const readConfig = async (x: H): Promise<Record<string, unknown>> => await fs.readFile(x.state()!.storage!.configPath, "utf8").then((text) => JSON.parse(text) as Record<string, unknown>, (error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return {}; throw error; });
+
+  toggleLanguage(page);
+  await settled(h, async () => (await readConfig(h)).language === "zh-Hant" && /Workspace history 設定/.test(page.text()));
+  assert.match(page.text(), /繁體中文/);
+  assert.match(page.text(), /開關/);
+  await h.command("workspace-history", "status");
+  assert.match(logs(h), /Workspace history：開啟/);
+  assert.match(logs(h), /語言：繁體中文/);
+  await h.command("undo", "--files-only");
+  assert.match(logs(h), /已還原檔案：1 個檔案還原/);
+
+  page.input("\r"); // 光标仍在语言行：繁体 → 英文
   await settled(h, async () => (await readConfig(h)).language === "en" && /English/.test(page.text()));
   assert.match(page.text(), /Workspace history settings/);
   await h.command("workspace-history", "status");
-  assert.match(logs(h), /Workspace history: enabled/);
   assert.match(logs(h), /Language: English/);
-  await h.command("undo", "--files-only");
-  assert.match(logs(h), /Files restored: 1 restored, 0 created, 0 deleted/);
-  // 新会话（同一状态目录）读取 config.json → 英文；页面文案也是英文，再从页面切回中文
+
+  // 新会话（同一状态目录）读取 config.json → 英文；再按一次循环回简体
   await h.fire("session_shutdown", {});
   const h2 = new Harness({ cwd: ws.root, hasUI: true });
   h2.entries.push(...h.entries);
@@ -76,21 +123,22 @@ test("设置页切换英文：立即生效并写入项目 config.json；重启�
   assert.match(page2.text(), /Workspace history settings/);
   toggleLanguage(page2);
   await settled(h2, async () => (await readConfig(h2)).language === "zh" && /Workspace history 设置/.test(page2.text()));
-  assert.match(page2.text(), /中文/);
+  assert.match(page2.text(), /简体中文/);
   await h2.command("workspace-history", "status");
-  assert.match(logs(h2), /语言：中文/);
+  assert.match(logs(h2), /语言：简体中文/);
   await fs.rm(ws.root, { recursive: true, force: true });
 });
 
-test("settings.json 的 language 在没有 config.json 时生效；已移除的 lang 指令给出用法", async () => {
+test("settings.json 的 language 接受 zh-TW 这类写法并规范为 zh-Hant；已移除的 lang 指令给出用法", async () => {
   const ws = await makeRepoWorkspace();
-  await write(ws.root, ".pi/settings.json", JSON.stringify({ workspaceHistoryForPi: { language: "en" } }));
+  await write(ws.root, ".pi/settings.json", JSON.stringify({ workspaceHistoryForPi: { language: "zh-TW" } }));
   const h = await createHarness({ cwd: ws.root });
   await h.command("workspace-history", "lang fr");
-  assert.match(logs(h), /Usage: \/workspace-history settings\|status\|recover \(undo, redo and diff are the \/undo \/redo \/diff commands\)/);
+  assert.match(logs(h), /用法：\/workspace-history settings\|status\|recover（復原、重做、看差異直接用 \/undo \/redo \/diff）/);
   await h.command("workspace-history", "language zh");
-  assert.match(logs(h), /Usage: \/workspace-history settings\|status\|recover \(undo, redo and diff are the \/undo \/redo \/diff commands\)/);
+  assert.match(logs(h), /用法：\/workspace-history settings\|status\|recover（復原、重做、看差異直接用 \/undo \/redo \/diff）/);
   await h.command("workspace-history", "status");
-  assert.match(logs(h), /Language: English/);
+  assert.match(logs(h), /語言：繁體中文/);
+  assert.equal(h.state()!.settings.language, "zh-Hant");
   await fs.rm(ws.root, { recursive: true, force: true });
 });

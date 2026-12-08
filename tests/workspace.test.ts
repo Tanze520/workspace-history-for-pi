@@ -5,10 +5,12 @@ import { test } from "node:test";
 import { makeNonGit, makePlainGit, makeRepoWorkspace, write } from "./helpers/fixture.ts";
 import { GitRunner } from "../src/git.ts";
 import { configureRootFiles, describeScope, resolveScope } from "../src/workspace.ts";
+import { setLang } from "../src/i18n.ts";
 
 const g = new GitRunner(20000);
 
 test("repo 根目录启动：作用域为全部项目", async () => {
+  setLang("zh"); // 断言的是中文文案；模块默认语言现在是英文
   const ws = await makeRepoWorkspace(["app/core", "app/tools"]);
   const scope = await resolveScope(ws.root, g);
   assert.equal(scope.kind, "repo");
@@ -122,6 +124,7 @@ test("纯 git 项目：单项目，rel 为 '.'", async () => {
 });
 
 test("非 git 目录：不可用并给出原因", async () => {
+  setLang("zh");
   const { root } = await makeNonGit();
   const scope = await resolveScope(root, g);
   assert.equal(scope.kind, "none");

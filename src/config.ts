@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { OperationMode, Settings, Storage } from "./types.ts";
-import { detectLang, isLang, type Lang } from "./i18n.ts";
+import { canonicalLang, detectLang, type Lang } from "./i18n.ts";
 import { exists, Mutex, readContent } from "./util.ts";
 import { StoreFiles } from "./store-fs.ts";
 
@@ -59,7 +59,8 @@ function mergeSettings(raw: unknown): Settings {
   if (typeof o.retainSessions === "number" && o.retainSessions >= 1) out.retainSessions = Math.floor(o.retainSessions);
   if (typeof o.maxConcurrency === "number" && o.maxConcurrency >= 1) out.maxConcurrency = Math.min(16, Math.floor(o.maxConcurrency));
   if (typeof o.log === "boolean") out.log = o.log;
-  if (isLang(o.language)) out.language = o.language;
+  const language = canonicalLang(o.language);
+  if (language) out.language = language;
   return out;
 }
 
@@ -140,10 +141,10 @@ export async function readEnabledFlag(configPath: string): Promise<boolean | und
 
 export async function readLanguageFlag(configPath: string): Promise<Lang | undefined> {
   const data = await readConfig(configPath);
-  return isLang(data.language) ? data.language : undefined;
+  return canonicalLang(data.language);
 }
 
-/** 语言优先级：config.json（命令） > settings.json > 系统区域 > 默认中文 */
+/** 语言优先级：config.json（设置页） > settings.json > 系统区域 > 默认 en；zh_TW / zh-Hant 等写法规范化为 zh-Hant */
 export async function resolveLanguage(storage: Storage): Promise<Lang> {
   const flag = await readLanguageFlag(storage.configPath);
   if (flag) return flag;

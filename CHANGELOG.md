@@ -4,6 +4,7 @@
 
 ### Added
 
+- Traditional Chinese (`zh-Hant`) is a third UI language. The settings page cycles 简体中文 → 繁體中文 → English; `zh_TW`, `zh_HK`, `zh-MO` and `zh-Hant` locales select it automatically, and locale spellings such as `zh-TW` or `zh_HK` are accepted wherever `language` is configured.
 - `/workspace-history settings` opens a settings page in the interactive terminal, built from the same pi-tui list widget as pi-open-tui's settings. Tabs switch between the runtime switches (recording on/off, mode, language; saved to the state directory's `config.json` and applied to the current session immediately) and a read-only view of the `.pi/settings.json` settings. `default` in the mode menu clears the mode flag written by the page and falls back to `mode` in `.pi/settings.json`. Picking `direct` takes a second `Enter` on its row; other running sessions on a different mode are refused writes until they reload. RPC clients get selection dialogs instead (with a confirmation for `direct`); print mode prints the current settings and how to change them by hand. `@earendil-works/pi-tui` is an optional peer dependency: without it the page falls back to the dialog flow.
 
 ### Removed
@@ -13,6 +14,7 @@
 
 ### Changed
 
+- The default language is English when nothing is configured (it used to be Chinese); `zh` keeps meaning Simplified Chinese.
 - When another extension or prompt template registers the same command name, pi suffixes every duplicate (`/undo:1`, `/undo:2`) and plain `/undo` stops working for everyone; at startup this extension reports the name it ended up with. The only way to avoid that is to remove or disable the other extension with the same command.
 - Modes are renamed: `observer` → `readonly`, `restore` → `review`, `legacy` → `direct`. The old names remain accepted as aliases in `settings.json` and `config.json`, and are stored under the new names. Status and `/workspace-history status` show the Chinese or English gloss next to the name.
 

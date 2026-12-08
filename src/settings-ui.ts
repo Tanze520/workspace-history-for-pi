@@ -52,7 +52,10 @@ const listTheme = (theme: ThemeLike) => ({
 });
 
 export function modeLabel(mode: Mode): string { return t("settings.modeValue", { mode, name: t(`mode.name.${mode}`) }); }
-export function languageLabel(language: Lang): string { return t(language === "en" ? "settings.value.en" : "settings.value.zh"); }
+/** Row order of the language switch: Enter cycles 简体中文 → 繁體中文 → English. */
+const LANGUAGES: Lang[] = ["zh", "zh-Hant", "en"];
+
+export function languageLabel(language: Lang): string { return t(`settings.value.${language}`); }
 
 function switchRows(view: SettingsView): SwitchRow[] {
   return [
@@ -188,7 +191,7 @@ class SettingsPage {
       this.root = this.rebuild();
       return;
     }
-    await this.apply(() => (id === "enabled" ? this.model.setEnabled(!this.view.enabled) : this.model.setLanguage(this.view.language === "en" ? "zh" : "en")));
+    await this.apply(() => (id === "enabled" ? this.model.setEnabled(!this.view.enabled) : this.model.setLanguage(LANGUAGES[(LANGUAGES.indexOf(this.view.language) + 1) % LANGUAGES.length])));
   }
 
   private async apply(change: () => Promise<void>): Promise<void> {
@@ -296,9 +299,9 @@ async function dialogFlow(ctx: CtxLike, model: SettingsModel, view: SettingsView
       }
       if (value) await model.setMode(mode);
     } else {
-      const labels = [languageLabel("zh"), languageLabel("en")];
+      const labels = LANGUAGES.map(languageLabel);
       value = await selectChoice(ctx, t("settings.pickValue", { name: row.label }), labels);
-      if (value) await model.setLanguage(labels.indexOf(value) === 1 ? "en" : "zh");
+      if (value) await model.setLanguage(LANGUAGES[labels.indexOf(value)]);
     }
     if (value) notify(ctx, t("settings.applied", { name: row.label, value }));
   } catch (error) {

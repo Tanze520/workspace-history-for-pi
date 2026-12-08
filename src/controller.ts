@@ -5,7 +5,7 @@ import { fileLabel, renderFilePatch, summarizeTurn } from "./diff.ts";
 import { GitRunner } from "./git.ts";
 import { assertNoPendingGitIntent, withGitCompound, planCheckoutBefore, planRestoreIndex, planUndoCommit, rescueSnapshot, type ActionDeps, type GitActionPlan } from "./git-actions.ts";
 import { configureLog, log } from "./logging.ts";
-import { getLang, setLang, t, type Lang } from "./i18n.ts";
+import { canonicalLang, getLang, setLang, t, type Lang } from "./i18n.ts";
 import { openSettings, type SettingsModel, type SettingsView } from "./settings-ui.ts";
 import { appliedTurns, applyPreTurnDirtySteps, applySteps, branchIds, buildPlan, checkSteps, describeConflicts, describeSummary, planHasFiles, preflightSteps, preTurnDirtySteps, previewSteps, projectByRel, recoverJournal, stepsForTurn, summarizeFileChanges } from "./restore.ts";
 import { Store } from "./store.ts";
@@ -970,7 +970,7 @@ export class Runtime {
 }
 
 function langName(lang: string): string {
-  return t(lang === "en" ? "status.langName.en" : "status.langName.zh");
+  return t(`status.langName.${canonicalLang(lang) ?? "en"}`);
 }
 
 function modeName(mode: OperationMode): string {

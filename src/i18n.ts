@@ -1,8 +1,20 @@
 /**
- * 文案表：每种语言一列（zh / en）。`t("key", { 参数 })` 按 `{参数}` 插值。
- * 语言来源优先级：config.json（/workspace-history settings 写入） > .pi/settings.json 的 language > 系统 LC_ALL/LANG > 默认 zh。
+ * 文案表：每种语言一列（zh / en）。`t("key", { 参数 })` 按 `{参数}` 插值。繁体中文（zh-Hant）在 STRINGS_HANT 里按键逐条给出。
+ * 语言来源优先级：config.json（/workspace-history settings） > .pi/settings.json 的 language > 系统 LC_ALL/LANG > 默认 en。
+ * zh 是简体；zh_TW / zh_HK / zh-Hant 等区域自动选繁体。
  */
-export type Lang = "zh" | "en";
+export type Lang = "zh" | "zh-Hant" | "en";
+
+const LANG_ALIASES: ReadonlyMap<string, Lang> = new Map([
+  ["zh", "zh"], ["zh-cn", "zh"], ["zh-sg", "zh"], ["zh-hans", "zh"], ["hans", "zh"],
+  ["zh-hant", "zh-Hant"], ["zh-hant-tw", "zh-Hant"], ["zh-hant-hk", "zh-Hant"], ["zh-tw", "zh-Hant"], ["zh-hk", "zh-Hant"], ["zh-mo", "zh-Hant"], ["hant", "zh-Hant"],
+  ["en", "en"],
+]);
+
+/** Accepts the canonical names and common locale spellings (zh_TW, zh-Hant, Hant …); anything else is not a language. */
+export function canonicalLang(value: unknown): Lang | undefined {
+  return typeof value === "string" ? LANG_ALIASES.get(value.toLowerCase().replace(/_/g, "-")) : undefined;
+}
 
 type Params = Record<string, string | number | undefined | null>;
 
@@ -190,7 +202,8 @@ export const STRINGS = {
   "status.lastGit": ["，含 git 状态变化", ", including git state changes"],
   "status.skipped": ["已跳过项目：{list}", "Skipped projects: {list}"],
   "status.language": ["语言：{lang}（在 /workspace-history settings 里切换）", "Language: {lang} (change it in /workspace-history settings)"],
-  "status.langName.zh": ["中文", "Chinese"],
+  "status.langName.zh": ["简体中文", "Simplified Chinese"],
+  "status.langName.zh-Hant": ["繁体中文", "Traditional Chinese"],
   "status.langName.en": ["English", "English"],
   "cmd.undo": ["撤销最近一轮 agent 的文件改动（可选同时回退对话与 git 状态）", "Undo the latest agent turn's file changes (optionally also the conversation and git state)"],
   "cmd.redo": ["重做上一次撤销", "Redo the last undo"],
@@ -219,7 +232,8 @@ export const STRINGS = {
   "settings.language": ["语言", "Language"],
   "settings.value.on": ["开启", "On"],
   "settings.value.off": ["关闭", "Off"],
-  "settings.value.zh": ["中文", "中文"],
+  "settings.value.zh": ["简体中文", "简体中文"],
+  "settings.value.zh-Hant": ["繁體中文", "繁體中文"],
   "settings.value.en": ["English", "English"],
   "settings.modeValue": ["{mode}（{name}）", "{mode} ({name})"],
   "settings.enabled.desc": ["关闭后停止记录，/undo、/redo 和 /tree 联动停用；/diff 仍可看。来源：{source}", "Off stops recording and disables /undo, /redo and /tree sync; /diff still works. Source: {source}"],
@@ -262,30 +276,282 @@ export const STRINGS = {
 
 export type StringKey = keyof typeof STRINGS;
 
-let current: Lang = "zh";
+/** 繁體中文（台灣用語）。每個鍵都必須存在：Record<StringKey, string> 讓漏譯在編譯期就報錯。 */
+export const STRINGS_HANT: Record<StringKey, string> = {
+  // ---- ui.ts ----
+  "undo.filesConv": "檔案 + 對話",
+  "undo.conv": "僅對話",
+  "undo.files": "僅檔案",
+  "undo.filesConvGit": "檔案 + 對話 + 回退 git 狀態",
+  "undo.cancel": "取消",
+  "undo.back": "返回",
+  "viewer.help": "↑↓/j k 捲動 • Space/b 翻頁 • Esc 關閉  ({shown}/{total})",
+
+  // ---- workspace.ts ----
+  "scope.noProjects": ".repo/project.list 中沒有可用的 git 專案",
+  "scope.notGit": "目前目錄不是 git 倉庫（也沒有 .repo/project.list）",
+  "scope.unavailable": "無法使用：{reason}",
+  "scope.unknownReason": "未知原因",
+  "scope.repoKind": "repo 工作區",
+  "scope.gitKind": "git 倉庫",
+  "scope.describe": "{kind} {root}；作用域 {n} 個專案：{list}",
+
+  // ---- capture.ts ----
+  "capture.beforeFailed": "輪前觀察失敗，本輪改動不會標記為可復原：{msg}",
+  "capture.overlap": "偵測到未結算的上一輪，已停止舊觀察以避免串輪",
+
+  // ---- restore.ts ----
+  "conflict.deleted": "檔案已不存在",
+  "conflict.modified": "目前內容與記錄不一致（輪次之後被改動）",
+  "conflict.chain": "連續輪次之間內容不一致，無法鏈式回退",
+  "conflict.typeMode": "檔案類型或權限在輪次之後已變更",
+  "conflict.unsafe": "路徑不安全、包含符號連結祖先或超出專案範圍",
+  "restore.blobCorrupt": "歷史 blob 校驗失敗，已停止還原",
+  "restore.legacyJournal": "發現舊版還原日誌。為避免誤寫，未自動執行；請備份後清理或人工還原",
+  "restore.compensated": "還原失敗；已將仍與交易目標一致的已執行操作補償回原狀態，未登記 redo。請查看原始失敗原因和 Journal。",
+  "recover.pending": "偵測到未完成的還原日誌。為避免覆寫後續修改，未自動續做；請執行 /workspace-history recover",
+  "safe.untrusted": "尚未信任此專案，不執行 Git 或建立歷史；信任專案後再 /reload。",
+  "safe.scopeChanged": "工作區權限範圍已變更；請重新載入，不執行舊計畫。",
+  "safe.restoreBusy": "工作區還原尚未結束；本輪不記錄。",
+  "safe.lastWarning": "上次警告：{msg}",
+  "safe.unbound": "未能在本輪新條目中唯一確認觸發訊息；未發布復原記錄。",
+  "safe.treeMismatch": "導覽落點或輪界無法核實；未執行檔案計畫。",
+  "safe.configFailed": "未能儲存專案設定：{msg}",
+  "safe.policyBusy": "還原正在執行；請等它結束後再改開關。",
+  "safe.draining": "舊任務尚在清理，保留租約直到 I/O 結束，不啟動重疊採集。",
+  "safe.owner": "對話復原需要 direct 模式、可信設定 treeRestore: true、單一還原外掛及正確的輪末；未執行。",
+  "safe.gitDisabled": "Git 回退需要明確啟用、可驗證的對話輪界和互動確認；未執行。",
+  "safe.navCancelled": "導覽取消或實際落點不符；未執行檔案還原。",
+  "safe.partial": "對話已移動，但檔案/Git 階段或記帳未全部完成；請核查狀態和日誌，不要盲目重試。",
+  "safe.redoOrigin": "目前分支不是此次 redo 的起點；未執行。",
+  "safe.flags": "無效或互斥的 /undo 參數；未執行。",
+  "safe.directMode": "目前為 direct 模式（舊名 legacy）：選單、含對話復原、/tree 連動和 Git 回退都在這裡，保護最少。安全預設是 readonly；經過審查的僅檔案寫入請用 review。",
+  "safe.readonly": "readonly 模式只允許記錄、diff 和 dry-run；未執行還原、對話導覽、Git 或 recover 寫入。",
+  "safe.applyRequired": "review 模式先執行 --dry-run，再用 --files-only --apply=<計畫摘要> 明確執行；本批不支援對話或 Git 組合還原。",
+  "safe.planChanged": "計畫摘要與目前還原計畫不一致；請重新 dry-run，未執行寫入。",
+  "safe.previewFilesOnly": "目前 dry-run 只支援僅檔案還原或重做。",
+  "safe.scope": "樹狀檔案連動：{tree}；根檔案白名單：{files}",
+  "recover.done": "中斷的還原已安全續做：{summary}",
+  "recover.failed": "還原未執行或僅部分執行：{msg}",
+  "recover.none": "沒有待還原的 journal",
+  "conflicts.more": "… 還有 {n} 個",
+  "conflicts.header": "有 {n} 個檔案與記錄不一致，未做任何修改：\n{lines}",
+  "summary.restored": "{n} 個檔案還原",
+  "summary.created": "{n} 個新建",
+  "summary.deleted": "{n} 個刪除",
+  "changes.modified": "{n} 修改",
+  "changes.added": "{n} 新建",
+  "changes.deleted": "{n} 刪除",
+  "changes.none": "無檔案變化",
+
+  // ---- diff.ts ----
+  "diff.status.added": "新增",
+  "diff.status.deleted": "刪除",
+  "diff.status.modified": "修改",
+  "diff.status.binary": "二進位",
+  "diff.symlink": "符號連結：{path}",
+  "diff.linkBefore": "--- 目標：{target}",
+  "diff.linkAfter": "+++ 目標：{target}",
+  "diff.absent": "(不存在)",
+  "diff.failed": "無法產生差異：{msg}",
+  "diff.truncated": "… 已截斷，共 {n} 行",
+
+  // ---- git-actions.ts ----
+  "git.skip": "略過",
+  "git.noCommitToEnd": "輪次開始或結束時沒有提交，無法 reset --soft",
+  "git.warnPushed": "本輪提交可能已推送到遠端",
+  "git.warnDetached": "目前是 detached HEAD，復原後提交只存在於 reflog",
+  "git.undoCommitDesc": "復原本輪建立的 {n} 個提交（只移動分支指標，檔案和暫存區不變）",
+  "git.headMovedSince": "目前 HEAD 已不是本輪結束時的提交或分支（現為 {sha}），拒絕復原",
+  "git.branchMoved": "原分支的 tip 已變更，拒絕強制 checkout",
+  "git.notAncestor": "輪前提交不是目前提交的祖先，拒絕復原",
+  "git.hasMerge": "區間內含 merge 提交，不自動復原",
+  "git.commitUndone": "已復原 {n} 個提交",
+  "git.resetSoftFailed": "reset --soft 失敗：{msg}",
+  "git.headNotMoved": "本輪 HEAD 未變更",
+  "git.unborn": "輪次開始時沒有提交（unborn 分支），無處可切",
+  "git.commitGone": "輪前的提交已不存在（分支被刪且已 GC），拒絕切回",
+  "git.warnBranchGone": "原分支已不存在，將以 detached 方式切回輪前的提交",
+  "git.outsideChanges": "工作區有 {n} 個不屬於本輪的改動（如 {list}），切回分支會覆寫它們；請先 git stash 後重試",
+  "git.checkoutDesc": "切回輪次前的 HEAD（{ref}）",
+  "git.checkoutFailed": "checkout 失敗：{msg}",
+  "git.switchedTo": "已切回 {ref}",
+  "git.switchedDetached": "已切回 {sha}（detached：原分支已不存在）",
+  "git.headMismatch": "checkout 後 HEAD 為 {sha}，與預期不符",
+  "git.stagingUnchanged": "本輪暫存區未變更",
+  "git.indexChangedSince": "輪次之後暫存區又被改動（你自己 git add 過？），拒絕覆寫",
+  "git.removals": "，刪除 {n} 條多餘條目",
+  "git.restoreIndexCmd": "git update-index -z --index-info  ({n} 條快照條目{removals})",
+  "git.restoreIndexDesc": "把暫存區還原到輪次開始時的狀態",
+  "git.updateIndexFailed": "update-index 失敗：{msg}",
+  "git.indexRestored": "暫存區已還原",
+  "git.indexMismatch": "還原後暫存區與快照不一致",
+  "git.none": "無",
+  "git.listSeparator": "、",
+
+  // ---- controller.ts ----
+  "action.reset-soft": "復原提交",
+  "action.checkout": "切回原分支",
+  "action.restore-index": "還原暫存區",
+  "turn.unavailable": "⚠ {n} 個檔案的輪前內容不可得，復原時會略過",
+  "turn.head": "HEAD：{a} → {b}",
+  "turn.commits": "新提交：{n}{pushed}",
+  "turn.pushed": "（可能已推送）",
+  "turn.staging": "暫存區：有變化",
+  "turn.stash": "stash：有變化",
+  "turn.inProgress": "進行中：{list}",
+  "init.recovered": "偵測到上次未完成的檔案還原，已續做：{summary}",
+  "init.skipped": "以下專案不是可用的 git 工作樹，已略過：{list}",
+  "init.commandsRenamed": "其他擴充功能也註冊了同名指令，pi 已把本擴充功能的改名為 {list}；輸入時加上後綴即可。",
+  "init.failed": "workspace-history-for-pi 初始化失敗：{msg}",
+  "settle.failed": "記錄本輪改動失敗：{msg}",
+  "tree.title": "切換對話位置{note}",
+  "tree.titleNote": "（涉及 {n} 輪 git 狀態變化，/tree 不執行 git 動作）",
+  "tree.notFollowed": "檔案未跟隨對話還原：{conflicts}",
+  "tree.conflictQuestion": "檔案無法同步還原，繼續切換對話？",
+  "tree.followed": "檔案已跟隨對話還原：{summary}",
+  "tree.restoreFailed": "還原檔案失敗：{msg}",
+  "common.unavailable": "workspace-history-for-pi 無法使用：{reason}",
+  "common.notInitialized": "未初始化",
+  "common.disabled": "已關閉（在 /workspace-history settings 裡開啟）",
+  "undo.nothing": "沒有可復原的 agent 操作",
+  "undo.preview": "檔案還原 dry-run：不寫檔案、不移動對話、不執行 Git。\n計畫摘要：{digest}\n未追蹤檔案涵蓋策略：{untracked}\n實際執行前仍必須重新校驗。\n{lines}",
+  "undo.previewFailed": "檔案還原 dry-run 失敗；未修改工作區：{msg}",
+  "undo.title": "復原第 {seq} 輪：{prompt}\n{desc}",
+  "undo.rescue": "已儲存救援副本：{dir}（{n} 個檔案）",
+  "undo.skipIndex": "略過「還原暫存區」：{msg}",
+  "undo.skipAction": "略過「{title}」：{msg}",
+  "undo.confirm": "{msg}\n將執行：{cmd}{warn}",
+  "undo.confirmWarn": "\n⚠ {warning}",
+  "undo.confirmAgain": "再次確認",
+  "undo.filesRestored": "已還原檔案：{summary}",
+  "undo.indexResult": "還原暫存區：{msg}",
+  "undo.convFailed": "對話回退失敗或被取消：{msg}",
+  "undo.gitFailed": "Git 回退未完成，已停止後續檔案、對話和 redo 提交；可能已有部分 Git 動作執行，請查看日誌與救援副本",
+  "undo.partialFiles": "對話回退未完成；已完成的檔案復原登記為僅檔案 redo，未登記完整模式",
+  "undo.hintResetSoft": "{where}git reset --soft {sha}   # 復原本輪提交（不動檔案）",
+  "undo.hintCheckout": "{where}git checkout {ref}   # 切回輪前 HEAD",
+  "undo.hintReset": "{where}git reset -q   # 暫存區回到 HEAD（不改工作區）",
+  "undo.gitHints": "本輪改動過 git 狀態（{mode} 模式不處理），需要時可手動執行：\n  {hints}",
+  "redo.nothing": "沒有可重做的操作",
+  "redo.turnMissing": "找不到對應的輪次記錄，已清除該重做項",
+  "redo.conflicts": "無法重做。{conflicts}",
+  "redo.files": "已重做檔案：{summary}",
+  "redo.convFailed": "對話前移失敗：{msg}",
+  "diff.usage": "用法：/diff [n] —— n 表示往前數第 n 個有檔案變化的 agent 操作，預設 1",
+  "diff.none": "目前分支上還沒有帶檔案改動的 agent 操作。",
+  "diff.only": "目前分支只有 {n} 個帶檔案改動的操作。",
+  "diff.title": "第 {seq} 輪：{prompt}",
+  "status.unavailable": "Workspace history：無法使用（{reason}）",
+  "status.usage": "用法：/workspace-history settings|status|recover（復原、重做、看差異直接用 /undo /redo /diff）",
+  "status.line1": "Workspace history：{state}{gitActions}",
+  "status.policy": "模式：{mode}（{name}）；未追蹤檔案策略：{untracked}",
+  "status.on": "開啟",
+  "status.off": "關閉（本專案）",
+  "status.gitActionsOff": "，git 動作已停用",
+  "status.scope": "作用域：{kind} {root}，{n} 個專案（{list}）",
+  "status.scopeNone": "作用域：無",
+  "status.storage": "儲存：{dir}",
+  "status.quota": "邏輯狀態用量：{used} / {max}",
+  "status.branch": "目前分支：{n} 輪已記錄{last}",
+  "status.last": "，最近一輪有 {n} 個檔案變化{git}",
+  "status.lastGit": "，含 git 狀態變化",
+  "status.skipped": "已略過專案：{list}",
+  "status.language": "語言：{lang}（在 /workspace-history settings 裡切換）",
+  "status.langName.zh": "簡體中文",
+  "status.langName.zh-Hant": "繁體中文",
+  "status.langName.en": "English",
+  "cmd.undo": "復原最近一輪 agent 的檔案改動（可選同時回退對話與 git 狀態）",
+  "cmd.redo": "重做上一次復原",
+  "cmd.diff": "檢視第 n 個（預設 1）agent 操作的檔案差異",
+  "cmd.workspaceHistory": "本專案設定與狀態：settings | status | recover",
+
+  // ---- mode names and confirmation (used by /workspace-history settings) ----
+  "mode.name.readonly": "唯讀",
+  "mode.name.review": "審查後寫入",
+  "mode.name.direct": "直接執行",
+  "mode.directTitle": "切換到 direct 模式？",
+  "mode.directConfirm": "direct 模式（舊名 legacy）允許本擴充功能不經摘要審查直接改檔案，並開放選單、含對話復原、/tree 連動和 Git 回退（後三者還需在 .pi/settings.json 裡開啟 treeRestore / gitActions）。這是保護最少的模式。確定切換？",
+  "mode.kept": "已取消，模式保持 {mode}（{name}）。",
+
+  // ---- /workspace-history settings ----
+  "settings.title": "Workspace history 設定",
+  "settings.tab.switches": "開關",
+  "settings.tab.file": "settings.json（唯讀）",
+  "settings.hint": "Tab 切換分頁 · ↑/↓ 移動 · Enter/Space 變更 · Esc/q 關閉",
+  "settings.enabled": "記錄",
+  "settings.mode": "模式",
+  "settings.language": "語言",
+  "settings.value.on": "開啟",
+  "settings.value.off": "關閉",
+  "settings.value.zh": "簡體中文",
+  "settings.value.zh-Hant": "繁體中文",
+  "settings.value.en": "English",
+  "settings.modeValue": "{mode}（{name}）",
+  "settings.enabled.desc": "關閉後停止記錄，/undo、/redo 和 /tree 連動停用；/diff 仍可檢視。來源：{source}",
+  "settings.mode.desc": "readonly 唯讀：只記錄、只看；review 審查後寫入：僅檔案，先 --dry-run 再 --apply=<摘要>；direct 直接執行：保護最少。來源：{source}",
+  "settings.language.desc": "介面和提示文案的語言。來源：{source}",
+  "settings.source.flag": "config.json（指令或本頁寫入，優先於 settings.json）",
+  "settings.source.settings": "settings.json 或預設值",
+  "settings.modeMenu.title": "選擇模式",
+  "settings.modeMenu.hint": "↑/↓ 選擇 · Enter 確認 · Esc 返回",
+  "settings.modeDesc.readonly": "記錄 + /diff + dry-run，不寫任何東西",
+  "settings.modeDesc.review": "僅檔案復原：先 --dry-run 再 --apply=<摘要>",
+  "settings.modeDesc.direct": "選單、含對話復原、/tree 連動、Git 回退；保護最少",
+  "settings.modeConfirm": "direct（直接執行）⚠ 再按 Enter 確認",
+  "settings.modeConfirm.desc": "再按一次 Enter 切換到 direct；移到別的選項就取消",
+  "settings.modeDefault": "default（按 settings.json）",
+  "settings.modeDefault.desc": "清除本頁寫入的模式標記，回落到 .pi/settings.json 的 mode",
+  "settings.file.title": ".pi/settings.json 裡的設定（唯讀）",
+  "settings.file.hint": "改工作區根目錄的 .pi/settings.json，然後 /reload",
+  "settings.file.treeRestore": "含對話復原、/tree 連動（僅 direct 模式）",
+  "settings.file.gitActions": "Git 回退（僅 direct 模式）",
+  "settings.file.untrackedFiles": "未追蹤檔案策略：no 不記錄；all / normal 記錄",
+  "settings.file.log": "在狀態目錄寫 logs/workspace-history.log",
+  "settings.file.rootFiles": "repo 根目錄下要記錄的零散檔案",
+  "settings.file.retainSessions": "保留的工作階段目錄數",
+  "settings.file.maxConcurrency": "並行採集和 Git 指令的並行數",
+  "settings.file.maxFileBytes": "單個檔案上限",
+  "settings.file.maxTurnBytes": "一輪讀取的位元組上限",
+  "settings.file.maxPathsPerTurn": "一輪涉及的路徑數上限",
+  "settings.file.turnTimeoutMs": "輪前 + 輪末觀察的總時限（毫秒）",
+  "settings.file.gitTimeoutMs": "單條 Git 指令逾時（毫秒）",
+  "settings.file.maxGitOutputBytes": "單條 Git 指令輸出上限",
+  "settings.file.maxStoreBytes": "快照物件總量上限",
+  "settings.file.maxStateBytes": "整個狀態目錄的邏輯上限",
+  "settings.file.none": "（無）",
+  "settings.file.more": "… 還有 {n} 項，終端機高度不夠未顯示",
+  "settings.pick": "要改哪一項？",
+  "settings.pickValue": "{name} 改為？",
+  "settings.applied": "已更新：{name} = {value}",
+  "settings.summary.header": "目前設定",
+  "settings.summary.file": "settings.json（唯讀）：{lines}",
+  "settings.summary.howto": "修改：在互動終端機或 RPC 用戶端裡執行 /workspace-history settings；print 模式下只能手動編輯 {config}（enabled / language / mode）或工作區根目錄的 .pi/settings.json",
+  "settings.openFailed": "設定頁無法開啟：{msg}",
+};
+
+let current: Lang = "en";
 
 export function getLang(): Lang {
   return current;
 }
 
+/** Unknown values fall back to the default language (English). */
 export function setLang(lang: Lang): void {
-  current = lang === "en" ? "en" : "zh";
+  current = canonicalLang(lang) ?? "en";
 }
 
-export function isLang(value: unknown): value is Lang {
-  return value === "zh" || value === "en";
-}
-
-/** 按系统区域猜测：LC_ALL / LC_MESSAGES / LANG 以 zh 开头 → zh，否则 en；都没有 → zh（默认） */
+/** 按系統區域猜測：LC_ALL / LC_MESSAGES / LANG 以 zh 開頭時，zh_TW / zh_HK / zh-MO / zh-Hant 選繁體，其餘選簡體；其它 → en；都沒設 → en（預設） */
 export function detectLang(env: Record<string, string | undefined> = process.env): Lang {
   const locale = env.LC_ALL || env.LC_MESSAGES || env.LANG;
-  if (!locale) return "zh";
-  return /^zh\b|^zh_/i.test(locale) || locale.toLowerCase().startsWith("zh.") ? "zh" : "en";
+  if (!locale) return "en";
+  const tag = locale.split(".")[0]!.toLowerCase();
+  if (!/^zh\b|^zh[-_]/i.test(locale)) return "en";
+  return /hant|(^|[-_])(tw|hk|mo)([-_]|$)/.test(tag) ? "zh-Hant" : "zh";
 }
 
 export function t(key: StringKey, params: Params = {}): string {
-  const entry = STRINGS[key];
-  const template = entry[current === "en" ? EN : ZH];
+  const template = current === "en" ? STRINGS[key][EN] : current === "zh-Hant" ? STRINGS_HANT[key] : STRINGS[key][ZH];
   return template.replace(/\{(\w+)\}/g, (m, name: string) => {
     const v = params[name];
     return v === undefined || v === null ? m : String(v);
