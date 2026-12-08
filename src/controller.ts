@@ -1,14 +1,15 @@
 import type { AgentSettledEvent, BeforeAgentStartEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext, SessionBeforeTreeEvent, SessionShutdownEvent, SessionStartEvent, SessionTreeEvent, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import { Capture } from "./capture.ts";
-import { DEFAULT_SETTINGS, isFeatureEnabled, resolveLanguage, resolveStorage, setEnabledFlag, setLanguageFlag } from "./config.ts";
+import { DEFAULT_SETTINGS, applyModeFlag, isFeatureEnabled, readEnabledFlag, readLanguageFlag, readModeFlag, resolveLanguage, resolveStorage, setEnabledFlag, setLanguageFlag, setModeFlag } from "./config.ts";
 import { fileLabel, renderFilePatch, summarizeTurn } from "./diff.ts";
 import { GitRunner } from "./git.ts";
 import { assertNoPendingGitIntent, withGitCompound, planCheckoutBefore, planRestoreIndex, planUndoCommit, rescueSnapshot, type ActionDeps, type GitActionPlan } from "./git-actions.ts";
 import { configureLog, log } from "./logging.ts";
-import { getLang, isLang, setLang, t } from "./i18n.ts";
+import { getLang, setLang, t, type Lang } from "./i18n.ts";
+import { openSettings, type SettingsModel, type SettingsView } from "./settings-ui.ts";
 import { appliedTurns, applyPreTurnDirtySteps, applySteps, branchIds, buildPlan, checkSteps, describeConflicts, describeSummary, planHasFiles, preflightSteps, preTurnDirtySteps, previewSteps, projectByRel, recoverJournal, stepsForTurn, summarizeFileChanges } from "./restore.ts";
 import { Store } from "./store.ts";
-import { ROOT_FILES_REL, projectTurnHasGitChanges, turnHasChanges, type PlanStep, type Project, type ProjectTurn, type RedoItem, type Scope, type Settings, type Storage, type TurnRecord, type UndoMode } from "./types.ts";
+import { ROOT_FILES_REL, projectTurnHasGitChanges, turnHasChanges, type OperationMode, type PlanStep, type Project, type ProjectTurn, type RedoItem, type Scope, type Settings, type Storage, type TurnRecord, type UndoMode } from "./types.ts";
 import { formatBytes, nowIso, truncateText } from "./util.ts";
 import { confirmAction, hasUI, notify, selectChoice, setStatus, showPatch, undoLabels } from "./ui.ts";
 import { checkProject, checkRootFile, checkScope, configureRootFiles, resolveScope } from "./workspace.ts";
@@ -162,6 +163,13 @@ export class Runtime {
     return st;
   }
 
+  /** settings.json (test overrides stand in for it), then the mode flag written by /workspace-history settings, which outranks it. */
+  private async policy(storage: Storage): Promise<Storage> {
+    storage.settings = { ...storage.settings, ...this.policyOverrides };
+    await applyModeFlag(storage);
+    return storage;
+  }
+
   private warn(ctx: ExtensionContext, message: string): void {
     const st = this.states.get(ctx.sessionManager.getSessionId());
     if (st) st.lastWarning = message;
@@ -179,8 +187,8 @@ export class Runtime {
       setStatus(ctx, "⟲ wh:off");
       return;
     }
-    if (st.settings.mode === "observer") {
-      setStatus(ctx, "⟲ wh:observer");
+    if (st.settings.mode === "readonly") {
+      setStatus(ctx, "⟲ wh:readonly");
       return;
     }
     const ids = branchIds(ctx.sessionManager.getBranch());
@@ -216,7 +224,7 @@ export class Runtime {
       const git = new GitRunner(DEFAULT_SETTINGS.gitTimeoutMs, DEFAULT_SETTINGS.maxConcurrency);
       const scope = await resolveScope(ctx.cwd, git);
       const storage = await resolveStorage(scope.workspaceRoot, this.configDirName, { trusted: ctx.isProjectTrusted() });
-      storage.settings = { ...storage.settings, ...this.policyOverrides };
+      await this.policy(storage);
       git.configure(storage.settings.gitTimeoutMs, storage.settings.maxConcurrency, storage.settings.maxGitOutputBytes);
       await configureRootFiles(scope, ctx.cwd, storage.settings.rootFiles);
       st.git = git;
@@ -256,7 +264,7 @@ export class Runtime {
       if (await store.readJournal()) this.warn(ctx, t("recover.pending"));
       if (st.enabled) await store.cleanupOldSessions(st.settings.retainSessions);
       st.ready = true;
-      if (st.settings.mode === "legacy") notify(ctx, t("safe.legacyMode"), "info");
+      if (st.settings.mode === "direct") notify(ctx, t("safe.directMode"), "info");
       this.updateStatus(ctx);
       if (scope.skipped.length) this.warn(ctx, t("init.skipped", { list: scope.skipped.join(", ") }));
       void log(`session_start ok scope=${scope.kind} projects=${scope.projects.length} enabled=${st.enabled} lang=${getLang()}`);
@@ -379,7 +387,7 @@ export class Runtime {
   };
 
   private singleTreeWriter(st: SessionState): boolean {
-    if (st.settings.mode !== "legacy" || !st.settings.treeRestore) return false;
+    if (st.settings.mode !== "direct" || !st.settings.treeRestore) return false;
     try {
       // Command discovery can prove a collision, not absence of other hooks.
       // treeRestore is an explicit operator assertion of exclusive file restoration.
@@ -404,7 +412,7 @@ export class Runtime {
     await checkScope(scope);
     for (const p of scope.projects) if (p.rel !== ROOT_FILES_REL) await checkProject(scope, p, st.git!);
     const current = await resolveStorage(scope.workspaceRoot, this.configDirName, { trusted: ctx.isProjectTrusted() });
-    current.settings = { ...current.settings, ...this.policyOverrides };
+    await this.policy(current);
     if (current.stateDir !== st.store!.stateDir || !await isFeatureEnabled(current) ||
         current.settings.mode !== st.settings.mode || current.settings.treeRestore !== st.settings.treeRestore ||
         current.settings.gitActions !== st.settings.gitActions) throw new Error(t("safe.scopeChanged"));
@@ -495,7 +503,7 @@ export class Runtime {
     const st = this.state(ctx);
     if (!st.ready || !st.store || !st.scope) { this.warn(ctx, this.unavailableMessage(st)); return; }
     if (!st.enabled || st.closing) { this.warn(ctx, t("common.disabled")); return; }
-    if (st.settings.mode === "observer") { this.warn(ctx, t("safe.observer")); return; }
+    if (st.settings.mode === "readonly") { this.warn(ctx, t("safe.readonly")); return; }
     const p = st.store.withWorkspaceWrite(async () => {
       await this.assertWritable(st, ctx, recover);
       await action(st);
@@ -610,7 +618,7 @@ export class Runtime {
     const undone = new Set(st.redo.map((r) => r.turnId));
     const flags = parseFlags(args);
     if (!flags.valid) throw new Error(t("safe.flags"));
-    if (st.settings.mode === "restore" && (!flags.filesOnly || flags.convOnly || flags.withConversation || flags.git || !flags.apply)) {
+    if (st.settings.mode === "review" && (!flags.filesOnly || flags.convOnly || flags.withConversation || flags.git || !flags.apply)) {
       throw new Error(t("safe.applyRequired"));
     }
     const turns = appliedTurns(st.turns, ids).filter((tp) => tp.anchorVersion === 2 && turnHasChanges(tp) && !undone.has(tp.id));
@@ -639,7 +647,7 @@ export class Runtime {
       onlyProject.headBefore.ref !== onlyProject.headAfter.ref && onlyProject.commitsCreated > 0;
     const steps = stepsForTurn(turn, "undo", st.scope!);
     const protectedSteps = mode === "files+conv+git" ? preTurnDirtySteps(turn, st.scope!) : [];
-    if (st.settings.mode === "restore") {
+    if (st.settings.mode === "review") {
       const preview = await previewSteps(steps, st.scope!, st.store!);
       if (preview.digest !== flags.apply) throw new Error(t("safe.planChanged"));
     }
@@ -661,7 +669,7 @@ export class Runtime {
         if (preserveSourceTip) return true; // Git already verified the restored files and index.
       } else if (!(await move())) return false;
       if (mode.includes("files") && steps.length) {
-        const summary = await applySteps(steps, st.scope!, st.store!, { allowAlreadyWritten: mode === "files+conv+git", compensateOnFailure: st.settings.mode === "restore" && mode === "files" });
+        const summary = await applySteps(steps, st.scope!, st.store!, { allowAlreadyWritten: mode === "files+conv+git", compensateOnFailure: st.settings.mode === "review" && mode === "files" });
         notify(ctx, t("undo.filesRestored", { summary: describeSummary(summary) }));
       }
       if (protectedSteps.length) await applyPreTurnDirtySteps(protectedSteps, st.scope!, st.store!);
@@ -733,7 +741,7 @@ export class Runtime {
     const withConv = item.mode.includes("conv");
     if (withConv && !this.singleTreeWriter(st)) { this.warn(ctx, t("safe.owner")); return; }
     const steps = item.mode.includes("files") ? stepsForTurn(turn, "redo", st.scope!) : [];
-    if (st.settings.mode === "restore") {
+    if (st.settings.mode === "review") {
       const flags = parseFlags(args);
       if (!flags.valid || item.mode !== "files" || !flags.filesOnly || !flags.apply) throw new Error(t("safe.applyRequired"));
       const preview = await previewSteps(steps, st.scope!, st.store!);
@@ -748,7 +756,7 @@ export class Runtime {
         if (!moved) { this.warn(ctx, t("safe.navCancelled")); return; }
       }
       if (steps.length) {
-        const summary = await applySteps(steps, st.scope!, st.store!, { compensateOnFailure: st.settings.mode === "restore" && item.mode === "files" });
+        const summary = await applySteps(steps, st.scope!, st.store!, { compensateOnFailure: st.settings.mode === "review" && item.mode === "files" });
         notify(ctx, t("redo.files", { summary: describeSummary(summary) }));
       }
       st.redo.pop();
@@ -818,32 +826,12 @@ export class Runtime {
       await this.cmdRecover(ctx);
       return;
     }
-    if (sub === "on" || sub === "off") {
-      if (st.closing || st.mutations.size) { this.warn(ctx, t("safe.policyBusy")); return; }
-      const enabled = sub === "on";
-      ++st.generation; ++st.navEpoch; st.nav = null;
-      if (!enabled) { st.enabled = false; st.pending = null; st.capture?.cancel(); }
-      try { await st.store!.withWorkspaceWrite(() => setEnabledFlag(st.storage!, enabled)); }
-      catch (e) { this.warn(ctx, t("safe.configFailed", {msg: (e as Error).message})); return; }
-      st.enabled = enabled;
-      if (!await within(Promise.all([this.settlePending(), st.capture?.drain()]), 2000)) this.warn(ctx, t("safe.draining"));
-      this.updateStatus(ctx);
-      notify(ctx, st.enabled ? t("status.enabled") : t("status.disabledMsg"));
-      return;
-    }
-    if (sub === "lang" || sub === "language") {
-      const value = parts[1];
-      if (!isLang(value)) {
-        notify(ctx, t("status.usage"), "warning");
-        return;
-      }
-      await st.store!.withWorkspaceWrite(() => setLanguageFlag(st.storage!, value));
-      setLang(value);
-      this.updateStatus(ctx);
-      notify(ctx, t("status.languageSet", { lang: langName(value) }));
+    if (sub === "settings") {
+      await this.cmdSettings(ctx);
       return;
     }
     if (sub !== "" && sub !== "status") {
+      // Former on/off/lang/mode subcommands live in /workspace-history settings now.
       notify(ctx, t("status.usage"), "warning");
       return;
     }
@@ -853,7 +841,7 @@ export class Runtime {
     const stateBytes = await st.store!.stateUsage().catch(() => -1);
     const lines = [
       t("status.line1", { state: st.enabled ? t("status.on") : t("status.off"), gitActions: st.settings.gitActions ? "" : t("status.gitActionsOff") }),
-      t("status.policy", { mode: st.settings.mode, untracked: st.settings.untrackedFiles }),
+      t("status.policy", { mode: st.settings.mode, name: modeName(st.settings.mode), untracked: st.settings.untrackedFiles }),
       st.scope
         ? st.scope.kind === "none" ? t("status.scopeNone") : t("status.scope", { kind: st.scope.kind === "repo" ? t("scope.repoKind") : t("scope.gitKind"), root: st.scope.workspaceRoot, n: st.scope.projects.filter((p) => p.rel !== ROOT_FILES_REL).length, list: st.scope.projects.filter((p) => p.rel !== ROOT_FILES_REL).map((p) => p.rel).join(", ") })
         : t("status.scopeNone"),
@@ -867,6 +855,83 @@ export class Runtime {
     if (st.scope?.skipped.length) lines.push(t("status.skipped", { list: st.scope.skipped.join(", ") }));
     notify(ctx, lines.join("\n"));
   };
+
+  /** Shared by the settings page. Rejects with a user-facing message. */
+  private async changeEnabled(st: SessionState, ctx: ExtensionCommandContext, enabled: boolean): Promise<void> {
+    if (st.closing || st.mutations.size) throw new Error(t("safe.policyBusy"));
+    ++st.generation; ++st.navEpoch; st.nav = null;
+    if (!enabled) { st.enabled = false; st.pending = null; st.capture?.cancel(); }
+    try { await st.store!.withWorkspaceWrite(() => setEnabledFlag(st.storage!, enabled)); }
+    catch (error) { throw new Error(t("safe.configFailed", { msg: (error as Error).message })); }
+    st.enabled = enabled;
+    if (!await within(Promise.all([this.settlePending(), st.capture?.drain()]), 2000)) this.warn(ctx, t("safe.draining"));
+    this.updateStatus(ctx);
+  }
+
+  private async changeLanguage(st: SessionState, ctx: ExtensionCommandContext, language: Lang): Promise<void> {
+    if (st.closing || st.mutations.size) throw new Error(t("safe.policyBusy"));
+    try { await st.store!.withWorkspaceWrite(() => setLanguageFlag(st.storage!, language)); }
+    catch (error) { throw new Error(t("safe.configFailed", { msg: (error as Error).message })); }
+    setLang(language);
+    this.updateStatus(ctx);
+  }
+
+  /** Writes the mode flag (undefined clears it) and applies it to this session. The caller handles confirmation. */
+  private async changeMode(st: SessionState, ctx: ExtensionCommandContext, mode: OperationMode | undefined): Promise<void> {
+    if (st.closing || st.mutations.size) throw new Error(t("safe.policyBusy"));
+    try {
+      await st.store!.withWorkspaceWrite(() => setModeFlag(st.storage!, mode));
+      if (mode) st.settings.mode = mode;
+      else st.settings.mode = (await this.policy(await resolveStorage(st.scope!.workspaceRoot, this.configDirName, { trusted: ctx.isProjectTrusted() }))).settings.mode;
+    } catch (error) { throw new Error(t("safe.configFailed", { msg: (error as Error).message })); }
+    this.updateStatus(ctx);
+  }
+
+  /** What the settings page shows: the three runtime switches with their source, plus file-only settings. */
+  private async settingsView(st: SessionState): Promise<SettingsView> {
+    const s = st.settings;
+    const bytes = (n: number) => formatBytes(n);
+    const flag = (value: boolean) => (value ? "true" : "false");
+    return {
+      configPath: st.storage!.configPath,
+      enabled: st.enabled, enabledFromFlag: (await readEnabledFlag(st.storage!.configPath)) !== undefined,
+      language: getLang(), languageFromFlag: (await readLanguageFlag(st.storage!.configPath)) !== undefined,
+      mode: s.mode, modeFromFlag: (await readModeFlag(st.storage!.configPath)) !== undefined,
+      file: [
+        { key: "treeRestore", value: flag(s.treeRestore), gloss: t("settings.file.treeRestore") },
+        { key: "gitActions", value: flag(s.gitActions), gloss: t("settings.file.gitActions") },
+        { key: "shortCommands", value: flag(s.shortCommands), gloss: t("settings.file.shortCommands") },
+        { key: "untrackedFiles", value: s.untrackedFiles, gloss: t("settings.file.untrackedFiles") },
+        { key: "log", value: flag(s.log), gloss: t("settings.file.log") },
+        { key: "rootFiles", value: s.rootFiles.length ? s.rootFiles.join(", ") : t("settings.file.none"), gloss: t("settings.file.rootFiles") },
+        { key: "retainSessions", value: String(s.retainSessions), gloss: t("settings.file.retainSessions") },
+        { key: "maxConcurrency", value: String(s.maxConcurrency), gloss: t("settings.file.maxConcurrency") },
+        { key: "maxFileBytes", value: bytes(s.maxFileBytes), gloss: t("settings.file.maxFileBytes") },
+        { key: "maxTurnBytes", value: bytes(s.maxTurnBytes), gloss: t("settings.file.maxTurnBytes") },
+        { key: "maxPathsPerTurn", value: String(s.maxPathsPerTurn), gloss: t("settings.file.maxPathsPerTurn") },
+        { key: "turnTimeoutMs", value: String(s.turnTimeoutMs), gloss: t("settings.file.turnTimeoutMs") },
+        { key: "gitTimeoutMs", value: String(s.gitTimeoutMs), gloss: t("settings.file.gitTimeoutMs") },
+        { key: "maxGitOutputBytes", value: bytes(s.maxGitOutputBytes), gloss: t("settings.file.maxGitOutputBytes") },
+        { key: "maxStoreBytes", value: bytes(s.maxStoreBytes), gloss: t("settings.file.maxStoreBytes") },
+        { key: "maxStateBytes", value: bytes(s.maxStateBytes), gloss: t("settings.file.maxStateBytes") },
+      ],
+    };
+  }
+
+  private async cmdSettings(ctx: ExtensionCommandContext): Promise<void> {
+    const st = this.state(ctx);
+    if (!st.ready || !st.storage || !st.store || !st.scope) {
+      notify(ctx, t("status.unavailable", { reason: st.reason ?? t("common.notInitialized") }), "warning");
+      return;
+    }
+    const model: SettingsModel = {
+      view: () => this.settingsView(st),
+      setEnabled: (value) => this.changeEnabled(st, ctx, value),
+      setLanguage: (value) => this.changeLanguage(st, ctx, value),
+      setMode: (value) => this.changeMode(st, ctx, value),
+    };
+    await openSettings(ctx, model);
+  }
 
   private registerAliases(enabled: boolean): void {
     if (!enabled || this.aliasesRegistered) return;
@@ -893,13 +958,17 @@ export class Runtime {
     this.pi.registerCommand("workspace-history", {
       description: t("cmd.workspaceHistory"),
       handler: this.cmdWorkspaceHistory,
-      getArgumentCompletions: (prefix) => ["on", "off", "status", "recover", "undo", "redo", "diff", "lang zh", "lang en", "language zh", "language en"].filter((f) => f.startsWith(prefix)).map((value) => ({ value, label: value })),
+      getArgumentCompletions: (prefix) => ["status", "recover", "undo", "redo", "diff", "settings"].filter((f) => f.startsWith(prefix)).map((value) => ({ value, label: value })),
     });
   }
 }
 
 function langName(lang: string): string {
   return t(lang === "en" ? "status.langName.en" : "status.langName.zh");
+}
+
+function modeName(mode: OperationMode): string {
+  return t(`mode.name.${mode}`);
 }
 
 function parseFlags(args: string) {

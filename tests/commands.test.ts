@@ -88,32 +88,10 @@ test("/diff 在 TUI 下可进入查看器（选择文件 → custom 被调用）
   assert.equal(customCalled, 1);
 });
 
-test("/workspace-history off：停止记录、/undo 禁用、/diff 仍可看；on 恢复", async () => {
-  const { core, h } = await setup(true);
-  await h.runTurn("edit", () => write(core, "main.c", "changed\n"));
-  await h.command("workspace-history", "off");
-  assert.equal(h.state()!.enabled, false);
-  assert.equal(h.status, "⟲ wh:off");
-  await h.runTurn("second", () => write(core, "main.c", "changed2\n"));
-  assert.equal(h.state()!.turns.length, 1, "off 后不记录");
-  await h.command("undo");
-  assert.match(logs(h), /已关闭/);
-  assert.equal(await read(core), "changed2\n");
-  await h.command("diff");
-  assert.match(logs(h), /第 1 轮：edit/);
-  await h.command("workspace-history", "status");
-  assert.match(logs(h), /Workspace history：关闭（本项目）/);
-  assert.match(logs(h), new RegExp(`存储：${h.state()!.storage!.stateDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
-  await h.command("workspace-history", "on");
-  assert.equal(h.state()!.enabled, true);
-  await h.runTurn("third", () => write(core, "main.c", "changed3\n"));
-  assert.equal(h.state()!.turns.length, 2);
-});
-
 test("/workspace-history 非法参数给出用法", async () => {
   const { h } = await setup();
   await h.command("workspace-history", "enable");
-  assert.match(logs(h), /用法：\/workspace-history on\|off\|lang zh\|en\|status/);
+  assert.match(logs(h), /用法：\/workspace-history settings\|status\|recover\|undo\|redo\|diff/);
 });
 
 test("TUI 下 /undo 弹三选一；取消则什么都不做", async () => {

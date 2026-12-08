@@ -122,16 +122,25 @@ test("RPC 无参数 /undo 默认仅文件，不导航", async () => {
   }
 });
 
-test("运行途中 off：当前未结算轮次不落盘", async () => {
+test("运行途中从设置页关闭记录：当前未结算轮次不落盘", async () => {
   const { root } = await makePlainGit();
   try {
     const h = await createHarness({ cwd: root, hasUI: true });
     await begin(h, "active", () => write(root, "a.c", "changed\n"));
-    await h.command("workspace-history", "off");
+    const page = h.mountCustom();
+    await h.command("workspace-history", "settings");
+    page.input("\r"); // 记录 → 关闭
+    assert.equal(h.state()!.enabled, false, "按键后立即生效，不等写入");
+    let saved: Record<string, unknown> = {};
+    for (let i = 0; i < 200 && saved.enabled !== false; i++) {
+      saved = await fs.readFile(h.state()!.storage!.configPath, "utf8").then((text) => JSON.parse(text) as Record<string, unknown>, () => ({}));
+      if (saved.enabled !== false) await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     await h.fire("agent_settled", { type: "agent_settled", aborted: false });
     await h.runtime.whenSettled(h.ctx);
     assert.equal(h.state()!.enabled, false);
     assert.equal(h.state()!.turns.length, 0);
+    assert.equal(saved.enabled, false, "标记已写入");
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

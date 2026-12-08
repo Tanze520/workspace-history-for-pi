@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `/workspace-history settings` opens a settings page in the interactive terminal, built from the same pi-tui list widget as pi-open-tui's settings. Tabs switch between the runtime switches (recording on/off, mode, language; saved to the state directory's `config.json` and applied to the current session immediately) and a read-only view of the `.pi/settings.json` settings. `default` in the mode menu clears the mode flag written by the page and falls back to `mode` in `.pi/settings.json`. Picking `direct` takes a second `Enter` on its row; other running sessions on a different mode are refused writes until they reload. RPC clients get selection dialogs instead (with a confirmation for `direct`); print mode prints the current settings and how to change them by hand. `@earendil-works/pi-tui` is an optional peer dependency: without it the page falls back to the dialog flow.
+
+### Removed
+
+- `/workspace-history on`, `/workspace-history off`, `/workspace-history lang` and `/workspace-history language` are replaced by `/workspace-history settings`; typing them now prints the usage. In print mode, edit `<state directory>/config.json` (`enabled`, `language`, `mode`) or `.pi/settings.json` by hand.
+
+### Changed
+
+- Modes are renamed: `observer` → `readonly`, `restore` → `review`, `legacy` → `direct`. The old names remain accepted as aliases in `settings.json` and `config.json`, and are stored under the new names. Status and `/workspace-history status` show the Chinese or English gloss next to the name.
+
 ## 0.2.0
 
 ### Breaking safety defaults

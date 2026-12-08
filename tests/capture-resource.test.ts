@@ -45,7 +45,7 @@ async function setup(t: TestContext, patch: Partial<Settings> = {}, rootFiles?: 
   const scope = await resolveScope(root, runner);
   if (rootFiles) await configureRootFiles(scope, root, rootFiles);
   calls.length = 0;
-  const store = new MemoryStore(root), warnings: string[] = [], settings: Settings = { ...DEFAULT_SETTINGS, mode: "legacy", untrackedFiles: "all", ...patch };
+  const store = new MemoryStore(root), warnings: string[] = [], settings: Settings = { ...DEFAULT_SETTINGS, mode: "direct", untrackedFiles: "all", ...patch };
   const capture = new Capture(scope, runner, store as unknown as Store, settings, (m) => warnings.push(m));
   t.after(async () => { capture.cancel(); await capture.drain(); });
   const before = async () => { assert.ok(capture.beginBefore(info)); await capture.waitBefore(); };

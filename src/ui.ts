@@ -33,7 +33,8 @@ export interface UILike {
   select(title: string, options: string[], opts?: { signal?: AbortSignal }): Promise<string | undefined>;
   confirm(title: string, message: string): Promise<boolean>;
   setEditorText?(text: string): void;
-  custom<T>(factory: (tui: ViewerTui, theme: ViewerTheme, keybindings: ViewerKeys, done: (value: T) => void) => ViewerComponent): Promise<T | undefined>;
+  /** Options such as `{ overlay: true }` are passed through to the host; older hosts ignore them. */
+  custom<T>(factory: (tui: ViewerTui, theme: ViewerTheme, keybindings: ViewerKeys, done: (value: T) => void) => ViewerComponent, options?: { overlay?: boolean }): Promise<T | undefined>;
 }
 
 export interface CtxLike {

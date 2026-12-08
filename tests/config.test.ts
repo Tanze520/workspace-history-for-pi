@@ -3,13 +3,13 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { makePlainGit, makeRepoWorkspace, tmpDir, write } from "./helpers/fixture.ts";
-import { ensureStateDir, isFeatureEnabled, resolveStorage, setEnabledFlag, STATE_DIR_NAME } from "../src/config.ts";
+import { applyModeFlag, canonicalMode, ensureStateDir, isFeatureEnabled, readModeFlag, resolveStorage, setEnabledFlag, setModeFlag, STATE_DIR_NAME } from "../src/config.ts";
 import { safeJoin } from "../src/util.ts";
 
 test("默认存储目录：.pi/agent/state/<name>；有 .agents/ 时用 .agents/state/<name>", async () => {
   const { root } = await makePlainGit();
   const s1 = await resolveStorage(root, ".pi", { trusted: true });
-  assert.equal(s1.settings.mode, "observer");
+  assert.equal(s1.settings.mode, "readonly");
   assert.equal(s1.stateDir, path.join(root, ".pi", "agent", "state", STATE_DIR_NAME));
   await fs.mkdir(path.join(root, ".agents"), { recursive: true });
   const s2 = await resolveStorage(root, ".pi", { trusted: true });
@@ -19,16 +19,16 @@ test("默认存储目录：.pi/agent/state/<name>；有 .agents/ 时用 .agents/
 
 test("settings.json 覆盖 enabled / gitActions；stateDir 不允许写出项目（仅受信任时读取）", async () => {
   const { root } = await makePlainGit();
-  await write(root, ".pi/settings.json", JSON.stringify({ workspaceHistoryForPi: { stateDir: "../outside", enabled: false, mode: "observer", gitActions: false, untrackedFiles: "no" } }));
+  await write(root, ".pi/settings.json", JSON.stringify({ workspaceHistoryForPi: { stateDir: "../outside", enabled: false, mode: "legacy", gitActions: false, untrackedFiles: "no" } }));
   const trusted = await resolveStorage(root, ".pi", { trusted: true });
   assert.equal(trusted.stateDir, path.join(root, ".pi", "agent", "state", STATE_DIR_NAME));
   assert.equal(trusted.settings.enabled, false);
-  assert.equal(trusted.settings.mode, "observer");
+  assert.equal(trusted.settings.mode, "direct", "旧名 legacy 被规范化");
   assert.equal(trusted.settings.gitActions, false);
   assert.equal(trusted.settings.untrackedFiles, "no");
   const untrusted = await resolveStorage(root, ".pi", { trusted: false });
   assert.equal(untrusted.settings.enabled, true);
-  assert.equal(untrusted.settings.mode, "observer");
+  assert.equal(untrusted.settings.mode, "readonly");
   assert.equal(untrusted.stateDir, path.join(root, ".pi", "agent", "state", STATE_DIR_NAME));
   await fs.rm(root, { recursive: true, force: true });
 });
@@ -57,6 +57,46 @@ test("开关优先级：config.json > settings.json > 默认 on", async () => {
   assert.equal(await isFeatureEnabled(s), true);
   assert.match(await fs.readFile(s.configPath, "utf8"), /"enabled": true/);
   await fs.rm(dir, { recursive: true, force: true });
+});
+
+test("模式名：observer/restore/legacy 作为别名映射到 readonly/review/direct；非法值回落默认", async () => {
+  assert.equal(canonicalMode("observer"), "readonly");
+  assert.equal(canonicalMode("restore"), "review");
+  assert.equal(canonicalMode("legacy"), "direct");
+  assert.equal(canonicalMode("readonly"), "readonly");
+  assert.equal(canonicalMode("REVIEW"), "review");
+  assert.equal(canonicalMode("constructor"), undefined);
+  assert.equal(canonicalMode("safe"), undefined);
+  assert.equal(canonicalMode(undefined), undefined);
+  const dir = await tmpDir("wsfp-mode");
+  try {
+    await write(dir, ".pi/settings.json", JSON.stringify({ workspaceHistoryForPi: { mode: "restore" } }));
+    assert.equal((await resolveStorage(dir, ".pi", { trusted: true })).settings.mode, "review");
+    await write(dir, ".pi/settings.json", JSON.stringify({ workspaceHistoryForPi: { mode: "yolo" } }));
+    assert.equal((await resolveStorage(dir, ".pi", { trusted: true })).settings.mode, "readonly");
+  } finally { await fs.rm(dir, { recursive: true, force: true }); }
+});
+
+test("模式开关优先级：config.json 的 mode 标记 > settings.json；清除标记后回落", async () => {
+  const dir = await tmpDir("wsfp-mode-flag");
+  try {
+    await write(dir, ".pi/settings.json", JSON.stringify({ workspaceHistoryForPi: { mode: "review" } }));
+    const s = await resolveStorage(dir, ".pi", { trusted: true });
+    assert.equal(await readModeFlag(s.configPath), undefined);
+    await setModeFlag(s, "direct");
+    assert.equal(await readModeFlag(s.configPath), "direct");
+    const withFlag = await resolveStorage(dir, ".pi", { trusted: true });
+    assert.equal(withFlag.settings.mode, "review", "resolveStorage 本身只读 settings.json");
+    await applyModeFlag(withFlag);
+    assert.equal(withFlag.settings.mode, "direct", "标记优先于 settings.json");
+    assert.match(await fs.readFile(s.configPath, "utf8"), /"mode": "direct"/);
+    await setModeFlag(s, undefined);
+    assert.equal(await readModeFlag(s.configPath), undefined);
+    assert.doesNotMatch(await fs.readFile(s.configPath, "utf8"), /"mode"/);
+    const cleared = await resolveStorage(dir, ".pi", { trusted: true });
+    await applyModeFlag(cleared);
+    assert.equal(cleared.settings.mode, "review", "清除后回落到 settings.json");
+  } finally { await fs.rm(dir, { recursive: true, force: true }); }
 });
 
 test("new .agents directory does not split an existing workspace write lock", async () => {

@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { Runtime, type PiCtx, type PiLike } from "../../src/controller.ts";
@@ -20,6 +21,7 @@ export interface HarnessEntry {
 export interface HarnessOptions {
   cwd: string;
   /** TUI 宿主；false 模拟 print 模式 */
+  mode?: string;
   hasUI?: boolean;
   /** ctx.ui.select 依次返回的选项；用完返回 undefined（取消） */
   choices?: string[];
@@ -80,7 +82,7 @@ export class Harness {
     } as unknown as PiLike;
     this.ctx = {
       cwd: opts.cwd,
-      mode: hasUI ? "tui" : "print",
+      mode: opts.mode ?? (hasUI ? "tui" : "print"),
       hasUI,
       sessionManager: {
         getSessionId: () => opts.sessionId ?? "test-session",
@@ -125,7 +127,7 @@ export class Harness {
     // Most existing cases are explicit compatibility tests; safe-mode tests override these policies.
     const policies = opts.useCompatibilityDefaults === false
       ? opts.settings
-      : { mode: "legacy" as const, untrackedFiles: "all" as const, shortCommands: true, ...opts.settings };
+      : { mode: "direct" as const, untrackedFiles: "all" as const, shortCommands: true, ...opts.settings };
     this.runtime = new Runtime(this.pi, ".pi", policies);
     this.runtime.register();
     // Session headers are not entries in pi's tree. The first trigger has a null parent.
@@ -187,6 +189,21 @@ export class Harness {
     const cmd = this.commands.get(name);
     if (!cmd) throw new Error(`no command /${name}`);
     await cmd.handler(args, this.ctx);
+  }
+
+  /** Mounts a custom component the way the TUI host does: the factory runs first, rendering happens later. */
+  mountCustom(): { component: () => unknown; text: (width?: number) => string; input: (data: string) => void; closed: () => number } {
+    const state = { component: undefined as unknown as { render(width: number): string[]; handleInput(data: string): void }, closed: 0 };
+    this.ctx.ui.custom = (async (factory: (tui: unknown, theme: unknown, keys: unknown, done: () => void) => typeof state.component) => {
+      state.component = factory({ terminal: { rows: 24, columns: 80 }, requestRender() {} }, { fg: (_color: string, text: string) => text, bold: (text: string) => text }, {}, () => { state.closed++; });
+      return undefined;
+    }) as unknown as typeof this.ctx.ui.custom;
+    return {
+      component: () => state.component,
+      text: (width = 80) => { assert.ok(state.component, "custom component was not mounted"); return state.component!.render(width).join("\n"); },
+      input: (data: string) => { assert.ok(state.component, "custom component was not mounted"); state.component!.handleInput(data); },
+      closed: () => state.closed,
+    };
   }
 
   state() {

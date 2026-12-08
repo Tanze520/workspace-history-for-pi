@@ -77,7 +77,7 @@ export async function runSafeGate(manifest: string): Promise<void> {
     await runtime.session.prompt("Write one safe change");
     assert.equal(await fs.readFile(file, "utf8"), "v1\n");
     await command(runtime.session, "/workspace-history undo --files-only");
-    assert.equal(await fs.readFile(file, "utf8"), "v1\n", "observer must block writes");
+    assert.equal(await fs.readFile(file, "utf8"), "v1\n", "readonly must block writes");
     let before = notifications.length;
     await command(runtime.session, "/workspace-history undo --files-only --dry-run");
     latestDigest(before);
@@ -85,7 +85,7 @@ export async function runSafeGate(manifest: string): Promise<void> {
 
   await fs.mkdir(path.join(cwd, ".pi"), { mode: 0o700, recursive: true });
   await fs.writeFile(path.join(cwd, ".pi", "settings.json"), JSON.stringify({
-    workspaceHistoryForPi: { mode: "restore", shortCommands: false, untrackedFiles: "no" },
+    workspaceHistoryForPi: { mode: "review", shortCommands: false, untrackedFiles: "no" },
   }));
   runtime = await open(manager);
   try {

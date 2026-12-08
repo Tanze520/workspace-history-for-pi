@@ -37,40 +37,60 @@ test("显示宽度：CJK 记 2 列，折行/截断按显示宽度", () => {
   assert.equal(truncateWidth("abcdefg", 7), "abcdef…");
 });
 
-test("/workspace-history lang en：立即切换为英文并写入项目 config.json；重启后保持", async () => {
+async function settled(h: H, condition: () => Promise<boolean>): Promise<void> {
+  for (let i = 0; i < 200 && !(await condition()); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(await condition(), "settings change was not saved");
+}
+
+/** 语言行是第三项：下两次再 Enter。 */
+function toggleLanguage(page: { input(data: string): void }): void {
+  page.input("\x1b[B"); page.input("\x1b[B"); page.input("\r");
+}
+
+test("设置页切换英文：立即生效并写入项目 config.json；重启后保持；再切回中文", async () => {
   const ws = await makeRepoWorkspace();
   const core = path.join(ws.root, "app/core");
-  const h = await createHarness({ cwd: ws.root });
+  const h = await createHarness({ cwd: ws.root, hasUI: true });
   await h.runTurn("edit", () => write(core, "main.c", "changed\n"));
-  await h.command("workspace-history", "lang en");
-  assert.match(logs(h), /language set to English/);
-  const cfg = JSON.parse(await fs.readFile(path.join(h.state()!.storage!.stateDir, "config.json"), "utf8"));
-  assert.equal(cfg.language, "en");
+  const page = h.mountCustom();
+  await h.command("workspace-history", "settings");
+  toggleLanguage(page);
+  const readConfig = async (x: H): Promise<Record<string, unknown>> => await fs.readFile(x.state()!.storage!.configPath, "utf8").then((text) => JSON.parse(text) as Record<string, unknown>, (error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return {}; throw error; });
+  await settled(h, async () => (await readConfig(h)).language === "en" && /English/.test(page.text()));
+  assert.match(page.text(), /Workspace history settings/);
   await h.command("workspace-history", "status");
   assert.match(logs(h), /Workspace history: enabled/);
   assert.match(logs(h), /Language: English/);
   await h.command("undo", "--files-only");
   assert.match(logs(h), /Files restored: 1 restored, 0 created, 0 deleted/);
-  // 新会话（同一状态目录）读取 config.json → 英文
+  // 新会话（同一状态目录）读取 config.json → 英文；页面文案也是英文，再从页面切回中文
   await h.fire("session_shutdown", {});
-  const h2 = new Harness({ cwd: ws.root });
+  const h2 = new Harness({ cwd: ws.root, hasUI: true });
   h2.entries.push(...h.entries);
   h2.leafId = h.leafId;
   await h2.start();
   await h2.command("redo");
   assert.match(logs(h2), /Files redone: 1 restored/);
-  await h2.command("workspace-history", "lang zh");
-  assert.match(logs(h2), /语言已切换为中文/);
+  const page2 = h2.mountCustom();
+  await h2.command("workspace-history", "settings");
+  assert.match(page2.text(), /Workspace history settings/);
+  toggleLanguage(page2);
+  await settled(h2, async () => (await readConfig(h2)).language === "zh" && /Workspace history 设置/.test(page2.text()));
+  assert.match(page2.text(), /中文/);
+  await h2.command("workspace-history", "status");
+  assert.match(logs(h2), /语言：中文/);
+  await fs.rm(ws.root, { recursive: true, force: true });
 });
 
-test("settings.json 的 language 在没有 config.json 时生效；非法值给出用法", async () => {
+test("settings.json 的 language 在没有 config.json 时生效；已移除的 lang 指令给出用法", async () => {
   const ws = await makeRepoWorkspace();
   await write(ws.root, ".pi/settings.json", JSON.stringify({ workspaceHistoryForPi: { language: "en" } }));
   const h = await createHarness({ cwd: ws.root });
   await h.command("workspace-history", "lang fr");
-  assert.match(logs(h), /Usage: \/workspace-history on\|off\|lang zh\|en\|status/);
+  assert.match(logs(h), /Usage: \/workspace-history settings\|status\|recover\|undo\|redo\|diff/);
+  await h.command("workspace-history", "language zh");
+  assert.match(logs(h), /Usage: \/workspace-history settings\|status\|recover\|undo\|redo\|diff/);
   await h.command("workspace-history", "status");
   assert.match(logs(h), /Language: English/);
-  await h.command("workspace-history", "language zh");
-  assert.match(logs(h), /语言已切换为中文/);
+  await fs.rm(ws.root, { recursive: true, force: true });
 });

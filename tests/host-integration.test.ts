@@ -59,7 +59,7 @@ test("Pi 1.8 SDK: repeated writes, undo/redo, no-tools, root and cancelled tree 
   assert.match(stdout, /^HOST_GATE_OK$/m);
 });
 
-test("Pi 1.8 SDK: observer, restore apply digests and namespaced redo", async (t) => {
+test("Pi 1.8 SDK: readonly, review apply digests and namespaced redo", async (t) => {
   const manifest = await findHostManifest();
   if (!manifest) return t.skip(`No ${hostName} SDK found; set PI_TEST_HOST_ROOT to the installed Pi 1.8 package directory`);
   const sandbox = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "wsfp-safe-host-")));

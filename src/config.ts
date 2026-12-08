@@ -1,6 +1,6 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import type { Settings, Storage } from "./types.ts";
+import type { OperationMode, Settings, Storage } from "./types.ts";
 import { detectLang, isLang, type Lang } from "./i18n.ts";
 import { exists, Mutex, readContent } from "./util.ts";
 import { StoreFiles } from "./store-fs.ts";
@@ -10,7 +10,7 @@ export const SETTINGS_KEY = "workspaceHistoryForPi";
 
 export const DEFAULT_SETTINGS: Settings = {
   enabled: true,
-  mode: "observer",
+  mode: "readonly",
   shortCommands: false,
   gitActions: false,
   treeRestore: false,
@@ -29,12 +29,24 @@ export const DEFAULT_SETTINGS: Settings = {
   log: false,
 };
 
+/** Current names first; observer/restore/legacy are the 0.2.0 aliases. Unknown values are not a mode. */
+const MODE_ALIASES: ReadonlyMap<string, OperationMode> = new Map([
+  ["readonly", "readonly"], ["observer", "readonly"],
+  ["review", "review"], ["restore", "review"],
+  ["direct", "direct"], ["legacy", "direct"],
+]);
+
+export function canonicalMode(value: unknown): OperationMode | undefined {
+  return typeof value === "string" ? MODE_ALIASES.get(value.toLowerCase()) : undefined;
+}
+
 function mergeSettings(raw: unknown): Settings {
   const out: Settings = { ...DEFAULT_SETTINGS };
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
   const o = raw as Record<string, unknown>;
   if (typeof o.enabled === "boolean") out.enabled = o.enabled;
-  if (o.mode === "legacy" || o.mode === "observer" || o.mode === "restore") out.mode = o.mode;
+  const mode = canonicalMode(o.mode);
+  if (mode) out.mode = mode;
   if (typeof o.shortCommands === "boolean") out.shortCommands = o.shortCommands;
   if (typeof o.gitActions === "boolean") out.gitActions = o.gitActions;
   if (typeof o.treeRestore === "boolean") out.treeRestore = o.treeRestore;
@@ -146,11 +158,31 @@ const CONFIG_MUTEX = new Mutex();
 async function writeConfig(storage: Storage, patch: Record<string, unknown>): Promise<void> {
   return CONFIG_MUTEX.run(async () => {
     await ensureStateDir(storage.stateDir);
-    const data = await readConfig(storage.configPath);
-    const next = { ...data, ...patch, updatedAt: new Date().toISOString() };
+    const next: Record<string, unknown> = { ...await readConfig(storage.configPath) };
+    for (const [key, value] of Object.entries(patch)) {
+      // An undefined value clears a flag, so it falls back to settings.json again.
+      if (value === undefined) delete next[key];
+      else next[key] = value;
+    }
+    next.updatedAt = new Date().toISOString();
     const files = new StoreFiles(storage.stateDir, undefined, storage.settings.maxStateBytes);
     await files.replace(storage.configPath, `${JSON.stringify(next, null, 2)}\n`);
   });
+}
+
+/** 模式优先级：config.json（/workspace-history settings 写入） > settings.json 的 mode > 默认 readonly */
+export async function readModeFlag(configPath: string): Promise<OperationMode | undefined> {
+  return canonicalMode((await readConfig(configPath)).mode);
+}
+
+export async function setModeFlag(storage: Storage, mode: OperationMode | undefined): Promise<void> {
+  await writeConfig(storage, { mode });
+}
+
+/** Apply the mode flag written by /workspace-history settings on top of the settings.json value. */
+export async function applyModeFlag(storage: Storage): Promise<void> {
+  const flag = await readModeFlag(storage.configPath);
+  if (flag) storage.settings.mode = flag;
 }
 
 export async function isFeatureEnabled(storage: Storage): Promise<boolean> {

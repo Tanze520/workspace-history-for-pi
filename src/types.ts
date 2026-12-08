@@ -8,7 +8,8 @@ export interface Ref {
 /** null 表示文件不存在 */
 export type Content = Ref | null;
 
-export type OperationMode = "legacy" | "observer" | "restore";
+/** Canonical names. The 0.2.0 names observer/restore/legacy remain accepted everywhere via canonicalMode(). */
+export type OperationMode = "readonly" | "review" | "direct";
 export type UntrackedFiles = "all" | "normal" | "no";
 
 export type BeforeSource = "snapshot" | "headBefore" | "index" | "absent";

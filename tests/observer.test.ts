@@ -4,11 +4,11 @@ import { test } from "node:test";
 import { createHarness } from "./helpers/harness.ts";
 import { git, makePlainGit, read, write } from "./helpers/fixture.ts";
 
-test("observer allows capture, diff and dry-run but blocks every restore write", async () => {
+test("readonly allows capture, diff and dry-run but blocks every restore write", async () => {
   const { root } = await makePlainGit();
   const h = await createHarness({
     cwd: root,
-    settings: { mode: "observer", treeRestore: true },
+    settings: { mode: "readonly", treeRestore: true },
   });
   try {
     await h.runTurn("edit", () => write(root, "a.c", "agent\n"));
@@ -26,13 +26,13 @@ test("observer allows capture, diff and dry-run but blocks every restore write",
     await h.command("redo");
     await h.command("workspace-history", "recover");
     assert.equal(await read(root, "a.c"), "agent\n");
-    assert.match(h.log.map((entry) => entry.message).join("\n"), /observer/);
+    assert.match(h.log.map((entry) => entry.message).join("\n"), /readonly/);
 
     await h.command("diff");
     assert.match(h.log.map((entry) => entry.message).join("\n"), /第 1 轮/);
 
     await h.ctx.navigateTree(turn.userEntryId);
-    assert.equal(await read(root, "a.c"), "agent\n", "observer disables tree file restoration");
+    assert.equal(await read(root, "a.c"), "agent\n", "readonly disables tree file restoration");
   } finally {
     await h.fire("session_shutdown", {});
     await fs.rm(root, { recursive: true, force: true });
@@ -41,7 +41,7 @@ test("observer allows capture, diff and dry-run but blocks every restore write",
 
 test("dry-run conflict leaves a third-party edit and the journal untouched", async () => {
   const { root } = await makePlainGit();
-  const h = await createHarness({ cwd: root, settings: { mode: "observer" } });
+  const h = await createHarness({ cwd: root, settings: { mode: "readonly" } });
   try {
     await h.runTurn("edit", () => write(root, "a.c", "agent\n"));
     await write(root, "a.c", "external\n");
@@ -60,7 +60,7 @@ test("dry-run conflict leaves a third-party edit and the journal untouched", asy
 
 test("dry-run rejects conversation and Git modes without navigating or writing", async () => {
   const { root } = await makePlainGit();
-  const h = await createHarness({ cwd: root, settings: { mode: "observer", treeRestore: true, gitActions: true } });
+  const h = await createHarness({ cwd: root, settings: { mode: "readonly", treeRestore: true, gitActions: true } });
   try {
     await h.runTurn("edit", () => write(root, "a.c", "agent\n"));
     let navigations = 0;
@@ -81,7 +81,7 @@ test("dry-run rejects conversation and Git modes without navigating or writing",
 
 test("restore applies only the reviewed file plan and redo also needs its own digest", async () => {
   const { root } = await makePlainGit();
-  const h = await createHarness({ cwd: root, settings: { mode: "restore", treeRestore: true } });
+  const h = await createHarness({ cwd: root, settings: { mode: "review", treeRestore: true } });
   try {
     await h.runTurn("edit", () => write(root, "a.c", "agent\n"));
     await h.command("workspace-history", "undo --files-only");
@@ -111,7 +111,7 @@ test("restore applies only the reviewed file plan and redo also needs its own di
   }
 });
 
-test("revoking write permission in project settings blocks an already-running legacy session", async () => {
+test("revoking write permission in project settings blocks an already-running direct session (aliases accepted)", async () => {
   const { root } = await makePlainGit();
   const policy = (mode: string) => write(root, ".pi/settings.json", JSON.stringify({ workspaceHistoryForPi: { mode, shortCommands: true, untrackedFiles: "all", treeRestore: true, gitActions: true } }));
   await policy("legacy");

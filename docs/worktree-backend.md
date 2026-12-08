@@ -1,6 +1,6 @@
 # Optional isolated-worktree backend
 
-This document defines the design gate for a future isolated execution backend. **No runtime worktree backend is enabled by the current release.** The existing workspace observer, dry-run, apply digest and Journal v3 behavior remain the supported path.
+This document defines the design gate for a future isolated execution backend. **No runtime worktree backend is enabled by the current release.** The existing readonly mode (formerly observer), dry-run, apply digest and Journal v3 behavior remain the supported path.
 
 ## Goal
 
@@ -26,7 +26,7 @@ Run the agent and all restoration writes in a separate worktree so a failed or p
 
 ## Conversation and Git policy
 
-The safe `restore` mode currently supports files-only undo/redo with an apply digest. Conversation and Git compound writes remain confined to the legacy compatibility path. A future conversation composition must compensate files if navigation fails, and must report any compensation failure without deleting its journal.
+The safe `review` mode (formerly `restore`) currently supports files-only undo/redo with an apply digest. Conversation and Git compound writes remain confined to the `direct` mode (formerly `legacy`). A future conversation composition must compensate files if navigation fails, and must report any compensation failure without deleting its journal.
 
 The isolated backend must not enable `gitActions` or `treeRestore` by implication. Both remain disabled by default. Switching the agent's worktree must not switch the user's original branch, move its refs or replace its index.
 
@@ -41,4 +41,4 @@ A runtime implementation requires separate review and incremental diffs for:
 - `src/store.ts` and `src/store-lock.ts`: independent state/lock ownership for each execution root.
 - Real Pi host tests for plain Git and Android `repo`, plus failure injection before and after every export boundary.
 
-Until those checks exist, use a manually created disposable worktree and the existing observer/dry-run commands instead of an automatic backend.
+Until those checks exist, use a manually created disposable worktree and the existing readonly-mode and dry-run commands instead of an automatic backend.
