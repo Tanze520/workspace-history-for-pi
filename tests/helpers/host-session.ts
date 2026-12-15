@@ -146,6 +146,7 @@ export async function runGate(manifest: string): Promise<void> {
       const expected = { seq: n, sessionId: manager.getSessionId(), prompt, userEntryId: user.id,
         beforeLeafId: user.parentId ?? "", finalLeafId: final.id, anchorVersion: 2, canUndoConversation: true };
       assert.partialDeepStrictEqual(turn, expected);
+      assert.equal(turn.projects[0].files[0].origin, "tool-matched", "the real host paired the write call and result");
       assert.partialDeepStrictEqual(anchor.data, { id: turn.id, userEntryId: user.id, finalLeafId: final.id, anchorVersion: 2 });
       assert.equal(anchor.parentId, final.id);
       assert.deepEqual(turn.projects.flatMap(p => p.files.map(f => [p.project, f.path, f.before?.sha256, f.after?.sha256])),

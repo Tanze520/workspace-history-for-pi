@@ -188,6 +188,8 @@ test("agent policy: tool preimages, file selection and confirmation integrate wi
   });
   assert.deepEqual(h.state()!.turns[0].projects[0].files.map((f) => f.path), ["src/new.c"]);
   await h.command("undo", "--files-only");
+  assert.equal(await read(root, "src/new.c"), "agent", "an incomplete turn is not automatically restored");
+  await h.command("undo", "--files-only --safe-only");
   await assert.rejects(read(root, "src/new.c"), { code: "ENOENT" });
   assert.equal(await read(root, "unconfirmed"), "private");
 });

@@ -170,7 +170,9 @@ test("untrackedFiles no records tracked edits without capturing or deleting new 
     assert.equal(project.untrackedFiles, "no");
     assert.deepEqual(project.files.map((file) => file.path), ["a.c"]);
 
-    await h.command("undo", "--files-only");
+    // This is a partial record. Select the covered path explicitly instead of silently
+    // treating the untracked creation as a fully reversible turn.
+    await h.command("undo", "--files-only --path=a.c");
     assert.equal(await read(root, "a.c"), "int a;\n");
     assert.equal(await read(root, "private-new.txt"), "do not capture\n");
   } finally {

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants, promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
 import type { Store } from "./store.ts";
-import { ROOT_FILES_REL, type Conflict, type Content, type FileChange, type FileOp, type PlanStep, type Project, type RestoreJournal, type RestoreSummary, type Scope, type TurnRecord } from "./types.ts";
+import { changeOrigin, ROOT_FILES_REL, type Conflict, type Content, type FileChange, type FileOp, type PlanStep, type Project, type RestoreJournal, type RestoreSummary, type Scope, type TurnRecord } from "./types.ts";
 import { getLang, t } from "./i18n.ts";
 import { safeJoin, sha256 } from "./util.ts";
 import { GitRunner } from "./git.ts";
@@ -64,7 +64,7 @@ function turnSteps(turn: TurnRecord, kind: PlanStep["kind"], scope: Scope, prote
     if (!project) throw conflict({ project: pt.project, path: files[0]?.path ?? "" });
     if (pt.unavailablePaths.length) throw new Error(`${t("restore.blobCorrupt")}: ${pt.unavailablePaths[0]}`);
     for (const f of files) resolveOpAbs({ project: pt.project, path: f.path }, scope);
-    if (files.length) steps.push({ turnId: turn.id, seq: turn.seq, kind, project, files });
+    if (files.length) steps.push({ turnId: turn.id, seq: turn.seq, kind, project, files, coverage: turn.coverage });
   }
   return steps;
 }
@@ -307,14 +307,17 @@ export async function previewSteps(steps: PlanStep[], scope: Scope, store: Store
     seq: step.seq,
     kind: step.kind,
     project: step.project.rel,
+    coverage: step.coverage ?? "legacy",
+    origins: step.files.map(changeOrigin),
   }));
-  const digest = sha256(JSON.stringify({ version: 1, workspaceRoot: scope.workspaceRoot, turns, operations }));
+  const digest = sha256(JSON.stringify({ version: 2, workspaceRoot: scope.workspaceRoot, turns, operations }));
   const lines: string[] = [];
-  for (const op of ops) {
+  const origins = turns.flatMap((step) => step.origins);
+  for (const [i, op] of ops.entries()) {
     const action = op.expected === null ? "create" : op.write === null ? "delete" : "replace";
     // Paths are relative to the workspace root: project files carry their project prefix, root loose files none.
     lines.push(`${action} ${op.project === ROOT_FILES_REL || op.project === "." ? "" : `${op.project}/`}${op.path}`);
-    lines.push(`  ${previewState(op.expected)} -> ${previewState(target(op))}`);
+    lines.push(`  [${t(`origin.${origins[i]}`)}] ${previewState(op.expected)} -> ${previewState(target(op))}`);
   }
   return { digest, lines };
 }

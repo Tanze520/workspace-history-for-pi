@@ -1,13 +1,13 @@
 import { t } from "./i18n.ts";
 import { appliedTurns } from "./restore.ts";
-import { turnHasChanges, type RedoItem, type TurnRecord, type UndoMode } from "./types.ts";
+import { changeOrigin, turnHasChanges, type FileChange, type RedoItem, type TurnRecord, type UndoMode } from "./types.ts";
 
 export const COVERAGE = "wsfp:coverage";
 /** No file blobs for a conversation-only turn. Failed observations are undo barriers, not empty changes. */
 export interface Observation {
   id: string;
   seq: number;
-  status: "failed" | "empty";
+  status: "failed" | "partial" | "empty";
   userEntryId: string;
   finalLeafId: string;
   prompt: string;
@@ -16,7 +16,7 @@ export interface Observation {
 
 export function isObservation(data: unknown): data is Observation {
   const o = data as Partial<Observation> | undefined;
-  return !!o && typeof o.id === "string" && Number.isSafeInteger(o.seq) && (o.status === "failed" || o.status === "empty") &&
+  return !!o && typeof o.id === "string" && Number.isSafeInteger(o.seq) && (o.status === "failed" || o.status === "partial" || o.status === "empty") &&
     typeof o.userEntryId === "string" && typeof o.finalLeafId === "string" && typeof o.prompt === "string" && typeof o.conversation === "boolean";
 }
 
@@ -87,8 +87,8 @@ export function markFiles(st: History, turn: TurnRecord, undone: boolean): void 
   else st.undone.delete(turn.id);
 }
 
-export function subset(turn: TurnRecord, keep: (path: string, project: string) => boolean): TurnRecord {
-  const projects = turn.projects.map((p) => ({ ...p, files: p.files.filter((f) => keep(fileName(p.project, f.path), p.project)) }))
+export function subset(turn: TurnRecord, keep: (path: string, project: string, file: FileChange) => boolean): TurnRecord {
+  const projects = turn.projects.map((p) => ({ ...p, files: p.files.filter((f) => keep(fileName(p.project, f.path), p.project, f)) }))
     .filter((p) => p.files.length);
   return { ...turn, projects };
 }
@@ -106,18 +106,27 @@ export function redoTurn(st: History & { sessionId: string }, item: RedoItem): T
   return part;
 }
 
+export function matchedSubset(turn: TurnRecord): TurnRecord {
+  return subset(turn, (_path, _project, file) => changeOrigin(file) === "tool-matched");
+}
+
 /** Never search older turns for a matching selector: a typo must not change the target turn. */
 export function undoTarget(st: History, ids: Set<string>, filesOnly: boolean, flags: ReturnType<typeof parseFlags>): TurnRecord | undefined {
-  const gap = st.observations.filter((o) => o.status === "failed" && ids.has(o.finalLeafId)).reduce((n, o) => Math.max(n, o.seq), -1);
+  const gap = st.observations.filter((o) => o.status !== "empty" && ids.has(o.finalLeafId)).reduce((n, o) => Math.max(n, o.seq), -1);
   for (const turn of appliedTurns(st.turns, ids).reverse()) {
     if (turn.seq <= gap) break;
     if (turn.anchorVersion !== 2 || !turnHasChanges(turn)) throw new Error(t("safe.gap", { seq: turn.seq }));
     const omitted = st.undone.get(turn.id);
     if (!filesOnly && !omitted?.size) return turn;
     const remaining = subset(turn, (path) => !omitted?.has(path));
-    if (!remaining.projects.length) continue;
-    if (!flags.path && !flags.project) return remaining;
-    const selected = subset(remaining, (name, project) => flags.path ? name === flags.path : project === flags.project);
+    if (!remaining.projects.length) {
+      if (turn.coverage === "partial") throw new Error(t("safe.gap", { seq: turn.seq }));
+      continue;
+    }
+    const eligible = flags.safeOnly ? matchedSubset(remaining) : remaining;
+    const selected = flags.path || flags.project
+      ? subset(eligible, (name, project) => flags.path ? name === flags.path : project === flags.project)
+      : eligible;
     if (!selected.projects.length) throw new Error(t("safe.selection"));
     return selected;
   }
@@ -128,7 +137,7 @@ export function undoTarget(st: History, ids: Set<string>, filesOnly: boolean, fl
 export function parseFlags(args: string) {
   const toks = args.trim().split(/\s+/).filter(Boolean);
   const filesOnly = toks.includes("--files-only"), convOnly = toks.includes("--conv-only"), withConversation = toks.includes("--with-conversation"), git = toks.includes("--git");
-  const dryRun = toks.includes("--dry-run");
+  const dryRun = toks.includes("--dry-run"), safeOnly = toks.includes("--safe-only"), allowMixed = toks.includes("--allow-mixed");
   const apply = toks.find((s) => s.startsWith("--apply="))?.slice(8);
   const path = toks.find((s) => s.startsWith("--path="))?.slice(7);
   const project = toks.find((s) => s.startsWith("--project="))?.slice(10);
@@ -136,8 +145,9 @@ export function parseFlags(args: string) {
   const valid = new Set(toks.map((s) => s.split("=", 1)[0])).size === toks.length &&
     [filesOnly, convOnly, withConversation || git].filter(Boolean).length <= 1 &&
     (apply === undefined || /^[0-9a-f]{64}$/.test(apply)) &&
+    (!safeOnly || filesOnly) && (!allowMixed || (filesOnly && !safeOnly && !!apply)) &&
     (path === undefined && project === undefined || filesOnly && !!(path || project) && !(path !== undefined && project !== undefined)) &&
     (!dryRun || (!convOnly && !withConversation && !git && apply === undefined)) &&
-    toks.every((s) => ["--files-only", "--conv-only", "--with-conversation", "--git", "--dry-run"].includes(s) || /^--(?:apply|path|project)=/.test(s));
-  return { filesOnly, convOnly, withConversation, git, dryRun, apply, valid, path, project, request };
+    toks.every((s) => ["--files-only", "--conv-only", "--with-conversation", "--git", "--dry-run", "--safe-only", "--allow-mixed"].includes(s) || /^--(?:apply|path|project)=/.test(s));
+  return { filesOnly, convOnly, withConversation, git, dryRun, apply, valid, path, project, request, safeOnly, allowMixed };
 }

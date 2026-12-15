@@ -83,7 +83,7 @@ test("/diff 在 TUI 下可进入查看器（选择文件 → custom 被调用）
     customCalled++;
     return undefined as T;
   };
-  h.choices.push("1. app/core/main.c  [修改] (+1 -1)");
+  h.choices.push("1. app/core/main.c  [修改] (+1 -1) [来源未知]");
   await h.command("diff");
   assert.equal(customCalled, 1);
 });

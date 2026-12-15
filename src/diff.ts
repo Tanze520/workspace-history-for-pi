@@ -4,7 +4,7 @@ import path from "node:path";
 import type { GitRunner } from "./git.ts";
 import type { Store } from "./store.ts";
 import { getLang, t } from "./i18n.ts";
-import type { Content, FileChange, ProjectTurn } from "./types.ts";
+import { changeOrigin, type Content, type FileChange, type ProjectTurn } from "./types.ts";
 import { previewText } from "./viewer-text.ts";
 
 export interface FileDiffSummary {
@@ -152,7 +152,8 @@ export function fileLabel(entry: Entry, index: number): string {
   const more = s.moreFiles ? (getLang() === "en" ? " … (more files omitted)" : " …（更多文件已省略）") : "";
   const modes = modeChange(entry.file).map((line) => line.split(" ").at(-1));
   const mode = modes.length ? ` (${modes.join(" → ")})` : "";
-  const tool = entry.file.tool === "write" || entry.file.tool === "edit" ? ` [Pi ${entry.file.tool}]` : "";
+  const origin = changeOrigin(entry.file);
+  const tool = ` [${t(`origin.${origin}`)}${origin === "tool-matched" ? ` · Pi ${entry.file.tool}` : ""}]`;
   return `${index + 1}. ${where}${previewText(entry.file.path, 512)}  [${t(STATUS_KEY[s.status])}]${stat}${mode}${tool}${more}`;
 }
 

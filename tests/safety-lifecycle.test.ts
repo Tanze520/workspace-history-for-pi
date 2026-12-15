@@ -187,7 +187,7 @@ test("RPC /diff 选择文件后通过通知输出补丁，不调用 custom", asy
     await h.runTurn("edit", () => write(root, "a.c", "changed\n"));
     let customCalls = 0;
     h.ctx.ui.custom = async <T>() => { customCalls++; return undefined as T; };
-    h.choices.push("1. a.c  [修改] (+1 -1)");
+    h.choices.push("1. a.c  [修改] (+1 -1) [来源未知]");
     await h.command("diff");
     assert.equal(customCalls, 0);
     assert.match(h.log.map((x) => x.message).join("\n"), /@@|\+changed/);

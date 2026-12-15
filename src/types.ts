@@ -15,6 +15,8 @@ export type UndoDefault = "ask" | "files" | "conversation" | "both";
 
 export type BeforeSource = "snapshot" | "headBefore" | "index" | "absent";
 
+export type ChangeOrigin = "tool-matched" | "mixed" | "unknown";
+
 export interface FileChange {
   /** 相对项目根的 POSIX 路径 */
   path: string;
@@ -26,8 +28,14 @@ export interface FileChange {
   modeBefore?: number;
   modeAfter?: number;
   binary: boolean;
-  /** A successful Pi edit/write named this path; not proof of exclusive authorship. */
+  /** Legacy records only have tool; those have no continuity proof. */
   tool?: "edit" | "write";
+  origin?: ChangeOrigin;
+}
+
+export function changeOrigin(file: FileChange): ChangeOrigin {
+  if (file.origin === "mixed") return "mixed";
+  return file.origin === "tool-matched" && (file.tool === "write" || file.tool === "edit") ? "tool-matched" : "unknown";
 }
 
 export interface HeadInfo {
@@ -77,6 +85,8 @@ export interface TurnRecord {
   startedAt: string;
   settledAt: string;
   projects: ProjectTurn[];
+  /** A partial record can restore only the known subset; it is never safe to skip over. */
+  coverage?: "complete" | "partial";
   /** custom message 启动的 run 只允许文件恢复，不回退对话；旧记录缺省为 true */
   canUndoConversation?: boolean;
   /** 2 means that the trigger entry was bound after it was actually appended by pi. */
@@ -164,6 +174,7 @@ export interface PlanStep {
   turnId: string;
   seq: number;
   kind: "undo" | "redo";
+  coverage?: TurnRecord["coverage"];
   project: Project;
   files: FileChange[];
 }

@@ -8,6 +8,8 @@
 - `/workspace-history settings` now edits all options with local overrides, reset, validation and confirmation. Advanced changes take effect after `/reload`.
 - File-only undo state persists independently of redo. New file journals finalize history before clearing; failed captures block unsafe fallback, and conversation-only turns have a private boundary.
 - Added independent file and conversation restore controls, optional tool-path confirmation, `untrackedFiles: "agent"`, repo project selection, per-file/project undo, `/diff --undo|--redo` and permission diffs.
+- Detect excluded untracked path additions, deletions and renames even inside existing directories. Partial records now block silent cross-turn undo.
+- Check per-call file fingerprints. Show tool-matched, mixed and unknown origins in diffs and previews. Add `--safe-only` for selective undo and require `--allow-mixed` for review of protected mixed edits.
 - Fixed checkout target verification, incompatible redo arguments and duplicate capture of manifest-listed nested projects.
 
 ### Removed

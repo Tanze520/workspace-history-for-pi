@@ -1,12 +1,13 @@
 import path from "node:path";
 import { GitRunner, indexEntries } from "./git.ts";
 import { CaptureBudget } from "./capture-budget.ts";
-import { checkIndependent, checkVisibility, convertedPaths, fallbackBlobs, regularMode, untrackedTargets, verifyAbsent } from "./capture-git.ts";
+import { checkIndependent, checkVisibility, convertedPaths, fallbackBlobs, regularMode, trackedTarget, untrackedTargets, verifyAbsent } from "./capture-git.ts";
 import { checkedPath, isWithin, readLink, readRegular, statOrAbsent } from "./capture-io.ts";
 import { checkProject, checkRootFile, checkScope, manifestProjects } from "./workspace.ts";
 import type { Store } from "./store.ts";
 import { ROOT_FILES_REL, projectTurnHasGitChanges, type Content, type FileChange, type HeadInfo, type IndexEntry, type Project, type ProjectTurn, type Scope, type Settings, type TurnRecord, type UntrackedFiles } from "./types.ts";
 import { t } from "./i18n.ts";
+import { ToolTrace, type ToolCall } from "./provenance.ts";
 import { isBinary, nowIso, randomId, sha256, toPosix } from "./util.ts";
 
 export interface ContentInfo {
@@ -25,6 +26,7 @@ interface ProjectBefore {
   stashSha: string | null;
   modes: Map<string, number>;
   ignored: Set<string>;
+  excluded: Set<string>;
   targets: Map<string, ContentInfo>;
   d0: Map<string, ContentInfo>;
 }
@@ -44,6 +46,7 @@ interface Observation {
   budget: CaptureBudget;
   before: Promise<ProjectBefore[] | null>;
   tools: Promise<void>;
+  trace: ToolTrace;
   gap: boolean;
   untrackedFiles: UntrackedFiles;
   settling: boolean;
@@ -183,7 +186,7 @@ export class Capture {
     this.lastGap = false;
     const budget = new CaptureBudget(this.settings);
     const run: Observation = { info: { ...info }, budget, git: this.git.fork(budget.signal, this.settings.maxGitOutputBytes),
-      before: Promise.resolve(null), tools: Promise.resolve(), gap: false, untrackedFiles: this.settings.untrackedFiles, settling: false };
+      before: Promise.resolve(null), tools: Promise.resolve(), trace: new ToolTrace(), gap: false, untrackedFiles: this.settings.untrackedFiles, settling: false };
     this.run = run;
     run.before = budget.phase(() => this.track(this.before(run))).catch((error) => {
       if (this.run === run) this.report(error, true);
@@ -206,15 +209,32 @@ export class Capture {
   async drain(): Promise<void> { while (this.outstanding.size) await Promise.allSettled([...this.outstanding]); }
   async waitBefore(): Promise<void> { if (this.run) await this.run.before; }
 
-  /** Serialize tool preimages with each other and settlement. Only this turn's first observation wins. */
-  observeToolPath(absolute: string): Promise<void> {
+  /** Tool reads share the capture budget and are serialized with settlement. Calls themselves may overlap. */
+  observeToolPath(absolute: string, call?: ToolCall): Promise<void> {
+    return this.toolEvent(absolute, call, "start");
+  }
+
+  observeToolResult(absolute: string, call: ToolCall, failed: boolean): Promise<void> {
+    return this.toolEvent(absolute, call, failed ? "error" : "finish");
+  }
+
+  private toolEvent(absolute: string, call: ToolCall | undefined, phase: "start" | "finish" | "error"): Promise<void> {
     const run = this.run;
-    if (!run || run.settling || run.untrackedFiles !== "agent") return Promise.resolve();
+    if (!run || run.settling || (!call && run.untrackedFiles !== "agent")) return Promise.resolve();
     run.tools = run.tools.then(async () => {
       const before = await run.before;
       if (!before || this.run !== run || run.budget.signal.aborted) return;
-      try { await run.budget.phase(() => this.track(this.observeTarget(run, before, absolute))); }
-      catch (error) { if (this.run === run) this.report(error, true); }
+      if (phase === "error" || (phase === "finish" && call && !run.trace.accepts(absolute, call))) {
+        run.trace.invalidate(absolute);
+        return;
+      }
+      try {
+        const sample = await run.budget.phase(() => this.track(this.observeTarget(run, before, absolute, phase === "start")));
+        if (!call) return;
+        if (!sample) run.trace.invalidate(absolute);
+        else if (phase === "start") run.trace.start(absolute, call, sample);
+        else run.trace.finish(absolute, call, sample);
+      } catch (error) { if (this.run === run) this.report(error, phase === "start"); }
     });
     return run.tools;
   }
@@ -229,21 +249,26 @@ export class Capture {
     return st;
   }
 
-  private async observeTarget(run: Observation, before: ProjectBefore[], absolute: string): Promise<void> {
+  private async observeTarget(run: Observation, before: ProjectBefore[], absolute: string, start: boolean): Promise<ContentInfo | undefined> {
     if (!path.isAbsolute(absolute) || path.resolve(absolute) !== absolute) throw new Error(`Unsafe absolute tool path: ${absolute}`);
     const owner = this.owner(absolute);
-    const b = before.find((item) => item.project === owner);
-    if (!b) return; // outside the selection; rootFiles already have preimages
+    const b = before.find((item) => item.project === owner) ?? before.find((item) =>
+      item.project.rel === ROOT_FILES_REL && item.d0.has(toPosix(path.relative(item.project.root, absolute))));
+    if (!b) return; // outside the selected projects / rootFiles
     const p = b.project, rel = toPosix(path.relative(p.root, absolute));
-    if (b.d0.has(rel) || b.targets.has(rel)) return;
     await checkScope(this.scope);
+    if (p.rel === ROOT_FILES_REL) return this.snapshot(run, p, rel, false);
     await checkProject(this.scope, p, run.git);
     const st = await this.toolStat(p, rel);
-    if (st && !(await untrackedTargets(run.git, p.root, [rel])).has(rel)) return; // tracked or ignored
+    const tracked = st && await trackedTarget(run.git, p.root, rel);
+    if (st && !tracked && (run.untrackedFiles === "no" || !(await untrackedTargets(run.git, p.root, [rel])).has(rel))) return;
+    const retain = start && !tracked && run.untrackedFiles === "agent" && !b.d0.has(rel) && !b.targets.has(rel);
+    // A missing path needs no second lookup: do not read a new, possibly excluded file in that window.
     run.budget.path(p.rel, rel);
-    const pre = st ? await this.snapshot(run, p, rel) : ABSENT;
-    if (st && !pre.content) throw new Error(`Tool target disappeared before snapshot: ${rel}`);
-    b.targets.set(rel, pre);
+    const sample = st ? await this.snapshot(run, p, rel, retain) : ABSENT;
+    if (st && !sample.content) throw new Error(`Tool target disappeared during observation: ${rel}`);
+    if (retain) b.targets.set(rel, sample);
+    return sample;
   }
 
   private async filePath(p: Project, rel: string): Promise<string> {
@@ -253,7 +278,7 @@ export class Capture {
     return abs;
   }
 
-  private async snapshot(run: Observation, p: Project, rel: string): Promise<ContentInfo> {
+  private async snapshot(run: Observation, p: Project, rel: string, persist = true): Promise<ContentInfo> {
     run.budget.path(p.rel, rel);
     const abs = await this.filePath(p, rel);
     const st = await statOrAbsent(abs);
@@ -264,7 +289,8 @@ export class Capture {
     const data = link ? await readLink(abs, st, reserve) : await readRegular(abs, st, reserve, run.budget.check);
     await this.filePath(p, rel); // recheck ancestors after the read
     run.budget.check();
-    const content = await this.store.putBlob(data);
+    // Intermediate tool states are evidence, not undo targets. Keep only the digest in memory.
+    const content = persist ? await this.store.putBlob(data) : { sha256: sha256(data), size: data.length };
     return link ? { content, type: "symlink", binary: false } : { content, type: "file", mode: st.mode & 0o7777, binary: isBinary(data) };
   }
 
@@ -283,10 +309,9 @@ export class Capture {
       }
     }) : undefined;
     // Keep names, not contents, for excluded paths. A later git add cannot prove absence.
-    // Agent needs exact old names: a collapsed untracked directory would either block
-    // a new sibling or hide an earlier deletion. At settle compare names to detect
-    // excluded shell creations, but only read contents for explicit tool targets.
-    const policy = uf === "agent" ? "all" : uf === "no" ? "normal" : uf;
+    // Even "no" needs exact names: Git's "normal" collapses a whole directory to one
+    // marker, hiding creations, deletions and renames within it. Never snapshot these entries.
+    const policy = uf === "no" || uf === "agent" ? "all" : uf;
     let entries = await git.statusPorcelain(project.root, policy, cap, remember);
     if (uf === "normal" && entries.some((e) => e.untracked && e.path.endsWith("/") && !marker(e.path))) {
       // Let Git enumerate descendants with its own ignore/nested-worktree semantics.
@@ -297,8 +322,12 @@ export class Capture {
       if (e.unmerged) throw new Error(`Unmerged Git index: ${e.path}`);
       if (e.untracked && marker(e.path)) continue;
       if ((uf === "no" || uf === "agent") && e.untracked) {
-        if (before) remember!(e.path);
-        else if (!b.targets.has(e.path) && !ignored.has(e.path.replace(/\/$/, ""))) run.gap = true;
+        if (e.path.endsWith("/")) throw new Error(`Incomplete Git status: embedded repository ${e.path}`);
+        budget.path(project.rel, e.path);
+        if (before) {
+          remember!(e.path); // for verifyAbsent; do not consume this set during the comparison
+          b.excluded.add(e.path);
+        } else if (!b.excluded.delete(e.path) && !b.targets.has(e.path)) run.gap = true;
         continue;
       }
       for (const rel of e.origPath ? [e.path, e.origPath] : [e.path]) {
@@ -307,6 +336,9 @@ export class Capture {
         budget.path(project.rel, rel);
         paths.add(rel);
       }
+    }
+    if (!before) for (const rel of b.excluded) {
+      if (!b.targets.has(rel)) { run.gap = true; break; }
     }
     return paths;
   }
@@ -358,7 +390,7 @@ export class Capture {
     const inputs = [...this.scope.projects];
     if (this.scope.rootFiles?.length) inputs.push({ root: this.scope.workspaceRoot, rel: ROOT_FILES_REL, key: "_root_files" });
     const projects = await workers(inputs, this.settings.maxConcurrency, budget, async (project) => {
-      const b: ProjectBefore = { project, head: NO_HEAD, refsBefore: new Map(), indexRaw: Buffer.alloc(0), indexFp: "", stashSha: null, modes: new Map(), ignored: new Set(), targets: new Map(), d0: new Map() };
+      const b: ProjectBefore = { project, head: NO_HEAD, refsBefore: new Map(), indexRaw: Buffer.alloc(0), indexFp: "", stashSha: null, modes: new Map(), ignored: new Set(), excluded: new Set(), targets: new Map(), d0: new Map() };
       let paths: Set<string>;
       if (project.rel === ROOT_FILES_REL) {
         if (this.scope.kind !== "repo" || project.root !== this.scope.workspaceRoot || !this.scope.rootFiles?.length) throw new Error("Invalid rootFiles scope");
@@ -494,8 +526,12 @@ export class Capture {
       if (this.run !== run || run.budget.signal.aborted) return null;
       this.lastGap = run.gap;
       if (!projects.length) return null;
+      for (const project of projects) for (const file of project.files) {
+        run.trace.classify(path.resolve(this.scope.workspaceRoot, project.project, file.path), file);
+      }
       const { info } = run;
       return { id: `t-${input.seq}-${randomId()}`, seq: input.seq, sessionId: input.sessionId, prompt: info.prompt,
+        coverage: run.gap ? "partial" : "complete",
         userEntryId: info.userEntryId, beforeLeafId: info.beforeLeafId, finalLeafId: input.finalLeafId,
         startedAt: info.startedAt, settledAt: nowIso(), projects, canUndoConversation: info.canUndoConversation };
     } catch (error) {

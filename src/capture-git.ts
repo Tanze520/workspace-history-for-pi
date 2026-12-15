@@ -29,6 +29,12 @@ export async function checkIndependent(git: GitRunner, parent: string, children:
   }
 }
 
+/** Never read an ignored/excluded payload just because a file tool named the path. */
+export async function trackedTarget(git: GitRunner, root: string, rel: string): Promise<boolean> {
+  const r = await git.checked(root, ["--literal-pathspecs", "ls-files", "--cached", "-z", "--", rel]);
+  return r.stdout.equals(Buffer.from(rel + "\0"));
+}
+
 /** Ask Git for exact, non-ignored untracked targets only. Never expand an arbitrary tool path as a glob. */
 export async function untrackedTargets(git: GitRunner, root: string, names: string[]): Promise<Set<string>> {
   const result = new Set<string>();

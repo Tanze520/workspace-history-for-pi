@@ -383,6 +383,30 @@ test("no reports newly excluded untracked names only, not ignored files or old n
   assert.equal(s.store.blobs.size, 0);
 });
 
+test("no compares exact names, never snapshots excluded contents, and fails closed on overflow", async (t) => {
+  const s = await setup(t, { untrackedFiles: "no", maxPathsPerTurn: 2, maxFileBytes: 8 });
+  await write(s.root, "existing/old", "secret".repeat(100));
+  await s.before();
+  const target = path.join(s.root, "existing/new");
+  const call = { tool: "write" as const, id: "excluded" };
+  await s.capture.observeToolPath(target, call);
+  await write(s.root, "existing/new", "private".repeat(100));
+  await s.capture.observeToolResult(target, call, false);
+  assert.equal(await s.finish(), null);
+  assert.equal(s.capture.coverageGap, true);
+  assert.equal(s.capture.failed, false);
+  await s.before();
+  await fs.unlink(path.join(s.root, "existing/new"));
+  assert.equal(await s.finish(), null);
+  assert.equal(s.capture.coverageGap, true);
+  await s.before();
+  await write(s.root, "existing/a", "ignored by policy");
+  await write(s.root, "existing/b", "ignored by policy");
+  assert.equal(await s.finish(), null);
+  assert.match(s.capture.failureReason!, /maxPathsPerTurn/);
+  assert.equal(s.store.blobs.size, 0);
+});
+
 test("raw CRLF/attribute-sensitive bytes and noncanonical modes are not replaced by Git's canonical representation", async (t) => {
   const s = await setup(t);
   await write(s.root, ".gitattributes", "*.txt text eol=crlf\n");

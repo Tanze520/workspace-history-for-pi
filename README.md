@@ -4,7 +4,7 @@
 
 This pi extension lets you **look at, undo, and redo the files an agent changed during one turn**: `/diff` shows what changed, `/undo` puts the files back to how they were before the turn, and `/redo` reapplies an undo. It works in plain Git repositories and in Android `repo` workspaces (one root with many projects).
 
-The approach is simple: take a snapshot before the agent starts, take another when it finishes, and compare the two. That tells you which files changed and from what to what. It **cannot tell who changed them** — the agent, your editor, or another pi process. Whenever a file no longer matches the record, the extension refuses to overwrite it. **Do not rely on it as a backup.**
+The extension compares before/after snapshots and checks file fingerprints around Pi `write` / `edit` calls. **A tool match does not prove exclusive authorship.** Restore still refuses unexpected content, file types or permissions. Keep a separate backup.
 
 The default configuration is "record and look only, change nothing". To actually undo something you pick a mode yourself (see "Three modes" below).
 
@@ -92,6 +92,8 @@ The output contains a "Plan digest" line. Once you have read the plan, run it wi
 - A wrong digest, or a plan that changed in the meantime, is refused; every check is repeated before anything is written. Omitting `--files-only`, or trying a conversation / Git combination, is refused too.
 - `/redo` uses the same two steps: `/redo --files-only --dry-run`, then `/redo --files-only --apply=<digest>`.
 - Add `--path=app/core/main.c` or `--project=app/core` to `--files-only` to select one workspace-relative file or project within that turn (no whitespace). Repeat the selection when applying. No match never searches an older turn. Redo replays just the selected subset without a selector.
+- For tool-matched files only, run `/undo --files-only --safe-only --dry-run`, inspect the plan, then `/undo --files-only --safe-only --apply=<digest>`. In direct mode, use `/undo --files-only --safe-only` or the matching menu item. An empty selection never searches an older turn. Do not pass `--safe-only` to `/redo`: it replays exactly what was undone.
+- With `protectUserChanges` enabled, overwriting **mixed edits** requires special approval. Check `/diff --undo` or `/diff --redo` and the dry-run first, then add `--allow-mixed` to the review apply command (e.g. `/undo --files-only --apply=<digest> --allow-mixed`). It cannot be used in direct mode, in a dry-run, or with `--safe-only`, and does not bypass file conflict checks.
 - This mode **intentionally does not support** conversation undo or Git rollback.
 - Writes use Journal v3: progress is recorded after each file. On failure the extension tries to put the already-written files back in reverse order, but only while each file still matches this transaction's target exactly. If something else edited a file in between, it stops and keeps a `compensating` journal for you to handle.
 
@@ -182,14 +184,14 @@ Rules:
 
 ## What is recorded and what is not
 
-A turn goes from the prompt until the agent settles. File and Git changes go in the ledger; empty and failed observations have only a session boundary marker. Pure Q&A supports `/undo --conv-only`. Failed capture, missing history and detected turns that only add excluded untracked files block file undo across that boundary.
+A turn runs from your prompt until the agent settles. Pure Q&A supports `/undo --conv-only`. Capture failures, missing history and detected changes outside coverage block file undo across that turn, including after restart. For a partial record, review its digest or use direct mode to explicitly select a path, project or tool-matched subset, or confirm interactively. No automatic `/tree` file sync or Git rollback crosses a partial record.
 
 Recorded:
 
 - Tracked files: modification, creation, deletion, permission-bit changes, renames; symlinks (their target is recorded); binary files (content is stored, `/diff` just says "binary").
 - Git state: whether HEAD moved, which commits were created this turn (and whether they may be pushed), whether the index changed, whether the stash changed, and any merge / rebase in progress.
-- `untrackedFiles`: `no` (default) excludes untracked files; `agent` includes non-ignored untracked paths explicitly targeted by Pi `write` / `edit`; `all` / `normal` includes non-ignored untracked files, including shell creations and renames.
-- `protectUserChanges: true` (off by default) requires confirmation in direct mode (no UI: refuse) for paths not matched to successful Pi `write` / `edit`; review lists them in the preview. A matching tool path does not prove exclusive authorship. Concurrent edits to that same path may still be undone.
+- `untrackedFiles`: `no` (default) compares exact non-ignored untracked names without storing their contents. This detects creation, deletion and renames inside existing directories, **not content-only edits to the same untracked path**. `agent` additionally captures explicit Pi `write` / `edit` untracked targets (preimage at first tool call). Use `all` / `normal` for shell changes to untracked files.
+- `/diff` and previews mark **Tool-matched** when successful `write` / `edit` snapshots connect the recorded start, successive calls and final state; **Mixed edits** for breaks in continuity, overlapping calls to a path or unexpected `write` output; **Unknown origin** for shell changes, failed or unpaired calls and old history without evidence. Enable `protectUserChanges` (off by default) in Local settings and `/reload`. Direct mode and `/tree` then block mixed edits, and require confirmation for unknown origins (no UI: refuse). Review additionally requires `--allow-mixed` for mixed edits. Concurrent writes within a single tool execution cannot always be detected.
 
 Not recorded:
 
@@ -207,7 +209,7 @@ A stale `REBASE_HEAD` on its own produces no record. If a turn has file changes 
 
 ## Cost and limits
 
-The agent's **first tool call** waits for the before-snapshot to finish (the first model request does not). At the end of the turn the extension also inspects the affected files and Git indexes; even a clean repository takes time to inspect, so **one `git status` timing is not the cost of a whole turn**. To measure, run `node scripts/probe.ts <dir>`.
+The agent's **first tool call** waits for the before-snapshot to finish (the first model request does not). At the end of the turn the extension also inspects the affected files and Git indexes; even a clean repository takes time to inspect, so **one `git status` timing is not the cost of a whole turn**. To measure, run `node scripts/probe.ts <dir>`. Tool fingerprint reads and untracked names count against capture budgets. Intermediate fingerprints are compared in memory. Exceeding a limit fails capture rather than reporting an empty turn.
 
 | Setting (under `workspaceHistoryForPi`) | Default | Maximum | What it limits |
 | --- | ---: | ---: | --- |

@@ -1,5 +1,5 @@
 import path from "node:path";
-import { COVERAGE, conversationRecord, fileName, isObservation, loadHistory, markFiles, parseFlags, pathsOf, redoTurn, saveHistory, subset, undoTarget, type Observation, type Undone } from "./history.ts";
+import { COVERAGE, conversationRecord, fileName, isObservation, loadHistory, markFiles, matchedSubset, parseFlags, pathsOf, redoTurn, saveHistory, subset, undoTarget, type Observation, type Undone } from "./history.ts";
 import { optionRows, parseOption } from "./settings-options.ts";
 import type { AgentSettledEvent, BeforeAgentStartEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext, SessionBeforeTreeEvent, SessionShutdownEvent, SessionStartEvent, SessionTreeEvent, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import { Capture } from "./capture.ts";
@@ -12,8 +12,8 @@ import { canonicalLang, getLang, setLang, t, type Lang } from "./i18n.ts";
 import { openSettings, type SettingsModel, type SettingsView } from "./settings-ui.ts";
 import { appliedTurns, applyPreTurnDirtySteps, applySteps, branchIds, buildPlan, checkSteps, describeConflicts, describeSummary, planHasFiles, preflightSteps, preTurnDirtySteps, previewSteps, projectByRel, recoverJournal, stepsForTurn, summarizeFileChanges } from "./restore.ts";
 import { Store } from "./store.ts";
-import { ROOT_FILES_REL, projectTurnHasGitChanges, turnHasChanges, type OperationMode, type PlanStep, type Project, type ProjectTurn, type RedoItem, type Scope, type Settings, type Storage, type TurnRecord, type UndoMode } from "./types.ts";
-import { formatBytes, mapLimit, nowIso, truncateText } from "./util.ts";
+import { changeOrigin, ROOT_FILES_REL, projectTurnHasGitChanges, turnHasChanges, type OperationMode, type PlanStep, type Project, type ProjectTurn, type RedoItem, type Scope, type Settings, type Storage, type TurnRecord, type UndoMode } from "./types.ts";
+import { formatBytes, mapLimit, nowIso, sha256, truncateText } from "./util.ts";
 import { confirmAction, hasUI, notify, selectChoice, setStatus, showPatch, undoLabels } from "./ui.ts";
 import { checkProject, checkRootFile, checkScope, configureProjects, configureRootFiles, resolveScope } from "./workspace.ts";
 
@@ -41,7 +41,7 @@ export interface SessionState {
   seq: number;
   observations: Observation[];
   undone: Undone;
-  toolPaths: Map<string, "write" | "edit">;
+  hadFileTool: boolean;
   redo: RedoItem[];
   pending: { start: string | null; custom: boolean; bound?: { id: string; parent: string | null }; ambiguous?: boolean } | null;
   nav: { old: string | null; target: string | null; generation: number; signal?: AbortSignal; steps: PlanStep[] } | null;
@@ -62,6 +62,7 @@ function anchorOf(turn: TurnRecord): Record<string, unknown> {
     prompt: turn.prompt,
     canUndoConversation: turn.canUndoConversation !== false,
     anchorVersion: turn.anchorVersion,
+    coverage: turn.coverage,
     files: turn.projects.reduce((n, p) => n + p.files.length, 0),
     headMoved: turn.projects.some((p) => p.headMoved),
     commitsCreated: turn.projects.reduce((n, p) => n + p.commitsCreated, 0),
@@ -158,7 +159,7 @@ export class Runtime {
         seq: 0,
         observations: [],
         undone: new Map(),
-        toolPaths: new Map(),
+        hadFileTool: false,
         redo: [],
         pending: null,
         nav: null,
@@ -304,7 +305,7 @@ export class Runtime {
         userEntryId: trigger?.bound?.id ?? "", conversation: !!trigger?.bound && !trigger.custom && !trigger.ambiguous };
       st.observations.push(o);
       if (semanticLeaf(ctx) === finalLeafId) this.pi.appendEntry("wsfp:coverage", o);
-      if (status === "failed") this.warn(ctx, t("safe.gap", { seq }));
+      if (status !== "empty") this.warn(ctx, t("safe.gap", { seq }));
     };
     return this.track((async () => {
       try {
@@ -318,14 +319,11 @@ export class Runtime {
         }
         if (!turn) {
           // A successful file tool with no verified change may have written outside coverage.
-          observation(st.capture!.failed || st.capture!.coverageGap || st.toolPaths.size ? "failed" : "empty");
+          observation(st.capture!.failed ? "failed" : st.capture!.coverageGap || st.hadFileTool ? "partial" : "empty");
           this.updateStatus(ctx);
           return;
         }
-        for (const project of turn.projects) for (const f of project.files) {
-          const tool = st.toolPaths.get(path.resolve(st.scope!.workspaceRoot, project.project, f.path));
-          if (tool) f.tool = tool;
-        }
+        if (turn.coverage === "partial") this.warn(ctx, t("safe.coverage", { seq }));
         turn.userEntryId = trigger.bound.id;
         turn.beforeLeafId = trigger.bound.parent ?? ""; // old on-disk field; navigation uses userEntryId, never this sentinel
         turn.canUndoConversation = !trigger.custom && treeTarget(ctx, finalLeafId)?.leaf === finalLeafId;
@@ -388,7 +386,7 @@ export class Runtime {
       st.redo = [];
       await this.persistRedo(st);
     }
-    st.toolPaths.clear();
+    st.hadFileTool = false;
     st.pending = { start: ctx.sessionManager.getLeafId(), custom: event.messageType === "custom" };
     st.capture.beginBefore({
       prompt: event.messageType === "custom" ? (typeof event.message.content === "string" ? event.message.content : "custom message") : event.prompt,
@@ -413,7 +411,10 @@ export class Runtime {
     if (!st.capture?.active) return;
     await st.capture.waitBefore();
     if ((event.toolName === "edit" || event.toolName === "write") && typeof event.input?.path === "string") {
-      await st.capture.observeToolPath(path.resolve(ctx.cwd, event.input.path));
+      await st.capture.observeToolPath(path.resolve(ctx.cwd, event.input.path), {
+        id: event.toolCallId, tool: event.toolName,
+        expectedHash: event.toolName === "write" && typeof event.input.content === "string" ? sha256(event.input.content) : undefined,
+      });
     }
   };
 
@@ -435,9 +436,9 @@ export class Runtime {
 
   private nativePlan(st: SessionState, ctx: ExtensionContext, from: string | null, to: string | null): PlanStep[] | null {
     const a = branchIds(branchAt(ctx, from)), b = branchIds(branchAt(ctx, to));
-    if (st.observations.some((o) => o.status === "failed" && a.has(o.finalLeafId) !== b.has(o.finalLeafId))) return null;
+    if (st.observations.some((o) => o.status !== "empty" && a.has(o.finalLeafId) !== b.has(o.finalLeafId))) return null;
     // Do not navigate files through an incomplete history or a selectively undone turn.
-    if (st.turns.some((tp) => (st.undone.has(tp.id) || !turnHasChanges(tp)) && a.has(tp.finalLeafId) !== b.has(tp.finalLeafId))) return null;
+    if (st.turns.some((tp) => (tp.coverage === "partial" || st.undone.has(tp.id) || !turnHasChanges(tp)) && a.has(tp.finalLeafId) !== b.has(tp.finalLeafId))) return null;
     // Do not move files at intermediate tool nodes or across unverified old anchors.
     for (const turn of st.turns.filter(turnHasChanges)) {
       if (a.has(turn.userEntryId) !== a.has(turn.finalLeafId) || b.has(turn.userEntryId) !== b.has(turn.finalLeafId)) return null;
@@ -573,17 +574,38 @@ export class Runtime {
     finally { st.mutations.delete(p); }
   }
 
-  private unknownPaths(steps: PlanStep[]): string {
-    const paths = steps.flatMap((step) => step.files.filter((f) => f.tool !== "write" && f.tool !== "edit")
-      .map((f) => JSON.stringify(fileName(step.project.rel, f.path))));
-    return paths.length ? t("safe.unknown", { paths: paths.join("\n") }) : "";
+  private risks(steps: PlanStep[], protect: boolean) {
+    const mixed: string[] = [], unknown: string[] = [];
+    const partial = steps.find((step) => step.coverage === "partial");
+    for (const step of steps) for (const file of step.files) {
+      const origin = changeOrigin(file);
+      if (origin !== "tool-matched") (origin === "mixed" ? mixed : unknown).push(JSON.stringify(fileName(step.project.rel, file.path)));
+    }
+    const notes = [
+      partial && t("safe.coverage", { seq: partial.seq }),
+      mixed.length && t("safe.mixed", { paths: mixed.join("\n") }),
+      mixed.length && protect && t("safe.mixedReview"),
+      unknown.length && t("safe.unknown", { paths: unknown.join("\n") }),
+    ];
+    return { partial, mixed, unknown, note: notes.filter(Boolean).join("\n") };
   }
 
-  private async approvePaths(st: SessionState, ctx: ExtensionContext, steps: PlanStep[]): Promise<boolean> {
-    if (!st.settings.protectUserChanges || st.settings.mode === "review") return true;
-    const note = this.unknownPaths(steps);
-    if (!note) return true;
-    if (hasUI(ctx) && await confirmAction(ctx, t("safe.unknownConfirm"), note)) return true;
+  /** The same policy gates undo, redo and native tree file sync, before any conversation move. */
+  private async approvePaths(st: SessionState, ctx: ExtensionContext, steps: PlanStep[],
+    options: { allowMixed?: boolean; selected?: boolean } = {}): Promise<boolean> {
+    const { mode, protectUserChanges: protect } = st.settings;
+    const { partial, mixed, unknown, note } = this.risks(steps, protect && mode === "review");
+    if (options.allowMixed && (mode !== "review" || !mixed.length)) throw new Error(t("safe.flags"));
+    if (protect && mixed.length && !(mode === "review" && options.allowMixed)) {
+      this.warn(ctx, mode === "review" ? note : `${note}\n${t("safe.mixedBlocked")}`);
+      return false;
+    }
+    // Review always verifies a fresh digest. In direct mode an incomplete turn
+    // requires a named subset or interactive approval of the recorded paths.
+    const needsConfirmation = (partial && !options.selected) || (protect && unknown.length > 0);
+    if (mode === "review" || !needsConfirmation) return true;
+    const names = partial ? steps.flatMap((step) => step.files.map((f) => JSON.stringify(fileName(step.project.rel, f.path)))) : [];
+    if (hasUI(ctx) && await confirmAction(ctx, t("safe.unknownConfirm"), [note, ...names].join("\n"))) return true;
     this.warn(ctx, note);
     return false;
   }
@@ -674,7 +696,7 @@ export class Runtime {
       const preview = await previewSteps(steps, st.scope, st.store);
       notify(ctx, t("undo.preview", {
         digest: preview.digest,
-        lines: [...preview.lines, this.unknownPaths(steps)].filter(Boolean).join("\n"),
+        lines: [...preview.lines, this.risks(steps, st.settings.protectUserChanges).note].filter(Boolean).join("\n"),
         untracked: turn.projects.find((project) => project.files.length)?.untrackedFiles ?? "unknown",
       }));
     } catch (error) {
@@ -697,23 +719,36 @@ export class Runtime {
     const requested = flags.request ?? fallback[s.undoDefault];
     // An exact conversation target is independent of file history, including pure Q&A.
     const conversation = observation ? conversationRecord(observation, st.sessionId) : current;
-    const turn = requested === "conv" || (!requested && owner && observation)
+    const candidate = requested === "conv" || (!requested && owner && observation)
       ? conversation : undoTarget(st, ids, requested === "files", flags);
-    if (!turn) { notify(ctx, t("undo.nothing")); return; }
+    if (!candidate) { notify(ctx, t("undo.nothing")); return; }
+    let turn: TurnRecord = candidate;
     const canConv = owner && turn.canUndoConversation === true && leaf === turn.finalLeafId;
     const hasGit = canConv && s.gitActions && turn.projects.some(projectTurnHasGitChanges);
-    const hasFiles = turn.projects.some((p) => p.files.length);
-    const partial = st.undone.has(turn.id);
+    const partial = st.undone.has(turn.id) || turn.coverage === "partial";
+    let selected = !!(flags.safeOnly || flags.path || flags.project);
     let mode: UndoMode;
     if (!requested) {
-      const L = undoLabels();
-      const options = [...(canConv && s.fileRestore && !partial && hasFiles ? [L.filesConv] : []),
-        ...(canConv ? [L.conv] : []), ...(hasFiles && s.fileRestore ? [L.files] : []),
-        ...(hasGit && s.fileRestore && !partial ? [L.filesConvGit] : [])];
-      if (!options.length) { this.warn(ctx, t("safe.owner")); return; }
-      const choice = await selectChoice(ctx, t("undo.title", { seq: turn.seq, prompt: truncateText(turn.prompt, 50), desc: describeTurn(turn) }), [...options, L.cancel]);
+      const L = undoLabels(), safe = t("undo.matched"), view = t("undo.showDiff");
+      const files = turn.projects.flatMap((p) => p.files);
+      const matched = files.filter((f) => changeOrigin(f) === "tool-matched").length;
+      const mixed = files.filter((f) => changeOrigin(f) === "mixed").length;
+      const unknown = files.length - matched - mixed;
+      const canRestore = s.fileRestore && !(s.protectUserChanges && mixed);
+      const options = [...(canConv && canRestore && !partial && files.length ? [L.filesConv] : []),
+        ...(canConv ? [L.conv] : []),
+        ...(matched && s.fileRestore && (mixed || unknown || partial) ? [safe] : []),
+        ...(files.length && canRestore ? [L.files] : []),
+        ...(hasGit && canRestore && !partial ? [L.filesConvGit] : [])];
+      if (!options.length && !files.length) { this.warn(ctx, t("safe.owner")); return; }
+      if (files.length) options.push(view);
+      const desc = [describeTurn(turn), t("undo.origins", { matched, mixed, unknown }),
+        turn.coverage === "partial" && t("safe.coverage", { seq: turn.seq })].filter(Boolean).join("\n");
+      const choice = await selectChoice(ctx, t("undo.title", { seq: turn.seq, prompt: truncateText(turn.prompt, 50), desc }), [...options, L.cancel]);
       if (!choice || !options.includes(choice)) return;
-      mode = choice === L.conv ? "conv" : choice === L.files ? "files" : choice === L.filesConvGit ? "files+conv+git" : "files+conv";
+      if (choice === view) return this.showTurnDiff(ctx, st, turn);
+      if (choice === safe) { turn = matchedSubset(turn); selected = true; mode = "files"; }
+      else mode = choice === L.conv ? "conv" : choice === L.files ? "files" : choice === L.filesConvGit ? "files+conv+git" : "files+conv";
     } else mode = requested;
     if (mode.includes("files") && !s.fileRestore) throw new Error(t("safe.filesOff"));
     if (partial && mode.includes("files+conv")) throw new Error(t("safe.selection"));
@@ -723,7 +758,7 @@ export class Runtime {
     const preserveSourceTip = mode === "files+conv+git" && turn.projects.length === 1 && onlyProject.project !== ROOT_FILES_REL &&
       onlyProject.headBefore.ref !== onlyProject.headAfter.ref && onlyProject.commitsCreated > 0;
     const steps = mode.includes("files") ? stepsForTurn(turn, "undo", st.scope!) : [];
-    if (!await this.approvePaths(st, ctx, steps)) return;
+    if (!await this.approvePaths(st, ctx, steps, { selected, allowMixed: flags.allowMixed })) return;
     const protectedSteps = mode === "files+conv+git" ? preTurnDirtySteps(turn, st.scope!) : [];
     if (st.settings.mode === "review") {
       const preview = await previewSteps(steps, st.scope!, st.store!);
@@ -746,7 +781,7 @@ export class Runtime {
       if (switched) st.redo = []; // Do not replay another branch's files on the restored branch.
       else {
         if (mode === "files") markFiles(st, turn, true);
-        const paths = mode === "files" && (partial || flags.path || flags.project) ? pathsOf(turn) : undefined;
+        const paths = mode === "files" && (partial || selected) ? pathsOf(turn) : undefined;
         st.redo.push({ turnId: turn.id, mode, originLeaf: semanticLeaf(ctx), ...(paths ? { paths } : {}) });
       }
       await this.persistRedo(st);
@@ -803,7 +838,7 @@ export class Runtime {
     try {
       if (!st.ready || !st.store || !st.scope) { this.warn(ctx, this.unavailableMessage(st)); return; }
       const flags = parseFlags(args);
-      if (!flags.valid || !flags.dryRun || flags.path || flags.project) throw new Error(t("safe.flags"));
+      if (!flags.valid || !flags.dryRun || flags.safeOnly || flags.path || flags.project) throw new Error(t("safe.flags"));
       if (!ctx.isProjectTrusted()) throw new Error(t("safe.untrusted"));
       const item = st.redo.at(-1);
       if (!item) { notify(ctx, t("redo.nothing")); return; }
@@ -814,7 +849,7 @@ export class Runtime {
       const preview = await previewSteps(steps, st.scope, st.store);
       notify(ctx, t("undo.preview", {
         digest: preview.digest,
-        lines: [...preview.lines, this.unknownPaths(steps)].filter(Boolean).join("\n"),
+        lines: [...preview.lines, this.risks(steps, st.settings.protectUserChanges).note].filter(Boolean).join("\n"),
         untracked: turn.projects.find((project) => project.files.length)?.untrackedFiles ?? "unknown",
       }));
     } catch (error) {
@@ -825,7 +860,7 @@ export class Runtime {
   private cmdRedo = (args: string, ctx: ExtensionCommandContext): Promise<void> =>
     parseFlags(args).dryRun ? this.previewRedo(args, ctx) : this.mutate(ctx, async (st) => {
     const flags = parseFlags(args);
-    if (!flags.valid || flags.git || flags.path || flags.project || (flags.apply && st.settings.mode !== "review")) throw new Error(t("safe.flags"));
+    if (!flags.valid || flags.git || flags.safeOnly || flags.path || flags.project || (flags.apply && st.settings.mode !== "review")) throw new Error(t("safe.flags"));
     const item = st.redo.at(-1);
     if (!item) { notify(ctx, t("redo.nothing")); return; }
     if (flags.request && flags.request !== item.mode) throw new Error(t("safe.flags"));
@@ -836,7 +871,7 @@ export class Runtime {
     const withConv = item.mode.includes("conv");
     if (withConv && !this.singleTreeWriter(st)) { this.warn(ctx, t("safe.owner")); return; }
     const steps = item.mode.includes("files") ? stepsForTurn(turn, "redo", st.scope!) : [];
-    if (!await this.approvePaths(st, ctx, steps)) return;
+    if (!await this.approvePaths(st, ctx, steps, { selected: !!item.paths, allowMixed: flags.allowMixed })) return;
     if (st.settings.mode === "review") {
       if (item.mode !== "files" || !flags.filesOnly || !flags.apply) throw new Error(t("safe.applyRequired"));
       const preview = await previewSteps(steps, st.scope!, st.store!);
@@ -899,8 +934,14 @@ export class Runtime {
         if (!turn) { notify(ctx, turns.length === 0 ? t("diff.none") : t("diff.only", { n: turns.length })); return; }
       }
     } catch (error) { this.warn(ctx, (error as Error).message); return; }
+    await this.showTurnDiff(ctx, st, turn);
+  };
+
+  private async showTurnDiff(ctx: ExtensionCommandContext, st: SessionState, turn: TurnRecord): Promise<void> {
+    if (!st.store || !st.git) return;
     const diff = await summarizeTurn(st.store, st.git, turn);
-    const header = t("diff.title", { seq: turn.seq, prompt: truncateText(turn.prompt, 60) });
+    const header = [t("diff.title", { seq: turn.seq, prompt: truncateText(turn.prompt, 60) }),
+      turn.coverage === "partial" && t("safe.coverage", { seq: turn.seq })].filter(Boolean).join("\n");
     notify(ctx, [header, ...diff.files.map((e, i) => fileLabel(e, i))].join("\n"));
     if (!hasUI(ctx)) return;
     const L = undoLabels();
@@ -911,7 +952,7 @@ export class Runtime {
     const lines = await renderFilePatch(st.store, st.git, entry);
     if (ctx.mode === "tui") await showPatch(ctx, header, entry.project === ROOT_FILES_REL || entry.project === "." ? entry.file.path : `${entry.project}/${entry.file.path}`, lines);
     else notify(ctx, lines.join("\n"));
-  };
+  }
 
   private cmdRecover = (ctx: ExtensionCommandContext): Promise<void> => this.mutate(ctx, async (st) => {
     let committed = false;
@@ -1068,10 +1109,10 @@ export class Runtime {
     this.pi.registerCommand("undo", {
       description: t("cmd.undo"),
       handler: this.cmdUndo,
-      getArgumentCompletions: (prefix) => ["--files-only", "--conv-only", "--with-conversation", "--git", "--dry-run", "--apply=", "--path=", "--project="].filter((f) => f.startsWith(prefix)).map((value) => ({ value, label: value })),
+      getArgumentCompletions: (prefix) => ["--files-only", "--conv-only", "--with-conversation", "--git", "--dry-run", "--apply=", "--path=", "--project=", "--safe-only", "--allow-mixed"].filter((f) => f.startsWith(prefix)).map((value) => ({ value, label: value })),
     });
     this.pi.registerCommand("redo", { description: t("cmd.redo"), handler: this.cmdRedo,
-      getArgumentCompletions: (prefix) => ["--files-only", "--conv-only", "--with-conversation", "--dry-run", "--apply="].filter((f) => f.startsWith(prefix)).map((value) => ({ value, label: value })),
+      getArgumentCompletions: (prefix) => ["--files-only", "--conv-only", "--with-conversation", "--dry-run", "--apply=", "--allow-mixed"].filter((f) => f.startsWith(prefix)).map((value) => ({ value, label: value })),
     });
     this.pi.registerCommand("diff", { description: t("cmd.diff"), handler: this.cmdDiff,
       getArgumentCompletions: (prefix) => ["--undo", "--redo"].filter((f) => f.startsWith(prefix)).map((value) => ({ value, label: value })),
@@ -1091,10 +1132,14 @@ export class Runtime {
     this.pi.on("before_agent_start", this.onBeforeAgentStart);
     this.pi.on("message_start", (event, ctx) => { if (event.message.role === "assistant") this.bindTrigger(this.state(ctx), ctx); });
     this.pi.on("tool_call", this.onToolCall);
-    this.pi.on("tool_result", (event, ctx) => {
-      if (event.isError || (event.toolName !== "write" && event.toolName !== "edit") || typeof event.input?.path !== "string") return;
+    this.pi.on("tool_result", async (event, ctx) => {
+      if ((event.toolName !== "write" && event.toolName !== "edit") || typeof event.input?.path !== "string") return;
       const st = this.state(ctx);
-      if (st.capture?.active) st.toolPaths.set(path.resolve(ctx.cwd, event.input.path), event.toolName);
+      if (!st.capture?.active) return;
+      if (!event.isError) st.hadFileTool = true;
+      await st.capture.observeToolResult(path.resolve(ctx.cwd, event.input.path), {
+        id: event.toolCallId, tool: event.toolName,
+      }, event.isError);
     });
     this.pi.on("agent_settled", this.onAgentSettled);
     this.pi.on("session_before_tree", this.onSessionBeforeTree);
