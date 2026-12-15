@@ -2,262 +2,549 @@
 
 **English** | [中文](README.zh.md)
 
-This pi extension lets you **look at, undo, and redo the files an agent changed during one turn**: `/diff` shows what changed, `/undo` puts the files back to how they were before the turn, and `/redo` reapplies an undo. It works in plain Git repositories and in Android `repo` workspaces (one root with many projects).
+Inspect, undo and redo file changes by conversation turn in Pi. Works in plain Git repositories and Android `repo` workspaces with multiple projects.
 
-The extension compares before/after snapshots and checks file fingerprints around Pi `write` / `edit` calls. **A tool match does not prove exclusive authorship.** Restore still refuses unexpected content, file types or permissions. Keep a separate backup.
+- **Inspect before restoring.** Use [`/diff`](#diff) to see the patch and a dry run to check whether the files on disk still match the plan.
+- **Choose what to undo.** Select one file, one project or tool-matched files, or move files and the conversation back together.
+- **Keep Git independent.** Ordinary file restores leave branches, commits and the index alone. Git rollback is off by default.
 
-The default configuration is "record and look only, change nothing". To actually undo something you pick a mode yourself (see "Three modes" below).
+> [!IMPORTANT]
+> The default `readonly` mode saves history but blocks restores by this extension. It does not stop the agent from editing files with `edit`, `write` or the shell. Snapshots do not replace backups.
 
-## Three separate things: files, conversation, Git
+## Contents
 
-An undo can touch one of them or a combination. The table shows the outcome **when the operation succeeds**:
+- Get started: [1. Installation](#1-installation) · [2. Quick start](#2-quick-start) · [3. Core concepts](#3-core-concepts) · [4. Modes](#4-modes)
+- Reference: [5. Commands](#5-commands) · [6. Configuration](#6-configuration) · [7. Git and Android repo](#7-git-and-android-repo) · [8. Capture and safeguards](#8-capture-and-safeguards)
+- Maintenance: [9. Storage and performance](#9-storage-and-performance) · [10. Recovery and troubleshooting](#10-recovery-and-troubleshooting) · [11. FAQ](#11-faq) · [12. Development and testing](#12-development-and-testing)
+- Related: [Changelog](CHANGELOG.md) · [Migration notes](CHANGELOG.md#migration-notes) · [Isolated worktree proposal](docs/worktree-backend.md)
 
-| Undo mode | Files in the worktree | pi conversation | Git (branch, commits, staging area) |
+## 1. Installation
+
+Requires Pi, Git and Node.js ≥ 22.19. The declared Pi SDK peer range is `>=1.2.0`; the [release check](#12-development-and-testing) targets 1.8.x, not every version in that range. Use a local filesystem with SQLite file locking. Restores also require hard links.
+
+### Install from GitHub or a local checkout
+
+Review the extension code first, then choose one of these terminal commands.
+
+```sh
+pi install git:github.com/Tanze520/workspace-history-for-pi
+```
+
+For a local checkout, point Pi at the directory containing `package.json`:
+
+```sh
+pi install /absolute/path/to/workspace-history-for-pi
+```
+
+### Try it without installing
+
+Run these POSIX commands in a disposable Git repository. They give this Pi process a temporary configuration directory, disable extension discovery and explicitly load this extension. Workspace history still lives inside the trial repository.
+
+```sh
+(
+  set -e
+  cd /path/to/disposable-workspace
+  trial_agent_dir=$(mktemp -d)
+  PI_CODING_AGENT_DIR="$trial_agent_dir" pi --no-extensions -e /absolute/path/to/workspace-history-for-pi/extensions/index.ts
+)
+```
+
+### Verify the installation
+
+Start Pi in the target workspace or run `/reload` in an existing session. Trust only projects you have reviewed. Run `/workspace-history status` to check the mode and repositories in scope. Without project trust the extension runs no Git and creates no history. Run `/reload` after granting trust.
+
+> [!WARNING]
+> Disable other restore extensions such as `pi-undo-redo`. Even extensions with different command names can both react to conversation navigation.
+
+## 2. Quick start
+
+After installing, try this in a temporary Git repository with a configured Pi model. These commands create and commit a tracked test file without modifying your current project:
+
+```sh
+(
+  set -e
+  demo_dir=$(mktemp -d)
+  cd "$demo_dir"
+  git init -q
+  echo 'port=8080' > server.conf
+  git add server.conf
+  git -c user.name=Demo -c user.email=demo@example.invalid commit -qm "Initial port"
+  pi
+)
+```
+
+Trust this test repository in the new interactive Pi session, then proceed in order:
+
+| Step | Input | Expected result |
+| --- | --- | --- |
+| 1 | `/workspace-history status` | Recording is on and the trial repository is in scope |
+| 2 | `/workspace-history settings` | Select `direct`, confirm, then leave settings |
+| 3 | Change only the port in `server.conf` from 8080 to 9090. Do not commit. | Wait for the agent to finish the turn |
+| 4 | `/diff` | See `8080 → 9090` |
+| 5 | `/undo --files-only --dry-run` | Preview one replacement without writing |
+| 6 | `/undo --files-only` | Port returns to `8080`; the conversation stays put |
+| 7 | `/diff --redo`, then `/redo` | See the replay direction, then restore `9090` |
+
+Do not send a new prompt or switch conversation branches between steps 6 and 7: either invalidates redo. For explicit approval before every file restore, use the [two-step review procedure](#undo).
+
+## 3. Core concepts
+
+A turn starts with your prompt and ends when the agent finishes or stops. The extension compares snapshots before and after the turn. Individual tool calls are not separate undo steps.
+
+```text
+Prompt → Before snapshot → Agent tools → After snapshot → Turn history
+                                                         ├─ /diff  inspect
+                                                         ├─ /undo  undo → /redo replay
+                                                         └─ /tree  navigate (optional file sync)
+```
+
+The extension does not inject snapshots into model requests, change the system prompt or register model tools. History may include manual saves or writes by other processes. Evidence classifies files as **tool-matched, mixed or unknown**; see [capture and safeguards](#8-capture-and-safeguards).
+
+### Files, conversation and Git are independent
+
+Suppose a turn changes the port from `8080` to `9090` and advances from commit A to B. Each row starts at B and assumes a successful undo:
+
+| Undo scope | Port on disk | Conversation position | Git HEAD |
+| --- | ---: | --- | --- |
+| Files only | 8080 | End of turn | B |
+| Conversation only | 9090 | Before the prompt | B |
+| Files + conversation | 8080 | Before the prompt | B |
+| Files + conversation + Git (same-branch commit rollback) | 8080 | Before the prompt | A |
+
+After ordinary file undo, `git status` may show uncommitted changes because HEAD and the index did not move. Conversation undo moves the current position without deleting history. Clients with an input box get the original prompt back without sending it.
+
+## 4. Modes
+
+The mode grants permissions, command flags select the scope, and preflight checks determine whether a write can proceed. This table assumes a trusted project with recording enabled.
+
+| Command | `readonly` (default) | `review` | `direct` |
 | --- | --- | --- | --- |
-| Files only | Back to before the turn | Unchanged; the turn stays | Unchanged |
-| Conversation only | Unchanged | Back to before your prompt | Unchanged |
-| Files + conversation | Back to before the turn | Back to before your prompt | Unchanged |
-| Files + conversation + git state | Back to before the turn | Back to before your prompt | Runs the Git actions listed in the confirmation (see "Git rollback" below) |
+| [`/undo`](#undo) | Refused | Files only; preview and approve with a digest | TUI menu by default, or specify the scope |
+| [`/redo`](#redo) | Refused | Files only; needs a new preview and digest | Replay what was actually undone |
+| [`/diff`](#diff) | Inspect history | Inspect history | Inspect history |
+| [`/tree`](#tree) | Conversation only | Conversation only | Navigation only by default; optional file sync |
+| `/undo --dry-run`, `/redo --dry-run` | Check files only | Check files and get the required digest | Optional check; no digest needed to execute |
+| `/undo --git` | Refused | Refused | Requires extra permissions and interactive confirmation |
+| [`/workspace-history recover`](#workspace-history-recover) | Cannot resume | Follow the existing journal | Follow the existing journal |
 
-None of these work in the default `readonly` mode; `review` mode only has "files only"; "with conversation" and "Git rollback" exist only in `direct` mode.
+Previews never navigate or roll back Git. `/redo --dry-run` works **only when the next redo item is files-only**. `fileRestore: false` blocks file writes, Git rollback, tree sync and `recover`.
 
-## Example: the port changed from 8080 to 9090
+### readonly: record and inspect
 
-Suppose you ask the agent to change the port in `server.conf` to `9090`.
+Use this to observe changes first. You can inspect diffs, check conflicts and generate a plan, but a digest does not grant write access. Unlike disabling recording, this still captures future turns.
 
-- Run `/diff` first: you see `server.conf` go from `8080` to `9090`. Nothing on disk is touched.
-- Undo with "Files only": the port is back to `8080`, the turn is still in the conversation, Git is untouched. (In `review` mode there is no menu; you run `--dry-run` first and then `--apply=<digest>`.)
-- If, after the agent set `9090`, you edited the file to `7777` yourself: the extension sees that the file no longer matches the `9090` it recorded and **refuses to overwrite your edit**. Nothing is written.
-- If the undo includes the conversation: it goes back to before your prompt. A client with an input box gets the original prompt put back into the box, but it is **not sent**.
-- After an undo you can `/redo` (in `review` mode, again dry-run first and then apply). Redo replays files only, never Git actions.
+### review: approve each file restore
 
-## Commands available by default (readonly mode)
+For important projects or shared worktrees, inspect the plan, then approve it with the same scope and digest. Checks run again before writing. Conversation undo, `/tree` file sync and Git rollback are unavailable regardless of other switches. Journal v3 supports compensation after a write failure.
 
-| Command | What it does |
+### direct: choose the restore scope
+
+For frequent undo and redo, skip the digest step. Permissions, current files and history integrity are still checked, and some operations require confirmation. Conversation undo, tree sync and Git rollback require additional settings. Journal v2 file transactions can only resume forward.
+
+### Switching modes
+
+Select a mode in `/workspace-history settings` to apply it to the current session immediately. `default` clears the local override; it is not a fourth mode. Precedence is **local override → workspace setting → `readonly`**. Older names `observer`, `restore` and `legacy` map to `readonly`, `review` and `direct`, respectively.
+
+Both TUI and RPC ask for confirmation when the effective mode becomes `direct`, including by clearing an override. If the inherited mode changes while the menu is open, select again. If permissions or project scope no longer match the on-disk settings, writes are refused until `/reload`.
+
+## 5. Commands
+
+**Jump to:** [`/diff`](#diff) · [`/undo`](#undo) · [`/redo`](#redo) · [`/tree`](#tree) · [Settings](#workspace-history-settings) · [Status](#workspace-history-status) · [Recovery](#workspace-history-recover)
+
+`/undo`, `/redo` and `/diff` are standalone commands. There is no long form such as `/workspace-history undo`. Pi provides `/tree`. Enter the examples below in Pi, not in a shell.
+
+### `/diff`
+
+**Compare the snapshots saved for a turn, not `git diff`.** `/diff n` counts backwards on the current conversation branch, counting only turns with file changes and skipping pure Q&A. Existing history remains readable when recording is off.
+
+Suppose T1 changed the port in a tracked `server.conf` from `8080` to `9090`, then T2 changed it to `9999`. A files-only undo of T2 leaves the conversation at T2 but puts the port back to `9090`:
+
+| Command | Before undo | After undoing only T2's files |
+| --- | --- | --- |
+| `/diff` or `/diff 1` | T2: `9090 → 9999` | Still T2: `9090 → 9999` |
+| `/diff 2` | T1: `8080 → 9090` | Still T1: `8080 → 9090` |
+| `/diff --undo` | Next files-only undo: `9999 → 9090` | Next files-only undo: `9090 → 8080` |
+| `/diff --redo` | No files to replay | Replay T2: `9090 → 9999` |
+
+`/diff --undo` excludes paths already undone. `/diff --redo` shows only files in the next redo item; a conversation-only redo has no file diff. In a client with a UI, select a file to see its patch. In the terminal, ↑↓ or `j/k` scroll, `Space/b` page, `g/G` jump to the start/end, and `q`, `Esc` or `Enter` close the viewer.
+
+> [!TIP]
+> **A diff does not guarantee a restore.** If you manually change `9999` to `7777` after T2, the diff still works but a preview detects the conflict. Use `/undo --files-only --dry-run` to check the worktree and history and list each create, replace or delete with its before/after state.
+
+### `/undo`
+
+**Choose the scope directly (direct).** Explicit flags take precedence over `undoDefault`. An unavailable operation is refused, not replaced by a different undo.
+
+| Command | Effect | Matching `undoDefault` |
+| --- | --- | --- |
+| `/undo` | Interactive terminal (TUI): menu of available actions, diff or cancel. Other clients default to files only | `ask` (default) |
+| `/undo --files-only` | Restore files without moving the conversation | `files` |
+| `/undo --conv-only` | Move the conversation back without writing files | `conversation` |
+| `/undo --with-conversation` | Restore files and conversation without Git rollback | `both` |
+| `/undo --git` | Files + conversation + separately confirmed [Git rollback](#git-rollback) | Cannot be the default |
+
+- Conversation undo requires effective `conversationRestore` permission, a conversation positioned at the end of the target turn and no known competing restore extension. Turns triggered by extension API custom messages cannot undo the conversation.
+- If T1 changed files and T2 was pure Q&A, `/undo --conv-only` goes back before T2. `/undo --files-only` skips the verified empty T2 and undoes T1. A failed capture is not an empty turn.
+- A partially undone or incompletely captured turn cannot undo files and conversation together. `direct` rejects `--apply`.
+
+**Inspect and approve (review).** Enter the two commands separately. Read the plan, then replace `<digest>` (including the brackets) with all 64 hexadecimal characters from this preview:
+
+```text
+/undo --files-only --dry-run
+/undo --files-only --apply=<digest>
+```
+
+Applying requires both `--files-only` and `--apply`. A changed plan, wrong digest or file conflict blocks the write. Check the workspace and preview again instead of reusing an old digest.
+
+**Selective undo.** These commands are for `direct`. In `review`, append `--dry-run` first and keep the same selection when applying.
+
+| Scope | Command |
 | --- | --- |
-| `/diff [n]` | Show the n-th most recent record with file changes on the current conversation branch; omit `n` for the latest. It first lists the files with added/removed line counts; a client with a UI can then pick one file to see its patch. In the interactive terminal this is a viewer: ↑↓ or j/k scroll, Space/b page, g/G jump to the start/end, q, Esc or Enter close. Still works when recording is off. |
-| `/diff --undo`, `/diff --redo` | Preview the next files-only undo or file replay in its actual direction. Conversation-only redo has no file diff. |
-| `/undo --dry-run` | Check only, write nothing: compare each file's current content with the stored history, list every planned create / replace / delete with its before and after state, and print a plan digest (64 hex characters). |
-| `/undo`, `/redo` | Undo / redo. The default readonly mode refuses with a hint; review mode takes two steps; direct mode has a menu. See "Three modes" below. |
-| `/workspace-history status` | Show: on/off state, mode, untracked-file policy, the repositories actually in scope, the root-file allowlist, the state directory, logical state usage, language, the `/tree` switch, the number of records on the current branch, the last warning, and skipped projects. |
-| `/workspace-history settings` | Edit every setting. Recording, mode and language apply immediately. `Tab` switches to advanced options, `↑/↓` selects, `Enter` edits, `r` clears the local override, `Esc` goes back. Run `/reload` after changing advanced settings. |
+| One file | `/undo --files-only --path=frameworks/base/main.c` |
+| One project in an Android `repo` workspace | `/undo --files-only --project=frameworks/base` |
+| Only tool-matched files | `/undo --files-only --safe-only` |
 
-`/undo`, `/redo` and `/diff` are this extension's commands; there is no `/workspace-history` form of them, and `/workspace-history` keeps only `settings | status | recover`. If another extension or prompt template registers the same name (for example pi-undo-redo's `/undo`), pi suffixes **every** duplicate (`/undo:1`, `/undo:2`) and plain `/undo` stops working for everyone; at startup this extension reports the name it ended up with. The only way to avoid that is to remove or disable the other extension with the same command. **Different command names do not stop both extensions from writing files.**
+For example, in `review` undo only `frameworks/base`, leaving changes to `system/core` from the same turn alone:
 
-A few preconditions:
+```text
+/undo --files-only --project=frameworks/base --dry-run
+/undo --files-only --project=frameworks/base --apply=<digest>
+```
 
-- Pi must trust the project first. Otherwise the extension runs no Git and creates no history; `/workspace-history status` only reports "unavailable" with the reason that the project is untrusted. Trust it, then `/reload`.
-- Project defaults are in `workspaceHistoryForPi` in the Git/repo root's `.pi/settings.json`, even when starting below it. The page saves higher-priority overrides to the workspace state directory's `config.json`, **not** the shared settings file. Enter integer bytes or milliseconds, and JSON arrays for paths (e.g. `["kernel","vendor/device"]`). `Ctrl+U` clears input. Confirm changes affecting write access or capture scope. RPC uses dialogs (text input needs client support); print mode only displays settings.
-- The extension does not add snapshots to model requests, does not change the system prompt, and registers no model tools.
-- The interactive terminal's status bar shows `⟲ wh:N` (N turns with changes on the current conversation branch), `⟲ wh:readonly`, `⟲ wh:off`, or `⟲ wh` (no records yet); `⚠git` is appended when the latest turn involves Git changes.
+Paths are relative to the workspace root and cannot contain whitespace. Choose either `--path` or `--project`; either can be combined with `--safe-only`. Selection filters only the remaining files of the target turn. No match stops the undo rather than searching older turns. `--safe-only` selects whole files, not individual edits within a mixed file.
 
-## Three modes: readonly (default), review, direct
+### `/redo`
 
-There are two ways to change the mode: the settings page `/workspace-history settings`, whose changes are written to the state directory's `config.json` and apply to the current session immediately; or `mode` in the workspace root's `.pi/settings.json`, which needs `/reload`. The flag written by the page outranks `settings.json`; `default` in the mode menu removes it. The former names `observer` / `restore` / `legacy` are aliases with exactly the same effect.
+Redo runs in reverse undo order and replays only what was undone: files, conversation or both. It does not call the model again, rerun tools or replay Git actions.
 
-The recording switch is workspace-wide. Other Pi sessions recheck it before starting, sampling tools and publishing data. Switching off and back on through settings invalidates the old run even if it missed the disabled interval. Stopping recording does not erase previously saved content. Hand-editing configuration does not generate a new recording epoch.
+- `readonly` refuses execution. You can preview if the next item is files-only.
+- In `review`, run `/redo --files-only --dry-run`, inspect the plan, then run `/redo --files-only --apply=<new-digest>`. The undo digest cannot be reused.
+- In `direct`, run `/redo`. It ignores `undoDefault`. If you specify an operation type, it must match the undo record, e.g. `/redo --conv-only` cannot follow a files-only undo.
 
-| `mode` | Record history | `/diff`, `--dry-run` | Files-only undo and redo | Conversation undo, `/tree` file sync | Git rollback | `/workspace-history recover` |
-| --- | --- | --- | --- | --- | --- | --- |
-| `readonly` (default; view only) | yes | yes | no | no | no | no |
-| `review` (reviewed writes) | yes | yes | yes, in two confirmed steps | no | no | yes |
-| `direct` (direct writes) | yes | yes | yes | `conversationRestore` for conversation; `treeRestore` for navigation | also needs `gitActions: true` | yes |
+Redo automatically uses the original subset. **Do not** repeat `--path`, `--project` or `--safe-only`. After undoing only `frameworks/base`, redo will not touch `system/core`.
 
-### readonly: view only, record and look only
+A new prompt, successful independent conversation navigation, completed `recover` or a Git rollback that switches branches clears pending redo entries. Diffs and previews do not. Moving the conversation alone does not mark undone files as reapplied. Resuming a session uses the latest file operation, not the position of an old conversation node.
 
-The default. Everything besides the commands above is refused with a message saying that readonly mode permits capture, diff and dry-run only. An unfinished restore journal is reported, but not continued. `treeRestore` and `gitActions` have no effect in this mode.
+### `/tree`
 
-### review: reviewed writes, files only, preview before you write
+Pi's session tree jumps to a chosen node; it is not a series of `/undo` calls. In `readonly` and `review`, Pi navigates without this extension syncing files. In `direct`, separate switches control **whether commands can move the conversation** and **whether navigation can change files**.
 
-Run `/workspace-history settings` (pick review in the mode menu), or set this in the workspace root's `.pi/settings.json`:
+| `conversationRestore` | `treeRestore` | `/undo` and `/redo` can move the conversation | `/tree` can sync files |
+| --- | --- | --- | --- |
+| `false` | `false` | No | No |
+| `true` | `false` | Yes | No |
+| `false` | `true` | No | Yes |
+| `true` | `true` | Yes | Yes |
+
+The table assumes `direct`, `fileRestore: true` and no competing restore extension. `treeRestore` defaults to off. **Omitting** `conversationRestore` makes it inherit `treeRestore`; an explicit `false` does not. `/tree` never performs Git rollback or switches Git branches.
+
+In the port example, start at T2 **before undoing it**, with the port still at `9999`. Select the **end of T1** in `/tree`. Without sync, the conversation moves to T1 and the port stays at `9999`. With sync enabled and a verifiable file plan, the interactive terminal offers these choices:
+
+| Choice | Conversation position | Port in the file |
+| --- | --- | --- |
+| Files + conversation (checks and restore succeed) | T1 | `9090` |
+| Conversation only | T1 | `9999` |
+| Cancel | T2 | `9999` |
+
+When navigating across conversation branches, for example from T3 to T5, file sync follows this order:
+
+```text
+T1 ─┬─ T2 ─ T3    current branch
+    └─ T4 ─ T5    target branch
+
+Undo T3 → Undo T2 → Apply T4 → Apply T5
+```
+
+- A history gap, a turn with separately undone files or a target within a tool sequence can block sync. On file conflicts the terminal offers conversation only or cancel.
+- RPC and print have no such menu. If navigation occurs with sync enabled, files follow automatically after authorization and checks. Conflicts skip file restore with a warning.
+- Cancelled navigation writes no files. If file restore fails after navigation, the extension reports it; the conversation and worktree may temporarily disagree.
+
+### `/workspace-history settings`
+
+In the TUI, use `Tab` to switch pages, ↑↓ to select, `Enter` to edit and `Esc` to go back. In advanced settings, `r` clears an override and `Ctrl+U` clears input. Recording, mode and language apply immediately. Run `/reload` after saving advanced settings. RPC uses dialogs; print only displays settings.
+
+### `/workspace-history status`
+
+Check recording, effective mode, language, untracked-file policy, tree sync, projects and root files, state directory, logical usage, branch history count, warnings and skipped projects. In particular, verify project scope before restoring.
+
+Status bar: `⟲ wh:N` counts turns with changes on this branch and `⚠git` marks Git changes in the latest turn. `⟲ wh:readonly` means read-only, `⟲ wh:off` means recording is off, and `⟲ wh` means no recorded changes yet.
+
+### `/workspace-history recover`
+
+Inspect the workspace first, then resume the file journal in the **original session**. Requires recording enabled, `fileRestore: true` and `review` or `direct`. This is not a general undo command and cannot repair Git operations. See [recovery and troubleshooting](#10-recovery-and-troubleshooting) first.
+
+## 6. Configuration
+
+### Where settings come from
+
+1. **Local overrides:** the settings page saves to `config.json` in the workspace state directory. It takes precedence and does not edit the shared `.pi/settings.json`.
+2. **Workspace settings:** edit `workspaceHistoryForPi` in the Git or `repo` root's `.pi/settings.json`, even when starting in a subdirectory. Run `/reload` after manual edits.
+3. **Built-in defaults:** unset options use the tables below. Merge examples into the existing JSON rather than overwriting unrelated Pi settings.
+
+Recording is workspace-wide. Other sessions recheck permission during capture, tool sampling and publication. Toggle it in settings: even a quick off/on cycle invalidates in-flight turns. Hand edits do not generate a new recording epoch. Disabling recording does not erase existing history.
+
+Language precedence is local override, workspace setting, system locale (`LC_ALL`, then `LC_MESSAGES`, then `LANG`), then English. Chinese locales with Hant, TW, HK or MO use Traditional Chinese; other Chinese locales use Simplified Chinese. The TUI cycles through Simplified Chinese, Traditional Chinese and English.
+
+### All 23 settings
+
+Use positive integers for numeric settings. `Bytes` means bytes (1 MiB = 1048576 bytes); `Ms` means milliseconds. Valid positive integers above the maximum are clamped in workspace settings but rejected in the editor. Enter path lists as JSON arrays, not globs.
+
+#### General settings
+
+| Key | Type | Default | Values or maximum | Purpose |
+| --- | --- | --- | --- | --- |
+| `enabled` | boolean | `true` | `true`, `false` | Record new turns; disabling this also blocks restores |
+| `mode` | string | `readonly` | `readonly`, `review`, `direct` | Restore permissions; see [modes](#4-modes) |
+| `language` | string | Auto | `zh`, `zh-Hant`, `en` | Extension UI language |
+| `log` | boolean | `false` | `true`, `false` | Write `logs/workspace-history.log` (up to 1 MiB) |
+
+#### File and conversation restores
+
+| Key | Type | Default | Values or maximum | Purpose |
+| --- | --- | --- | --- | --- |
+| `fileRestore` | boolean | `true` | `true`, `false` | Allow file restores, Git rollback, tree sync and `recover`, subject to mode |
+| `conversationRestore` | boolean | Inherit `treeRestore` | `true`, `false` | Allow commands to move the conversation |
+| `treeRestore` | boolean | `false` | `true`, `false` | Allow files to follow Pi tree navigation |
+| `undoDefault` | string | `ask` | `ask`, `files`, `conversation`, `both` | Bare `/undo` in `direct` mode |
+| `gitActions` | boolean | `false` | `true`, `false` | Allow Git rollback plans, still subject to confirmation |
+| `protectUserChanges` | boolean | `false` | `true`, `false` | Add safeguards for mixed edits and unknown origins |
+
+#### Capture scope
+
+| Key | Type | Default | Values or maximum | Purpose |
+| --- | --- | --- | --- | --- |
+| `untrackedFiles` | string | `no` | `no`, `agent`, `normal`, `all` | [Untracked-file policy](#untracked-file-policy) |
+| `projects` | string[] | `[]` | Exact project names | Narrow `repo` scope; an empty list adds no filter |
+| `rootFiles` | string[] | `[]` | Exact file paths | Extra loose files when starting at the `repo` root |
+
+#### Performance and capture budgets
+
+| Key | Type | Default | Values or maximum | Purpose |
+| --- | --- | --- | --- | --- |
+| `maxConcurrency` | integer | `8` | `16` | Parallel capture and Git concurrency, not a project count limit |
+| `maxFileBytes` | integer | `16 MiB` | `128 MiB` | Per file, including old content read from Git |
+| `maxTurnBytes` | integer | `64 MiB` | `512 MiB` | Total budget for data read and retained in one turn |
+| `maxPathsPerTurn` | integer | `4096` | `100000` | Paths per turn |
+| `turnTimeoutMs` | integer | `60000` | `300000` | Combined before/after capture time, excluding agent work |
+| `gitTimeoutMs` | integer | `30000` | `300000` | Timeout per Git command |
+| `maxGitOutputBytes` | integer | `16 MiB` | `64 MiB` | Combined stdout and stderr per Git command |
+
+#### Quotas and retention
+
+| Key | Type | Default | Values or maximum | Purpose |
+| --- | --- | --- | --- | --- |
+| `maxStoreBytes` | integer | `512 MiB` | `32 GiB` | Shared snapshot objects across all sessions |
+| `maxStateBytes` | integer | `512 MiB` | `32 GiB` | Logical usage of the entire state directory |
+| `retainSessions` | integer | `3` | Max safe integer | Session directories to keep, including the current one; active sessions are protected |
+
+### Configuration examples
+
+**Record and inspect:** these three values are defaults. You do not need a configuration file to use them.
 
 ```json
 {
   "workspaceHistoryForPi": {
-    "mode": "review"
+    "enabled": true,
+    "mode": "readonly",
+    "untrackedFiles": "no"
   }
 }
 ```
 
-Then do it in two steps. Preview first:
+**Everyday development:** show an undo menu, allow explicit conversation undo and keep `/tree` navigation independent of files.
 
-```text
-/undo --files-only --dry-run
-```
-
-The output contains a "Plan digest" line. Once you have read the plan, run it with the digest:
-
-```text
-/undo --files-only --apply=<digest>
-```
-
-- A wrong digest, or a plan that changed in the meantime, is refused; every check is repeated before anything is written. Omitting `--files-only`, or trying a conversation / Git combination, is refused too.
-- `/redo` uses the same two steps: `/redo --files-only --dry-run`, then `/redo --files-only --apply=<digest>`.
-- Add `--path=app/core/main.c` or `--project=app/core` to `--files-only` to select one workspace-relative file or project within that turn (no whitespace). Repeat the selection when applying. No match never searches an older turn. Redo replays just the selected subset without a selector.
-- For tool-matched files only, run `/undo --files-only --safe-only --dry-run`, inspect the plan, then `/undo --files-only --safe-only --apply=<digest>`. In direct mode, use `/undo --files-only --safe-only` or the matching menu item. An empty selection never searches an older turn. Do not pass `--safe-only` to `/redo`: it replays exactly what was undone.
-- With `protectUserChanges` enabled, overwriting **mixed edits** requires special approval. Check `/diff --undo` or `/diff --redo` and the dry-run first, then add `--allow-mixed` to the review apply command (e.g. `/undo --files-only --apply=<digest> --allow-mixed`). It cannot be used in direct mode, in a dry-run, or with `--safe-only`, and does not bypass file conflict checks.
-- This mode **intentionally does not support** conversation undo or Git rollback.
-- Writes use Journal v3: progress is recorded after each file. On failure the extension tries to put the already-written files back in reverse order, but only while each file still matches this transaction's target exactly. If something else edited a file in between, it stops and keeps a `compensating` journal for you to handle.
-
-### direct: direct writes, the full 0.1.x behavior
+- To sync files with navigation, set `treeRestore` to `true`.
+- For conversation-only undo, keep `treeRestore: false` and set `fileRestore` to `false` and `undoDefault` to `"conversation"`.
 
 ```json
 {
   "workspaceHistoryForPi": {
     "mode": "direct",
-    "untrackedFiles": "all"
+    "undoDefault": "ask",
+    "fileRestore": true,
+    "conversationRestore": true,
+    "treeRestore": false,
+    "gitActions": false,
+    "protectUserChanges": true,
+    "untrackedFiles": "agent"
   }
 }
 ```
 
-In direct mode `undoDefault` controls bare `/undo`: `ask` (default; menu in TUI, files only elsewhere), `files`, `conversation` or `both`. `fileRestore: false` blocks file writes, Git rollback, `/tree` file sync and recover. For conversation only, use `mode: "direct"`, `undoDefault: "conversation"`, `conversationRestore: true`, `fileRestore: false` and `treeRestore: false`. Bare `/redo` follows the original mode without replaying Git. Incompatible flags are rejected; `--apply` is review only.
-
-Stale sessions with changed write permissions or project selection refuse writes until `/reload`. Both TUI and RPC require confirmation for direct mode, including when clearing a local override would activate it. If the inherited mode changes while the menu is open, reopen settings and choose again. Direct restores use forward-only Journal v2.
-
-## When can I undo the conversation? (direct mode only)
-
-`/tree` is pi's native navigator. `treeRestore` controls file sync on navigation. `conversationRestore` independently controls conversation undo; when omitted it inherits `treeRestore` for backward compatibility.
-
-Conversation options appear only when all of these hold:
-
-1. `mode: "direct"`;
-2. `conversationRestore` resolves to `true`. Keep this extension as the only restore owner and disable competing extensions such as `pi-undo-redo`;
-3. The conversation sits exactly at the end of that turn — no new prompt and no manual branch navigation since.
-
-The extension also checks for known conflicting extensions (such as pi-undo-redo) and refuses if it finds one. Not finding one does not mean no other extension writes files. Also, a turn started by an extension API custom message can only restore files, not the conversation.
-
-- To choose explicitly, use `/undo --files-only`, `/undo --conv-only`, or `/undo --with-conversation`.
-- Example of `/tree` sync: two turns set the port to `9090` and then `9999`. Use `/tree` to go back to the end of the first turn. The interactive terminal asks: files + conversation, or conversation only? Pick "Files + conversation" and, if the check passes, the port is `9090` again; if there is a conflict, you can only continue with the conversation or cancel. Non-interactive clients (RPC, print) get no menu: when the check passes, files are restored automatically; on a conflict, file restoration is skipped with a warning. `/tree` sync **performs no Git action** and does not switch branches.
-- If navigation is cancelled, nothing is written. If the conversation has already moved and the file restore then fails, the extension reports the failure; conversation and files may be out of step.
-- A new prompt, independent conversation navigation or completed `recover` invalidates redo. Moving the conversation alone does not reset which paths were undone. On restart the session's last file operation takes precedence over a historical node. Switching back to a different Git branch does not queue files for replay on that branch.
-
-## Git rollback: return to `main`, keep `feature/x` and its commit (direct mode only)
-
-Say you started on `main` at commit **A**. The agent created and switched to `feature/x`, changed five files, and made commit **B**.
-
-**Choose "Files + conversation" only:** the extension does not switch branches. The files return to their previous contents while Git stays on `feature/x` at B, so `git status` shows uncommitted changes. The extension lists commands you can run by hand (such as `git checkout main`, `git reset --soft <A>`); these are hints only.
-
-**Choose "Files + conversation + git state":** if the turn touched **one** Git repository and a normal checkout can restore it, then:
-
-- The confirmation shows the exact `git checkout` command it will run (with the `--no-overwrite-ignore --no-guess --no-recurse-submodules` safety flags) and says that `feature/x` and its commit B are kept. After you confirm, you are back on `main` at **A**; the checkout restores the files and the index (staging area).
-- `feature/x` still points at **B**. **The branch and the commit are not removed.** This action is not added to `/redo`, and old redo entries are cleared so B's files cannot be replayed onto `main`. To continue work on B, switch back to `feature/x` yourself.
-- It refuses, never forcing a checkout, if: `main` has advanced to **C**; `feature/x` no longer points at **B**; the worktree or index has any change at execution time (including untracked files); or the state changed again after confirmation.
-- If the conversation has already moved and Git then fails, the extension tells you that only part of the undo succeeded.
-
-This example only switches branches. Git rollback can do other things, so **read the confirmation before proceeding**. Git rollback is the only part of this extension that modifies a Git repository, and it only ever runs the three commands below; it never runs `checkout -f`, `reset --hard`, `git stash` or `git clean`, and it disables Git hooks while running. "Switch back to branch" and "Undo commit" both require `git status` to be completely clean at execution time (not even untracked files), so if the agent's changes were not all committed, Git rollback is refused and only the file undo remains.
-
-| Action | Actual command | When | Result |
-| --- | --- | --- | --- |
-| Switch back to branch | `git checkout --no-overwrite-ignore --no-guess --no-recurse-submodules <branch> --` | HEAD moved to another branch this turn. If HEAD was already detached, it switches back to the pre-turn commit in detached mode; if the pre-turn branch no longer exists or has moved, it refuses | Back on the pre-turn branch; files and index restored by the checkout; the branch and commits created this turn are kept |
-| Undo commit | `git reset --soft <pre-turn commit>` | The agent committed new commits on the same branch and the range has no merge commits | The branch pointer moves back to the pre-turn commit; files and index are left alone, then restored by the extension from its record. A second confirmation is required if the commits may be pushed or HEAD is detached |
-| Restore index | `git update-index -z --index-info` | The index changed this turn, and HEAD also moved or the turn had no file changes | The index returns to the pre-turn snapshot; it is built and verified in a private `index.lock` first, then swapped in |
-
-To enable it:
-
-1. In the trusted workspace root's `.pi/settings.json`, set `mode` to `"direct"` and both `treeRestore` and `gitActions` to `true` under `workspaceHistoryForPi`. Keep only one extension in charge of restoring files.
-2. The menu offers the option only when the turn recorded a branch / commit / index change and the conversation position can be checked. **Seeing the option does not guarantee it can run**: the actual state is re-checked before and after confirmation.
-3. Outside the interactive terminal, pass `/undo --git` explicitly and use a client that can show a confirmation (RPC or interactive terminal; print mode cannot).
-
-## Where you start pi decides what is recorded
-
-- **Plain Git repository:** when neither the current directory nor any parent has `.repo/`, the current Git worktree is recorded.
-- **Android `repo` workspace:** the directory that contains `.repo/` is the workspace root.
-  - Started from the root: every project listed in `.repo/project.list` is recorded (lines starting with `#` and blank lines are ignored).
-  - Started inside a listed project: only that project is recorded; for nested projects the innermost one wins. If you start somewhere under the root that is not inside any listed project, all projects are recorded, same as from the root.
-  - Restrict the scope with `projects`, an array of exact manifest names such as `["kernel","vendor/device"]`. `[]` (default) retains the startup scope. This never expands scope; other projects are not protected. Verified nested projects are not captured twice by their parent.
-  - If the list cannot be read, changed after startup, or a listed project is not a usable Git worktree: the extension **does not** record or restore with a reduced scope. It reports the reason and stops (no recording, no restoration). Check `/workspace-history status`, fix the issue, then `/reload`.
-- **Loose files in the `repo` root:** files under the root that belong to no project (for example `build-all.sh`) are not recorded by default. To record one, name it in the trusted workspace root's `.pi/settings.json`:
+**Android multi-project review:** start at the `repo` root and capture just two projects and one loose file. Substitute actual manifest names. Omit `rootFiles` if unnecessary, or use `"projects": []` to keep the full startup scope.
 
 ```json
 {
   "workspaceHistoryForPi": {
-    "rootFiles": ["build-all.sh"]
+    "mode": "review",
+    "protectUserChanges": true,
+    "untrackedFiles": "agent",
+    "projects": [
+      "frameworks/base",
+      "system/core"
+    ],
+    "rootFiles": [
+      "build-all.sh"
+    ]
   }
 }
 ```
 
-Rules:
+## 7. Git and Android repo
 
-- Applies only in a `repo` workspace and only when pi starts at the root; otherwise it is silently ignored.
-- Use exact file paths relative to the root (subdirectories are fine, e.g. `scripts/env.sh`). Not directories or globs; nothing containing `.git`, `.repo` or a state directory (`.agents/state`, `.pi/agent/state`); nothing outside the workspace; nothing overlapping any project, including skipped ones; and nothing inside a nested Git worktree. An invalid name makes the extension fail to initialize, and `/workspace-history status` shows the reason.
-- The file may not exist yet: if the agent creates it, that is recorded, and undo deletes it.
-- No Git commands are run for these files. `/diff`, the undo menu, dry-run and the patch title all show them by their path relative to the workspace root (for example `envsetup.sh`, `scripts/env.sh`) with no prefix; files inside projects carry their `project/` prefix.
-- Once a name is removed from the allowlist, old records can no longer restore it.
+### Startup directory and project scope
 
-## What is recorded and what is not
+| Where Pi starts | Default capture scope |
+| --- | --- |
+| In a plain Git repository with no `.repo/` at or above it | The current Git worktree |
+| At the `repo` root containing `.repo/` | All projects listed in `.repo/project.list` |
+| Inside a project | Only that project; the innermost one if nested |
+| Below the `repo` root but outside every project | All listed projects; `rootFiles` is not active |
 
-A turn runs from your prompt until the agent settles. Pure Q&A supports `/undo --conv-only`. Capture failures, missing history and detected changes outside coverage block file undo across that turn, including after restart. For a partial record, review its digest or use direct mode to explicitly select a path, project or tool-matched subset, or confirm interactively. No automatic `/tree` file sync or Git rollback crosses a partial record.
+- The project list ignores blank lines and lines starting with `#`. Parent projects do not capture verified independent nested projects twice.
+- `projects` accepts exact relative project paths in `repo` only. It can narrow but not expand the startup scope. When starting inside a project, a nonempty list must include it. Listing sibling projects does not bring them into scope.
+- An unreadable or changed manifest, invalid name or unavailable project does not silently produce a restore with incomplete scope. Check `/workspace-history status`, resolve the cause and run `/reload`.
 
-Recorded:
+### Loose files at the workspace root
 
-- Tracked files: modification, creation, deletion, permission-bit changes, renames; symlinks (their target is recorded); binary files (content is stored, `/diff` just says "binary").
-- Git state: whether HEAD moved, which commits were created this turn (and whether they may be pushed), whether the index changed, whether the stash changed, and any merge / rebase in progress.
-- `untrackedFiles`: `no` (default) compares non-ignored untracked names and metadata without reading those payloads. `agent` additionally stores explicit Pi `write` / `edit` targets using their first tool preimage. Metadata changes on excluded paths signal incomplete coverage and block undo across the gap. Metadata cannot prove byte equality. Select `normal` or `all` to restore untracked files changed by shell commands.
-- **Tool-matched** requires continuity and agreement with the requested `write` bytes or predicted `edit` result. Prediction uses only unique, exact, non-overlapping replacements in memory, preserving a UTF-8 BOM and uniform LF or CRLF. Divergent output, overlapping calls and broken continuity are **Mixed edits**. Fuzzy matches, mixed line endings, over-budget predictions and legacy `edit` records without proof are **Unknown origin**. Old history remains viewable.
-- Enable `protectUserChanges` (off by default) in Local settings and `/reload`. Direct mode and `/tree` then block mixed edits and require confirmation for unknown origins (no UI: refuse). Review additionally requires `--allow-mixed` for mixed edits. Fingerprints verify results, not authorship, and do not lock the file.
+`rootFiles` applies **only when starting at the `repo` root**. Files outside projects are excluded by default. To protect `build-all.sh` or `scripts/env.sh`, use the allowlist in the [configuration examples](#configuration-examples).
 
-Not recorded:
+- Use exact root-relative filenames, not directories, globs or paths outside the root. Entries must not overlap `.git`, `.repo`, state directories, nested Git worktrees or any project, including skipped ones. Invalid paths block initialization.
+- A file may not exist yet. Undoing a recorded creation deletes it. Removing a name from the allowlist prevents restoring it from old history.
+- These files have no Git actions. Diffs, menus and previews use workspace-relative paths without a synthetic project prefix.
 
-- Git-ignored untracked files. A staged deletion does not authorize reading a same-name replacement on disk. Ambiguous coverage stops capture. A path still tracked in the index stays tracked even if it matches an ignore pattern.
-- Untracked files under the default policy. So undo does **not** delete an untracked file the agent created, but its creation cannot be undone through this extension either.
+### Git rollback
 
-These situations leave the turn with **no record at all** — the extension prefers no record over a wrong one:
+> [!CAUTION]
+> `/undo --git` affects files, conversation and Git. Inspect the confirmation for each project. Pushed commits, branch changes and index updates can affect subsequent collaboration.
 
-- Any limit in the table below is exceeded, or a Git command times out.
-- A file that must be read cannot be read (permissions, I/O error). "Unreadable" is never treated as "did not exist".
-- Something it cannot handle shows up: an index with unmerged (conflicted) entries, hardlinks, a changed submodule, a directory or special file among the changed paths, skip-worktree / assume-unchanged / intent-to-add flags in the index, or a symlink among a path's ancestors.
-- With `untrackedFiles: "no"`, an untracked file that existed before the turn is `git add`ed during it: the extension cannot prove it was absent before, so the whole turn is dropped.
+Requires `direct`, `fileRestore: true`, effective `conversationRestore: true`, `gitActions: true` and a verified end-of-turn position. Explicit conversation permission means `treeRestore` need not be on. The turn must contain applicable Git changes. RPC needs explicit `--git` and confirmation support; print cannot confirm.
 
-A stale `REBASE_HEAD` on its own produces no record. If a turn has file changes and also carries one, files can still be undone, but Git rollback for that repository is refused.
-
-## Cost and limits
-
-The agent's **first tool call** waits for the before-snapshot to finish (the first model request does not). At the end of the turn the extension also inspects the affected files and Git indexes; even a clean repository takes time to inspect, so **one `git status` timing is not the cost of a whole turn**. To measure, run `node scripts/probe.ts <dir>`. Tool fingerprint reads and untracked names count against capture budgets. Intermediate fingerprints are compared in memory. Exceeding a limit fails capture rather than reporting an empty turn.
-
-| Setting (under `workspaceHistoryForPi`) | Default | Maximum | What it limits |
-| --- | ---: | ---: | --- |
-| `maxFileBytes` | 16 MiB | 128 MiB | Size of a single file (including old content fetched from Git objects) |
-| `maxTurnBytes` | 64 MiB | 512 MiB | Total bytes read and retained per turn (before + after combined) |
-| `maxPathsPerTurn` | 4096 | 100000 | Number of paths involved in a turn |
-| `turnTimeoutMs` | 60000 ms | 300000 ms | Combined time of the before and after observation; not the agent's working time |
-| `gitTimeoutMs` | 30000 ms | 300000 ms | Timeout of a single Git command |
-| `maxGitOutputBytes` | 16 MiB | 64 MiB | Combined stdout + stderr of a single Git command |
-| `maxConcurrency` | 8 | 16 | Parallel capture and Git commands |
-| `maxStoreBytes` | 512 MiB | 32 GiB | Total snapshot objects shared by all sessions |
-| `maxStateBytes` | 512 MiB | 32 GiB | Logical content of the whole state directory: configuration, logs, journals, rescue copies, atomic-replacement headroom |
-| `retainSessions` | 3 | — | How many session directories to keep (including the current one); a session in use is never removed |
-
-Upper bounds are clamped in `.pi/settings.json`; the editor rejects out-of-range values. `log: true` writes `logs/workspace-history.log` in the state directory (up to 1 MiB).
-
-`/diff` previews have their own limits: 1 MiB across both versions of one file, up to 256 paths in the list, and up to 256 KiB / 4000 lines of patch output; anything beyond is marked "truncated" or "more files omitted". **A shortened preview does not mean a snapshot is missing.**
-
-## Where history lives, and quotas
-
-- The state directory is under the **workspace root**, not in pi's global configuration directory. On first use, an existing `.agents/` selects `.agents/state/workspace-history-for-pi/`; otherwise the extension uses `.pi/agent/state/workspace-history-for-pi/`. An existing state directory is reused. If both exist, the extension refuses to pick one for you: initialization fails with a message, and you resolve it by hand.
-- History is stored per pi session: `sessions/<session id>/turns.jsonl` holds the records, `sessions/<session id>/git-actions-journal.jsonl` the Git action log, and file contents live in `objects/` (deduplicated by SHA-256, shared by all sessions). After `/new` the new session does not see the old session's records; `/resume` of an old session does. Closed old sessions are kept according to `retainSessions`; the rest is cleaned up at the next start. Independent navigation stores the retired redo marker's digest in the session's `redo-retired` file without modifying the conversation tree.
-- The state directory contains your uncommitted file contents: **do not share or commit it**. Directories are mode 0700, files 0600, and it carries its own `.gitignore` containing `*`; but a cleanup that removes Git-ignored files removes it too.
-- Use a writable local filesystem with Node's SQLite file locking. Publishing a restore journal requires hard links in the state directory; creating a restored file also requires them in its destination directory. If unsupported, the operation fails rather than using a clobbering rename. The extension checks paths and link structure rather than requiring particular owners or modes, tightening store permissions where possible. Do not let untrusted users write the state directory or its ancestors.
-- Quotas: history and action logs have their own limits (128 MiB for both logs combined; `turns.jsonl` 16 MiB per session, `git-actions-journal.jsonl` 4 MiB per session) and do not count toward `maxStoreBytes`. They do count toward `maxStateBytes`, except for a fixed 1 KiB accounting allowance and filesystem block / inode overhead. Failed writes may over-count until an offline `gc` reconciles usage. Physical free space is checked separately. Admitted journal progress and lease-close management writes may temporarily exceed the logical quota so they can finish safely; ordinary writes afterwards are refused.
-- Display language priority: `config.json` written by the settings page > `language` in `settings.json` > system locale > default **English**. There are three languages: Simplified Chinese (`zh`), Traditional Chinese (`zh-Hant`) and English (`en`). When the locale (`LC_ALL` / `LC_MESSAGES` / `LANG`) starts with `zh`, `zh_TW` / `zh_HK` / `zh-MO` / `zh-Hant` select Traditional Chinese and any other `zh*` Simplified Chinese; anything else selects English. Locale spellings such as `zh-TW` or `zh_HK` are normalized wherever `language` is configured. Each `Enter` on the language row of the settings page cycles Simplified → Traditional → English. The `enabled` flag written by the page likewise overrides `enabled` in `settings.json`.
-- Mode priority: `config.json` written by the settings page > `mode` in `settings.json` > the default `readonly`. The page shows where each value comes from; `default` in the mode menu removes the flag written by the page.
-
-## A restore is not all-or-nothing
-
-The extension runs the full check first, then replaces files one at a time and records progress after each. So:
-
-- If the disk fills while writing the third file, the first two may already be restored; in `review` mode the compensation itself can fail too.
-- Locks coordinate cooperating pi processes, not your editor's save. If you cannot risk overwriting a concurrent save, stick to `/diff`, or restore in a separate worktree.
-- The optional "isolated worktree backend" is still a design document; see `docs/worktree-backend.md`.
-- The initial restore journal is staged and verified before publication and cannot replace another transaction. Interrupted file creation only cleans up temporary links proven to belong to that operation. Preserve the evidence for manual inspection if an older journal is corrupt, a name or identity changed, or extra links exist.
-
-| File you see | What it is | What to do |
+| Action | Possible command | Key conditions and result |
 | --- | --- | --- |
-| `sessions/<session id>/restore-journal.json` | File-restore progress. v2 can only continue forward; v3 has an `apply` (still changing) and a `compensating` (changing back) phase. | Inspect the worktree, then run `/workspace-history recover` **in the original session**; it finishes the interrupted step: the `apply` phase keeps changing, the `compensating` phase keeps changing back. While another session has an unfinished restore, new restores in the same workspace are refused. Any explicitly completed recovery clears the redo entries instead of guessing the original undo / redo intent. `recover` is unavailable in readonly mode. |
-| `git-intent.json` (at the state directory root) | A Git rollback may be partial. While it exists it blocks all file and Git writes, `recover`, session cleanup, and even extension initialization. | Keep it and manually check refs, the index and files. `recover` neither clears nor replays it. |
+| Return to the previous branch | `git checkout --no-overwrite-ignore --no-guess --no-recurse-submodules <branch> --` | The old branch must still point to the recorded commit. A previously detached HEAD returns to the old commit detached |
+| Undo same-branch commits | `git reset --soft <pre-turn-commit>` | No merge commits in the range. Move HEAD first, then handle files and index as planned. Possibly pushed commits or detached HEAD require extra confirmation |
+| Restore the index | `git update-index -z --index-info` | The index changed and either HEAD moved or no files changed. Build and verify in a private `index.lock` before replacement |
 
-**Upgrading:** Close old sessions and back up the state directory first. This version uses a session lease (`lease.json` + `lease.lock`) to mark which sessions still use the history; do not let an older version without this protection write to the same state directory at the same time. Old records without a verified link to their turn are for `/diff` only, not undo or redo, even in files-only mode. Do not downgrade to a version that cannot validate `pendingLink` while a restore is pending. Offline GC can reclaim verified unpublished journal stages. Temporary worktree files without a valid proof are not automatically deleted.
+Checkout and commit rollback require a clean worktree and index, including no untracked files. Conditions are rechecked around confirmation. Rollback disables Git hooks and never forces a checkout or runs `stash`, `clean` or `reset --hard`. Git commands shown after ordinary undo are suggestions only.
 
-**Offline maintenance:** Close all pi sessions, then run `node scripts/maintenance.ts` from the extension checkout with one of the arguments below. `ROOT` is the workspace's absolute path; the state directory must already exist. Do not delete journals or leases just to clear an error.
+**Example: keep the new branch.** Start at A on `main`. The agent creates `feature/x`, edits files and commits B. If a normal checkout can fully restore the one affected repository:
+
+- `/undo --with-conversation` stays on `feature/x` at B. The worktree may show uncommitted changes.
+- After confirmation, `/undo --git` can return to A on `main`, keeping `feature/x` and B. Switching branches clears redo to avoid replaying B's files onto `main`.
+- Checkout is refused if `main` advanced, `feature/x` moved away from B or conditions changed after confirmation. If navigation succeeded but Git failed, follow [recovery and troubleshooting](#10-recovery-and-troubleshooting).
+
+## 8. Capture and safeguards
+
+The extension records edits, additions, deletions, renames and permission changes for tracked files in scope. It stores symlink targets and binary content, but `/diff` does not show a text patch for binary files. It also observes HEAD, commits, the index, stash and merge or rebase state. **Observing a Git change does not mean it can be rolled back.**
+
+### Untracked-file policy
+
+`untrackedFiles` controls whether the extension saves **non-ignored** untracked file contents in a Git worktree, independently of `mode`.
+
+| Value | Content saved | Change detection |
+| --- | --- | --- |
+| `no` (default) | No untracked content | Compare exact paths and metadata; creation of an untracked file cannot be undone |
+| `agent` | Also save targets explicitly touched by Pi `write` / `edit` | Use the state before the first tool call; compare only paths and metadata for other untracked files |
+| `normal` | Include visible untracked files, even those changed by shell commands | Start with Git's `normal` listing; request `all` if Git collapses untracked directories |
+| `all` | Also include visible untracked files | Ask Git to enumerate individual files directly, without first requesting collapsed directories |
+
+Both `normal` and `all` can read many files. With `no` or `agent`, observed changes to excluded paths or metadata flag a coverage gap. Identical metadata cannot prove identical content.
+
+Ignored untracked content is excluded. A staged deletion does not authorize reading an ignored replacement at the same path. Files still tracked in the index remain tracked even if their names match ignore rules.
+
+### Edit origin and user changes
+
+`protectUserChanges` is off by default. Enabling it adds checks for the origin of changes **during the turn**:
+
+| Origin | Evidence | With protection enabled |
+| --- | --- | --- |
+| Tool-matched | Continuous fingerprints; actual bytes match the `write` input or expected `edit` result | Eligible for `--safe-only`, subject to normal checks |
+| Mixed | Unexpected result, overlapping calls or discontinuous fingerprints | Blocked in `direct` and tree sync; extra approval in `review` |
+| Unknown | No reliable expected result or insufficient evidence | `direct` and tree sync need interactive confirmation or refuse. In `review`, inspect and approve the plan |
+
+The in-memory `edit` check supports unique, exact, non-overlapping replacements, UTF-8 BOM and consistent LF or CRLF. Fuzzy matches, mixed line endings, exceeded proof budgets and old `edit` evidence without result verification are treated as unknown. **A tool match does not prove authorship.**
+
+To overwrite mixed edits intentionally, inspect `/diff --undo` or `/diff --redo` and the corresponding preview in `review`, then add `--allow-mixed` to the apply command, e.g. `/undo --files-only --apply=<digest> --allow-mixed`. It cannot be used in `direct`, during preview or with `--safe-only`.
+
+Regardless of this switch, conflicts in content, file type or permissions **after the turn** block normal restores. `--allow-mixed` does not bypass that check.
+
+### Capture failures and coverage gaps
+
+- **No changes:** files-only undo can skip a turn verified to have no file changes.
+- **Partial record:** some changes were not covered. In `review`, inspect and approve the recorded files. In `direct`, explicitly select a path, project or tool-matched subset, or confirm interactively. Tree sync and Git rollback cannot cross that turn.
+- **Failed capture or missing history:** when a complete snapshot cannot be trusted, the extension records a failure or gap marker where possible to block file undo across that boundary. Restarting does not remove a saved gap.
+
+Typical causes include exhausted capture budgets, Git timeouts, read errors, hard links, special files, symlinked parent directories, changed submodules, index conflicts and special index flags (`skip-worktree`, `assume-unchanged`, `intent-to-add`). A read failure never means a file was absent.
+
+For example, under `no`, an untracked file that existed before the turn and was later staged with `git add` cannot be treated as newly created. A leftover `REBASE_HEAD` alone does not create a change record. If files changed too, they can be restored but Git rollback for that repository is blocked.
+
+## 9. Storage and performance
+
+### State directory and session isolation
+
+History lives under the **workspace root**, not Pi's global configuration directory. On first use, an existing `.agents/` selects `.agents/state/workspace-history-for-pi/`; otherwise the usual path is `.pi/agent/state/workspace-history-for-pi/`. An existing store is reused. If both exist, the extension refuses to choose automatically.
+
+```text
+workspace-history-for-pi/
+├── config.json
+├── objects/
+├── logs/
+└── sessions/<session-id>/
+    ├── turns.jsonl
+    ├── git-actions-journal.jsonl
+    └── restore-journal.json
+```
+
+These are the main paths. Logs, configuration and journals appear as needed. `turns.jsonl` records turns, `git-actions-journal.jsonl` records Git actions, and `objects/` deduplicates content across sessions by SHA-256. When independent navigation invalidates redo, `redo-retired` stores the retired marker's digest without editing the conversation tree.
+
+`/new` starts a separate session. Use `/resume` to access retained history in an older session. Startup cleanup follows `retainSessions` and skips directories still in use.
+
+> [!WARNING]
+> The state directory may contain uncommitted source and sensitive content. Do not share it, commit it or let untrusted users write to it or its ancestors. Its `.gitignore` ignores everything inside, so cleaning ignored files can also delete history.
+
+- **Permissions:** the extension creates private directories with mode 0700 and files with mode 0600. It tightens permissions where possible. Ownership and mode bits alone do not establish path safety.
+- **Filesystem:** the store requires SQLite locking and hard links for journal publication. Creating a restored file also requires hard links at the destination. Unsupported operations fail rather than falling back to an overwriting rename.
+
+### Quotas
+
+- `maxStoreBytes` limits snapshot objects only. Turn and Git action logs have an independent combined limit of 128 MiB, with per-session limits of 16 MiB for turns and 4 MiB for Git actions.
+- `maxStateBytes` covers the state directory, including objects, logs, configuration and rescue copies. Logical usage is not physical disk usage. Allow space for blocks, inodes, accounting and atomic replacements.
+- Management writes such as journal progress and lease closure can temporarily exceed logical quota to finish safely. Subsequent ordinary writes are refused. Failed writes may overstate usage until offline `gc` reconciles it.
+
+### Capture and preview costs
+
+The first tool call waits for the initial snapshot; the first model request does not. The end of a turn also checks affected paths and the index, even on a clean repository. Tool fingerprint reads and untracked paths count against budgets. Intermediate fingerprints are compared only in memory.
+
+`maxConcurrency` controls parallelism, not the total project count. `retainSessions` controls retention, not the capture budget. See [configuration](#6-configuration) for limits.
+
+`/diff` has separate display limits: 1 MiB across both versions of a file, up to 256 paths and up to 256 KiB or 4000 patch lines. A truncated preview or omitted paths do not imply missing snapshots.
+
+## 10. Recovery and troubleshooting
+
+Restores check the full plan, then write files one at a time and record progress. Some files may already have changed when the disk fills or a process stops.
+
+Locks coordinate cooperating Pi processes, not editor saves. If concurrent writes are unacceptable, inspect diffs only or use an independently isolated environment. Linked Git worktrees still share repository metadata. An automatic backend remains a [design proposal](docs/worktree-backend.md).
+
+### Identify the journal first
+
+1. Stop other writers. Preserve evidence and inspect files, branches, commits and index. Do not simply delete journals or lease files.
+2. If `git-intent.json` exists at the state root, a Git operation may be incomplete. It can block initialization, writes, recovery and cleanup. Inspect manually; `recover` neither clears nor replays a Git intent.
+3. For `sessions/<session-id>/restore-journal.json`, inspect the transaction and run `/workspace-history recover` in the original session. An unfinished restore in another session blocks new restores.
+
+| File transaction | After a failure or interruption |
+| --- | --- |
+| Journal v2 (direct) | Resume forward from recorded progress; no automatic rollback |
+| Journal v3 (review), `apply` | Resume applying after a process interruption. A caught write failure attempts to switch to compensation |
+| Journal v3 (review), `compensating` | Restore pre-write contents in reverse order. Only verified states are handled; an external edit stops compensation and leaves the journal |
+
+The initial journal is staged, synced and verified before publication without overwriting an existing transaction. Interrupted file creation only cleans up temporary links proven to belong to that transaction. Preserve evidence for manual inspection if a journal is corrupt, names or identities differ, or extra hard links exist.
+
+### Upgrades and offline maintenance
+
+Before upgrading, close old sessions and back up the state directory. Never share a writable store with an old version lacking session leases (`lease.json`, `lease.lock`). Do not downgrade to a version that cannot validate `pendingLink` while a transaction is pending. Old history without verified turn anchors is for diffs only.
+
+Close every Pi session using the workspace. From the extension checkout run `node scripts/maintenance.ts` followed by the arguments below. `ROOT` is the absolute workspace path. The state directory must already exist.
 
 | Arguments | Purpose |
 | --- | --- |
@@ -267,28 +554,42 @@ The extension runs the full check first, then replaces files one at a time and r
 | `release-crashed-lease ROOT SESSION_ID` | After confirming the old process exited, mark its leftover lease closed; it cannot steal a lock held by a live process. |
 | `resume-prune ROOT` | Finish an interrupted session cleanup. |
 
-## Try it without installing
+Offline `gc` can reconcile usage and reclaim verified unpublished journal stages. It does not sweep worktree temporary files lacking valid transaction evidence.
 
-Requires Git and Node ≥ 22.19. The real-host verification uses pi 1.8.0; that is not a test result for other pi versions. Use a disposable repository and a temporary pi configuration so nothing touches your daily setup:
+## 11. FAQ
 
-```sh
-cd /path/to/disposable-workspace
-trial_agent_dir=$(mktemp -d)
-PI_CODING_AGENT_DIR="$trial_agent_dir" pi --no-extensions -e /absolute/path/to/workspace-history-for-pi/extensions/index.ts
-```
+| Question | What to check first |
+| --- | --- |
+| Why does `/undo` report read-only mode? | Check the effective mode with `/workspace-history status`. Local settings override the project file. |
+| Why is the conversation still there after undo? | Files-only undo leaves it in place. To move both next time, use `/undo --with-conversation` in `direct`. |
+| Why do `/diff` and `/diff --undo` show different turns? | The first follows conversation history; the second skips undone files. See the [port example](#diff). |
+| Why did files not follow `/tree`? | Check `direct`, `fileRestore`, `treeRestore` and history coverage. Enabling `conversationRestore` alone is not enough. |
+| Why is `/redo` unavailable? | A new prompt or independent navigation invalidates redo. If a file conflicts, preserve the external edit rather than forcing a write. |
+| Why did undo leave a new file behind? | The default `no` does not retain untracked content. Choose a [capture policy](#untracked-file-policy) for future turns; it cannot fill in old snapshots. |
+| Why is a change marked mixed? | The tool result differed from the expected bytes or fingerprints were discontinuous. Inspect the diff; `/undo --files-only --safe-only` excludes the entire affected file. |
+| Why does Git show changes after undo? | Ordinary undo moves neither HEAD nor the index. Check the branch, commits and worktree before considering any reset. |
+| Why is only one Android project visible? | Check the startup directory and `projects`. Start at the `repo` root for multiple projects. |
+| Why do I see `/undo:1` and `/undo:2`? | Pi suffixes every duplicate when extensions or prompt templates share a command name. Check the startup warning for this extension's name or disable the conflict. |
+| Can I also use `pi-undo-redo`? | Not recommended. Known conflicts block conversation undo and tree sync. No detected conflict does not rule out other writers. |
+| Interrupted restore or low disk space? | [Inspect the journal](#10-recovery-and-troubleshooting) first. To reclaim unreferenced objects, close all relevant sessions before offline `gc`. |
 
-Trust only the project you intend to try. After reviewing and testing it, install it from a checkout with `pi install /absolute/path/to/workspace-history-for-pi`, or from GitHub with `pi install git:github.com/Tanze520/workspace-history-for-pi`.
+## 12. Development and testing
 
-## Development and verification
-
-From the extension checkout:
+Run these commands in the extension checkout using a POSIX shell. Some tests assert Chinese UI messages, so use the release script's locale for standalone test runs:
 
 ```sh
 npm install
-npm test
 npm run typecheck
-PI_TEST_HOST_ROOT=/path/to/pi-coding-agent npm run verify:release
-node scripts/probe.ts /path/to/workspace
+LC_ALL=zh_CN.UTF-8 npm test
+npm run verify:release
 ```
 
-`npm test` and `verify:release` look for an installed pi 1.8 package automatically (through the peer dependency, or the `pi` on `PATH`); set `PI_TEST_HOST_ROOT` when it cannot be found. `verify:release` is the POSIX release gate: with the real pi 1.8 SDK it checks conversation positions and file contents, rendering at real terminal widths, exclusion between two processes, and recovery from injected disk errors in temporary directories. Type-check failures, any skipped test, or a missing critical check all fail the gate. Do not rehearse failure recovery in your daily repository.
+Real-host tests require Pi SDK 1.8.x. They use `PI_TEST_HOST_ROOT` first, otherwise the peer dependency or `pi` on `PATH`. If discovery finds the wrong version, specify the directory containing the SDK's `package.json`:
+
+```sh
+PI_TEST_HOST_ROOT=/path/to/pi-coding-agent npm run verify:release
+```
+
+`verify:release` runs the type checker and tests with a temporary home, isolated Pi configuration and `LC_ALL=zh_CN.UTF-8`. Required checks cover real SDK navigation and file contents, terminal rendering, cross-process exclusion and recovery from disk errors. An empty suite, skipped tests, missing required cases or failed checks fail the release.
+
+For performance diagnostics run `node scripts/probe.ts /path/to/workspace`. It measures scope discovery, one parallel status pass and samples up to five projects, not a complete turn capture. Use disposable repositories for recovery drills.

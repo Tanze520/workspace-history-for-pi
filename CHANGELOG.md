@@ -1,38 +1,79 @@
 # Changelog
 
+**English** | [中文](CHANGELOG.zh.md) · [User guide](README.md) · [Migration notes](#migration-notes)
+
 ## Unreleased
+
+`package.json` still declares `0.2.0`. The changes below describe the development branch since the [0.2.0 baseline](#020), not a newly numbered release. No next version or release date has been assigned.
+
+### Breaking changes
+
+- Scripts and key bindings that call `/workspace-history undo`, `/workspace-history redo` or `/workspace-history diff` must switch to the standalone commands. Check for command name collisions after upgrading.
+- The settings page replaces the old recording and language commands. Non-interactive clients cannot use the old commands to change settings.
 
 ### Added
 
-- Traditional Chinese (`zh-Hant`) is a third UI language. The settings page cycles 简体中文 → 繁體中文 → English; `zh_TW`, `zh_HK`, `zh-MO` and `zh-Hant` locales select it automatically, and locale spellings such as `zh-TW` or `zh_HK` are accepted wherever `language` is configured.
-- `/workspace-history settings` now edits all options with local overrides, reset, validation and confirmation. Advanced changes take effect after `/reload`.
-- File-only undo state persists independently of redo. New file journals finalize history before clearing; failed captures block unsafe fallback, and conversation-only turns have a private boundary.
-- Added independent file and conversation restore controls, optional tool-path confirmation, `untrackedFiles: "agent"`, repo project selection, per-file/project undo, `/diff --undo|--redo` and permission diffs.
-- Detect excluded untracked path additions, deletions and renames even inside existing directories. Partial records now block silent cross-turn undo.
-- Check per-call file fingerprints. Show tool-matched, mixed and unknown origins in diffs and previews. Add `--safe-only` for selective undo and require `--allow-mixed` for review of protected mixed edits.
-- Fixed checkout target verification, incompatible redo arguments and duplicate capture of manifest-listed nested projects.
-
-### Fixed
-
-- Validate exact Pi edit results before marking them tool-matched. Treat unverifiable edits, including legacy edit matches, as unknown.
-- Authorize worktree payloads against Git visibility, including replacements after staged deletion. Compare excluded paths by metadata to detect additional coverage gaps.
-- Confirm direct mode even when inherited. Synchronize recording revocation across sessions and retain file application state across tree navigation.
-- Publish the initial restore journal without overwriting existing transactions and recover verified temporary links left by interrupted file creation.
-
-### Removed
-
-- `/workspace-history on`, `/workspace-history off`, `/workspace-history lang` and `/workspace-history language` are replaced by `/workspace-history settings`; typing them now prints the usage. In print mode, edit `<state directory>/config.json` (`enabled`, `language`, `mode`) or `.pi/settings.json` by hand.
-- `/workspace-history undo`, `/workspace-history redo` and `/workspace-history diff` are gone; the commands are `/undo`, `/redo` and `/diff`, and `/workspace-history` keeps `settings | status | recover`. The `shortCommands` setting is gone with them: the three commands are always registered.
+- `/workspace-history settings` edits all 23 settings with local overrides, validation and confirmation. Recording, mode and language take effect immediately; advanced settings require `/reload`.
+- Traditional Chinese (`zh-Hant`) joins Simplified Chinese (`zh`) and English (`en`). The settings page cycles through those languages in the order Simplified → Traditional → English.
+- `fileRestore`, `conversationRestore` and `undoDefault` separate file permission, conversation navigation and the default action of `/undo`. Pure Q&A can be undone as conversation only.
+- `projects` narrows the Android `repo` scope. `/undo --files-only` accepts `--path` or `--project` for one turn. Redo replays only the selected subset.
+- `untrackedFiles: "agent"` also captures eligible untracked targets of Pi `write` and `edit`. Other untracked content is not implicitly saved under this policy.
+- `/diff --undo` and `/diff --redo` show the next file changes in the actual direction. Diffs include permission changes. Diffs and previews label file origins as tool-matched, mixed or unknown.
+- `--safe-only` selects tool-matched files. With `protectUserChanges` enabled, direct restores block mixed edits and ask about unknown origins. Reviewed writes need `--allow-mixed` to overwrite mixed edits.
 
 ### Changed
 
-- Owner and permission bits are no longer checked anywhere: not for the state directory's ancestors (refusing group- or world-writable parents, which umask 0002 produces for every project directory, made the extension unusable on ordinary developer machines), not for the state directory or its files, and not for lock files. Any user can use it in any permission configuration; only structural problems are still refused (symlinks, non-directories, non-regular files, hard links). New directories and files are still created 0700 / 0600; an existing state tree is used with its own modes.
-- Root loose files (`rootFiles`) are shown everywhere by their path relative to the workspace root (`envsetup.sh`), like `/diff` always did; the undo menu, dry-run and patch title no longer add a `[root]` prefix.
-- The default language is English when nothing is configured (it used to be Chinese); `zh` keeps meaning Simplified Chinese.
-- When another extension or prompt template registers the same command name, pi suffixes every duplicate (`/undo:1`, `/undo:2`) and plain `/undo` stops working for everyone; at startup this extension reports the name it ended up with. The only way to avoid that is to remove or disable the other extension with the same command.
-- Modes are renamed: `observer` → `readonly`, `restore` → `review`, `legacy` → `direct`. The old names remain accepted as aliases in `settings.json` and `config.json`, and are stored under the new names. Status and `/workspace-history status` show the Chinese or English gloss next to the name.
+- The canonical modes are `readonly`, `review` and `direct`. The default remains read-only. Status shows the effective mode and its localized label.
+- Without an explicit language setting, this extension checks `LC_ALL`, `LC_MESSAGES`, then `LANG`. Chinese locales with Hant, TW, HK or MO select Traditional Chinese; other Chinese locales select Simplified Chinese. English is the fallback.
+- The store no longer requires a particular owner or permission mask for admission. Structural checks and OS access restrictions still apply. Private directories and files are created with modes `0700` and `0600`; existing store permissions may be tightened where permitted.
+- Root loose files use workspace-relative names without a `[root]` prefix in menus, previews and patch titles.
+- File-only undo state is tracked separately from redo eligibility. File-only operations record their history before clearing the journal. A failed or incomplete capture can block undo across the affected turn.
+
+### Fixed
+
+- Check the expected result of each supported Pi `edit` before classifying it as tool-matched. Unverifiable results, including older edit matches without this evidence, are unknown.
+- Do not save ignored or otherwise excluded replacements at paths reported as staged deletions.
+- Detect changes to excluded untracked files at the same path using metadata, as well as additions, removals and renames inside existing directories. Flag gaps rather than undoing an earlier turn by mistake.
+- Require confirmation when clearing a mode override would activate `direct`, and recheck the inherited mode before saving.
+- Preserve which files have been undone across independent `/tree` navigation and session reloads without reviving stale redo entries.
+- Recheck recording permission across sessions. Switching off and back on in settings invalidates in-flight captures, including those in another process.
+- Recover verified temporary links left by interrupted file creation. Unrelated hard links and changed file identities still block recovery.
+- Stage, sync and verify the first restore journal before publishing without overwriting an existing transaction. A short write no longer publishes a truncated journal.
+- Verify Git checkout targets before rollback.
+- Reject incompatible redo arguments instead of replaying a different operation.
+- Avoid capturing a manifest-listed nested Git project twice through its parent.
+
+### Removed
+
+- The `shortCommands` setting and the long forms of undo, redo and diff. The extension always registers `/undo`, `/redo` and `/diff`.
+- The `on`, `off`, `lang` and `language` subcommands. `/workspace-history` now accepts `settings`, `status` and `recover`.
+
+### Migration notes
+
+1. **Before switching versions**, inspect pending restores in the original session. Back up the workspace and state directory and close old sessions. Do not run writers with incompatible lease support together or downgrade while a journal contains `pendingLink`.
+2. **Update shortcuts and configuration** using the table below. Local overrides take precedence over project settings. Select `default` to clear a mode override.
+3. **Verify the effective settings** with `/workspace-history status`. Check scope and permissions before using `/diff --undo` and `/undo --files-only --dry-run` on an eligible turn.
+
+| Previous setting or command | Current equivalent |
+| --- | --- |
+| `observer` / `restore` / `legacy` | `readonly` / `review` / `direct` respectively. Old names still parse in `settings.json` and `config.json`. |
+| `shortCommands` | Remove it. If names collide, Pi suffixes all duplicates; use the startup warning to identify this extension's commands. |
+| `/workspace-history undo`, `/workspace-history redo`, `/workspace-history diff` | `/undo`, `/redo`, `/diff` respectively. |
+| `/workspace-history on`, `/workspace-history off` | `/workspace-history settings` → recording. Use the page for a cross-session change, not a manual off/on edit. |
+| `/workspace-history lang`, `/workspace-history language` | `/workspace-history settings` → language. For print-only use, set project defaults before starting Pi. |
+
+- **New defaults:** `fileRestore: true`, `undoDefault: "ask"`, `protectUserChanges: false` and `projects: []`. `conversationRestore` inherits `treeRestore` when omitted; set it explicitly to control conversation undo independently. `treeRestore` and `gitActions` default to off. `untrackedFiles` still defaults to `"no"`.
+- **History:** old turns without verified anchors are available for diffs only. Existing v2 journals continue forward; v3 resumes the recorded apply or compensation phase. See [recovery and troubleshooting](README.md#10-recovery-and-troubleshooting).
+
+### Documentation
+
+- Reorganized both READMEs around installation, a first undo/redo, [command examples](README.md#5-commands), [all 23 settings](README.md#6-configuration) and recovery.
+- Added a Chinese changelog and expanded the bilingual [isolated-worktree proposal](docs/worktree-backend.md). It does not enable a runtime backend.
 
 ## 0.2.0
+
+> [!NOTE]
+> Historical behavior recorded in `88531a7`. The names and configuration below describe that baseline, not the current checkout. Use the [migration notes](#migration-notes) above before copying examples.
 
 ### Breaking safety defaults
 
