@@ -3,7 +3,7 @@ import { appliedTurns } from "./restore.ts";
 import { changeOrigin, turnHasChanges, type FileChange, type RedoItem, type TurnRecord, type UndoMode } from "./types.ts";
 
 export const COVERAGE = "wsfp:coverage";
-/** No file blobs for a conversation-only turn. Failed observations are undo barriers, not empty changes. */
+/** Empty and incomplete turns without file records get session markers. Only empty turns may be skipped. */
 export interface Observation {
   id: string;
   seq: number;
@@ -32,7 +32,7 @@ export function pathsOf(turn: TurnRecord): string[] {
   return turn.projects.flatMap((p) => p.files.map((f) => fileName(p.project, f.path)));
 }
 
-/** Only files-only undo leaves the originating turn on the current conversation branch. */
+/** File-only undo leaves the turn on the conversation branch, so remember which paths no longer apply. */
 export type Undone = Map<string, Set<string>>;
 interface History {
   turns: TurnRecord[];
@@ -44,7 +44,7 @@ interface History {
 const modes: UndoMode[] = ["files", "conv", "files+conv", "files+conv+git"];
 const strings = (a: unknown): a is string[] => Array.isArray(a) && a.every((v) => typeof v === "string");
 
-/** Old sessions used an array. A v2 marker additionally remembers undone paths even when redo expires. */
+/** Read legacy redo arrays as well as v2 markers, which track undone paths separately from redo eligibility. */
 export function loadHistory(data: unknown, turns: TurnRecord[]): Pick<History, "undone" | "redo"> {
   const undone: Undone = new Map();
   const saved = data as { version?: unknown; redo?: unknown; undone?: unknown } | undefined;

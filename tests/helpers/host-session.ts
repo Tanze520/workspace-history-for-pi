@@ -53,7 +53,7 @@ export async function runGate(manifest: string): Promise<void> {
   const from = pathToFileURL(manifest).href;
   const sdk: typeof import("@earendil-works/pi-coding-agent") = await import(import.meta.resolve("@earendil-works/pi-coding-agent", from));
   const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import(import.meta.resolve("@earendil-works/pi-ai", from));
-  // pi-ai README: “Faux Provider for Tests”. Only the model stream is scripted; Pi executes its own write tool.
+  // The faux provider scripts only the model stream. Pi runs its real write tool.
   const faux = fauxProvider({ provider: "wsfp-offline", api: "wsfp-scripted", tokenSize: { min: 64, max: 64 } });
   const modelRuntime = await sdk.ModelRuntime.create({ authPath: path.join(agentDir, "auth.json"), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
   modelRuntime.registerNativeProvider(faux.provider);

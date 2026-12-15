@@ -81,7 +81,7 @@ export async function checkRootFile(scope: Scope, name: string): Promise<string>
   return abs;
 }
 
-/** names must come from trusted project settings. Invalid configuration fails atomically with a reason. */
+/** Validate the complete loose-file allowlist before enabling it. Only repo-root sessions use it. */
 export async function configureRootFiles(scope: Scope, cwd: string, names: string[]): Promise<void> {
   delete scope.rootFiles; // scope.projects contains Git worktrees only, never the repo root allowlist
   if (!names.length || scope.kind !== "repo" || await fs.realpath(cwd) !== scope.workspaceRoot) return;

@@ -4,7 +4,7 @@ import { nowIso } from "./util.ts";
 
 let logFile: string | null = null;
 
-/** settings.log 为 true 时才写日志；否则完全 no-op */
+/** Disable logging unless both a state directory and an explicit opt-in are present. */
 export function configureLog(stateDir: string | undefined, enabled: boolean): void {
   logFile = enabled && stateDir ? path.join(stateDir, "logs", "workspace-history.log") : null;
 }
@@ -25,7 +25,7 @@ export async function log(message: string): Promise<void> {
       if (st.isFile() && st.nlink === 1 && st.size + line.length <= 1024 * 1024) await h.writeFile(line);
     } finally { await h.close(); }
   } catch {
-    // 日志失败不影响主流程
+    // Logging is best effort; a failed write must not interrupt capture or restore.
   }
 }
 

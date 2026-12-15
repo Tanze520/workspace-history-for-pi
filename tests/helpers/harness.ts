@@ -20,19 +20,19 @@ export interface HarnessEntry {
 
 export interface HarnessOptions {
   cwd: string;
-  /** TUI 宿主；false 模拟 print 模式 */
+  /** Host mode. Defaults to "tui" when hasUI is true and "print" otherwise. */
   mode?: string;
   hasUI?: boolean;
-  /** ctx.ui.select 依次返回的选项；用完返回 undefined（取消） */
+  /** Replies to ui.select in order. An empty queue simulates cancellation. */
   choices?: string[];
-  /** ctx.ui.confirm 依次返回的值；默认 true */
+  /** Replies to ui.confirm in order. An empty queue accepts the prompt. */
   confirms?: boolean[];
   sessionId?: string;
-  /** Explicit operator policy for tests exercising combined restores. */
+  /** Override workspace settings for this harness instance. */
   settings?: Partial<typeof DEFAULT_SETTINGS>;
   otherCommands?: string[];
   trusted?: boolean;
-  /** false uses the production configuration path without legacy test overrides. */
+  /** Set to false to omit the harness defaults for mode and untracked files. */
   useCompatibilityDefaults?: boolean;
 }
 
@@ -59,7 +59,7 @@ export class Harness {
   readonly opts: HarnessOptions;
 
   constructor(opts: HarnessOptions) {
-    setLang("zh"); // 测试默认中文；i18n 用例自行切换
+    setLang("zh"); // Start in Simplified Chinese for deterministic assertions.
     this.opts = opts;
     this.choices = [...(opts.choices ?? [])];
     this.confirms = [...(opts.confirms ?? [])];
@@ -133,7 +133,7 @@ export class Harness {
         custom: async () => undefined,
       },
     } as unknown as PiCtx;
-    // Most existing cases are explicit compatibility tests; safe-mode tests override these policies.
+    // Legacy tests assume direct writes and all untracked files unless explicitly overridden.
     const policies = opts.useCompatibilityDefaults === false
       ? opts.settings
       : { mode: "direct" as const, untrackedFiles: "all" as const, ...opts.settings };
@@ -182,7 +182,7 @@ export class Harness {
     return out;
   }
 
-  /** pi 1.8 dispatches before_agent_start BEFORE appending the trigger. */
+  /** Pi dispatches before_agent_start before appending the triggering message. */
   async runTurn(text: string, mutate?: () => Promise<void>): Promise<void> {
     await this.fire("before_agent_start", { type: "before_agent_start", messageType: "user", prompt: text, images: [] });
     this.addUser(text);

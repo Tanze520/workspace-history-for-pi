@@ -8,7 +8,7 @@ import { safeJoin, sha256 } from "./util.ts";
 import { GitRunner } from "./git.ts";
 import { checkProject, checkRootFile, checkScope, manifestProjects } from "./workspace.ts";
 
-const scopeGit = new GitRunner(); // read-only topLevel check; an old Project object is not authority to write a former worktree
+const scopeGit = new GitRunner(); // Recheck worktree roots rather than trusting saved paths.
 
 export function branchIds(entries: Array<{ id: string }>): Set<string> {
   return new Set(entries.map((e) => e.id));
@@ -225,8 +225,10 @@ async function verifyBlobs(store: Store, ops: Op[]): Promise<void> {
   }
 }
 
-/** Validate the complete chain (including the done prefix), then compare one frontier per physical path.
- * Only op[done] could have landed before a crash without its progress record landing. */
+/**
+ * Validate the entire operation chain, then compare each path with its expected state at the journal offset.
+ * Only ops[done] may have been written without a corresponding progress update.
+ */
 async function inspect(ops: Op[], scope: Scope, done: number, policy: "strict" | "checkout" | "recovery"): Promise<Conflict[]> {
   const paths = new Map<string, { op: Op; last: State; frontier: State; first: number }>();
   const conflicts: Conflict[] = [];
@@ -279,7 +281,7 @@ async function preflight(ops: Op[], scope: Scope, store: Store, done: number, po
   await verifyBlobs(store, original);
 }
 
-/** For compound operations: verify all destinations AND required blobs before the first Git write. */
+/** Check every destination and required blob before starting a compound restore. */
 export async function preflightSteps(steps: PlanStep[], scope: Scope, store: Store): Promise<void> {
   if (await store.readJournal()) throw new Error(t("recover.pending"));
   await preflight(stepOps(steps), scope, store, 0, "strict");
@@ -436,8 +438,8 @@ async function execute(store: Store, scope: Scope, j: RestoreJournal, ops: Op[],
     }
     throw error;
   }
-  // A bookkeeping failure leaves a completed, verifiable frontier for /recover. Never
-  // compensate after publishing the new file state to the session.
+  // If session bookkeeping fails, leave the completed journal for /workspace-history recover.
+  // Do not compensate after the session may have recorded the new file state.
   if (j.fileTurn) await commit?.(j);
   await store.clearJournal(j.txId);
   if (await store.readJournal()) throw new Error(t("recover.pending"));

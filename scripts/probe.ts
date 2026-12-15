@@ -1,6 +1,6 @@
 /**
- * 只读探测：对给定目录打印作用域、存储目录路径、git 查询耗时。不写任何文件。
- * 用法：node scripts/probe.ts [目录...]
+ * Estimate the state location and time read-only Git queries without opening a history store.
+ * Usage: node scripts/probe.ts <directory> [directory ...]
  */
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -23,11 +23,11 @@ async function probe(cwd: string): Promise<void> {
   console.log(`解析耗时：${Date.now() - t0}ms`);
   if (scope.kind === "none") return;
 
-  // 每轮开始/结束各一次 status 的耗时（并行）
+  // Time one status pass across the scope, not a full before/after capture.
   const t1 = Date.now();
   const statuses = await Promise.all(scope.projects.map((p) => git.statusPorcelain(p.root)));
   console.log(`${scope.projects.length} 个项目并行 status：${Date.now() - t1}ms；脏路径数：${statuses.reduce((n, s) => n + s.length, 0)}`);
-  // 单项目逐个耗时（前 5 个）
+  // Sample up to five projects sequentially. The index timing also includes the HEAD lookup.
   for (const p of scope.projects.slice(0, 5)) {
     const t = Date.now();
     const st = await git.statusPorcelain(p.root);

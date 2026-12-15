@@ -1,6 +1,6 @@
 /**
- * 只读 git 封装。本模块绝不执行会修改仓库的命令。
- * 写命令（reset --soft / checkout -f / update-index --index-info）只存在于 git-actions.ts。
+ * Shared Git runner and read-only repository queries. The runner accepts arbitrary Git arguments;
+ * only git-actions.ts requests repository writes, and checkout is never forced.
  */
 import { spawn } from "node:child_process";
 import { exactText as decode } from "./capture-io.ts";
@@ -152,7 +152,7 @@ export class GitRunner {
           if (code === null) { reject(new GitError(args, 1, `terminated by ${sig}`)); return; }
           if (inputError && code === 0 && opts.input?.length) { reject(new GitError(args, 1, inputError.message)); return; }
           const err = Buffer.concat(stderr);
-          // Some read failures (e.g. an unreadable untracked directory) are warnings with exit 0.
+          // Capture rejects even successful commands with warnings, such as unreadable directories.
           if (signal && code === 0 && err.length) { reject(new GitError(args, code, err.toString("utf8"))); return; }
           resolve({ code, stdout: Buffer.concat(stdout), stderr: err });
         });
@@ -167,7 +167,7 @@ export class GitRunner {
     return r;
   }
 
-  // ---- 只读查询 ----
+  // Repository queries. Resolve the agent-only untracked policy in the capture layer.
 
   async statusPorcelain(cwd: string, untrackedFiles: UntrackedFiles = "all", maxPaths = Infinity, ignored?: (path: string) => void): Promise<StatusEntry[]> {
     if (untrackedFiles === "agent") throw new Error("Agent path selection must be resolved before invoking Git");
@@ -175,7 +175,7 @@ export class GitRunner {
     return parseStatusPorcelain(r.stdout, maxPaths, ignored);
   }
 
-  /** 原始 `ls-files -s -z`（用于指纹与快照） */
+  /** Use the NUL-delimited index entries for snapshots and fingerprints, not the binary index file. */
   async indexRaw(cwd: string): Promise<Buffer> {
     const r = await this.checked(cwd, ["ls-files", "-s", "-z"]);
     return r.stdout;
@@ -192,7 +192,7 @@ export class GitRunner {
     return { ref, sha };
   }
 
-  /** `rev-parse -q --verify <rev>`；正常不存在返回 null，其它失败抛出 */
+  /** Return null only for a quiet rev-parse miss. Reject other errors and malformed object IDs. */
   async revVerify(cwd: string, rev: string): Promise<string | null> {
     const args = ["rev-parse", "-q", "--verify", rev];
     const r = await this.run(cwd, args);
@@ -215,7 +215,7 @@ export class GitRunner {
     return "0".repeat((await this.objectFormat(cwd)) === "sha1" ? 40 : 64);
   }
 
-  /** 读取调用者预期存在的对象；对象缺失或 Git 失败均抛出。 */
+  /** Read a required object; a missing object is an error, not an empty file. */
   async catFile(cwd: string, spec: string): Promise<Buffer> {
     const r = await this.checked(cwd, ["cat-file", "-p", spec]);
     return r.stdout;
@@ -233,7 +233,7 @@ export class GitRunner {
     return (await this.revVerify(cwd, `refs/heads/${ref}`)) !== null;
   }
 
-  /** 本地分支的完整 ref 到提交 OID 的映射。 */
+  /** Map each full local branch ref to its tip object ID. */
   async localHeads(cwd: string): Promise<Map<string, string>> {
     const r = await this.checked(cwd, ["for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads"]);
     const heads = new Map<string, string>();
@@ -256,7 +256,7 @@ export class GitRunner {
     return [...nulFields(r.stdout)];
   }
 
-  /** unborn → 多提交时使用最终完整树，而不是仅查看某个 root commit */
+  /** When one end has no commit, enumerate the other tree in full, not just its root commit. */
   async lsTreeNames(cwd: string, sha: string, maxPaths = Infinity): Promise<string[]> {
     const r = await this.checked(cwd, ["ls-tree", "-r", "--name-only", "-z", sha]);
     return pathList(r.stdout, maxPaths);
@@ -277,13 +277,13 @@ export class GitRunner {
     return commitCount(r.stdout);
   }
 
-  /** 从 sha 可达、但不在任何远端引用上的提交 */
+  /** List commits reachable from sha but not from any local remote-tracking ref. */
   async revListNotRemotes(cwd: string, sha: string): Promise<string[]> {
     const r = await this.checked(cwd, ["rev-list", sha, "--not", "--remotes"]);
     return r.stdout.toString("utf8").split("\n").map((s) => s.trim()).filter(Boolean);
   }
 
-  /** 通过 stdin 传入正反提交，避免排除列表过长导致参数溢出。 */
+  /** Send the tip and excluded revisions over stdin to avoid the command-line length limit. */
   async revListExcluding(
     cwd: string,
     positiveSha: string,
@@ -310,7 +310,7 @@ export class GitRunner {
     throw new GitError(args, r.code, r.stderr.toString("utf8"));
   }
 
-  /** `git ls-tree <sha> -- <path>`：返回 { mode, type } 或 null */
+  /** Look up the mode and type of a literal tree path, or return null if no entry matches. */
   async lsTreeMode(cwd: string, sha: string, rel: string): Promise<{ mode: string; type: string } | null> {
     const r = await this.checked(cwd, ["--literal-pathspecs", "ls-tree", "-z", sha, "--", rel]);
     const first = nulFields(r.stdout).next().value;
@@ -354,7 +354,7 @@ export class GitRunner {
     throw new GitError(args, r.code, r.stderr.toString() || "invalid worktree response");
   }
 
-  /** `git diff --no-index`，退出码 1 表示有差异（正常） */
+  /** Normalize diff --no-index exit code 1 (differences found) to success. */
   async diffNoIndex(cwd: string, args: string[], opts: GitRunOptions = {}): Promise<GitResult> {
     const r = await this.run(cwd, ["diff", "--no-index", "--no-color", "--no-ext-diff", ...args], {
       ...opts,

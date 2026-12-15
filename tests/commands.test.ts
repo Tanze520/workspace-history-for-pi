@@ -16,7 +16,7 @@ async function setup(hasUI = false): Promise<{ root: string; core: string; h: H 
 
 const read = (core: string, rel = "main.c") => fs.readFile(path.join(core, rel), "utf8");
 const logs = (h: H) => h.log.map((l) => l.message).join("\n");
-/** 分支上最后一个非 custom 的消息 entry（锚点会被追加为叶子） */
+/** Ignore custom markers appended after the last conversation entry. */
 function lastMessageLeaf(h: H): string {
   const b = h.branch(h.leafId).filter((e) => e.type !== "custom");
   return b.at(-1)?.id ?? "";

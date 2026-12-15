@@ -129,7 +129,7 @@ test("运行途中从设置页关闭记录：当前未结算轮次不落盘", as
     await begin(h, "active", () => write(root, "a.c", "changed\n"));
     const page = h.mountCustom();
     await h.command("workspace-history", "settings");
-    page.input("\r"); // 记录 → 关闭
+    page.input("\r"); // Stop recording before the active turn settles.
     assert.equal(h.state()!.enabled, false, "按键后立即生效，不等写入");
     let saved: Record<string, unknown> = {};
     for (let i = 0; i < 200 && saved.enabled !== false; i++) {

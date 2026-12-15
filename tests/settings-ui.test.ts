@@ -101,21 +101,21 @@ test("TUI 页面：改记录、改模式立即生效并写入 config.json；Esc 
   assert.match(page.text(), /direct（直接执行）/);
   assert.match(page.text(), /中文/);
 
-  page.input("\r"); // 记录：开启 → 关闭
+  page.input("\r"); // Turn recording off.
   await until(async () => (await config(h)).enabled === false, "enabled flag");
   await shows(page, /记录\s+关闭/);
   assert.equal(h.state()!.enabled, false);
   assert.equal(h.status, "⟲ wh:off");
 
-  page.input("\r"); // 再按一次：重新开启，后面还要记录一轮来验证 review 的两步要求
+  page.input("\r"); // Re-enable recording so the next turn can exercise review mode.
   await until(async () => (await config(h)).enabled === true, "enabled flag");
   await shows(page, /记录\s+开启/);
 
-  page.input("\x1b[B"); // 移到 模式
-  page.input("\r"); // 打开模式菜单：值不来自标记，所以 default 被选中
+  page.input("\x1b[B"); // Select the mode row.
+  page.input("\r"); // Without a local override, the menu starts on default.
   await shows(page, /选择模式/);
   await shows(page, /default（按 settings\.json）/);
-  page.input("\x1b[A"); page.input("\x1b[A"); // default → direct → review
+  page.input("\x1b[A"); page.input("\x1b[A"); // Move up from default through direct to review.
   page.input("\r");
   await until(async () => (await config(h)).mode === "review", "mode flag");
   await shows(page, /→ 模式\s+review（审查后写入）/);
@@ -133,25 +133,25 @@ test("TUI 页面：改记录、改模式立即生效并写入 config.json；Esc 
 test("TUI 页面：选 direct 要再按一次 Enter；移开即撤销待确认；Tab 切到可滚动的本地配置", async () => withHarness({ hasUI: true, useCompatibilityDefaults: false }, async (h) => {
   const page = h.mountCustom();
   await h.command("workspace-history", "settings");
-  page.input("\x1b[B"); // 模式
-  page.input("\r"); // 菜单：当前值不来自标记，所以 default 被选中
+  page.input("\x1b[B"); // Select the mode row.
+  page.input("\r"); // No local override: start on default.
   assert.match(page.text(), /→ default（按 settings\.json）/);
-  page.input("\x1b[A"); // direct（列表最后一项之上）
-  page.input("\r"); // 第一次：只提示
+  page.input("\x1b[A"); // Move up one row to direct.
+  page.input("\r"); // The first Enter requests confirmation without saving.
   assert.match(page.text(), /再按 Enter 确认/);
   assert.equal(h.state()!.settings.mode, "readonly");
   assert.equal((await config(h)).mode, undefined);
-  page.input("\x1b[A"); // 移开 → 撤销待确认
+  page.input("\x1b[A"); // Leaving the row cancels the pending confirmation.
   assert.doesNotMatch(page.text(), /再按 Enter 确认/);
-  page.input("\x1b[B"); page.input("\r"); // 重新进入确认
+  page.input("\x1b[B"); page.input("\r"); // Return to direct and request confirmation again.
   assert.match(page.text(), /再按 Enter 确认/);
-  page.input("\r"); // 第二次：生效
+  page.input("\r"); // The second Enter saves direct mode.
   await until(async () => (await config(h)).mode === "direct", "mode flag");
   await shows(page, /→ 模式\s+direct（直接执行）/);
   assert.equal(h.state()!.settings.mode, "direct");
   assert.doesNotMatch(page.text(), /选择模式/, "菜单关闭");
 
-  page.input("\x1b[Z"); // Shift+Tab → 本地配置
+  page.input("\x1b[Z"); // Shift+Tab wraps to the local settings page.
   assert.match(page.text(), /\[本地配置\]/);
   assert.match(page.text(), /→ treeRestore\s+false.*gitActions.*untrackedFiles.*log/s);
   assert.match(page.text(), /treeRestore: \/tree 文件联动/);
@@ -175,13 +175,13 @@ test("TUI 页面：选 direct 要再按一次 Enter；移开即撤销待确认�
 test("TUI 页面：语言按 简体 → 繁体 → 英文 循环，页面文案随之切换；记录仍在", async () => withHarness({ hasUI: true, useCompatibilityDefaults: false }, async (h) => {
   const page = h.mountCustom();
   await h.command("workspace-history", "settings");
-  page.input("\x1b[B"); page.input("\x1b[B"); // 语言
-  page.input(" "); // Space 也能改：简体 → 繁体
+  page.input("\x1b[B"); page.input("\x1b[B"); // Select the language row.
+  page.input(" "); // Space also advances from Simplified to Traditional Chinese.
   await shows(page, /Workspace history 設定/);
   assert.equal((await config(h)).language, "zh-Hant");
   assert.match(page.text(), /繁體中文/);
   assert.match(page.text(), /開關/);
-  page.input("\r"); // 繁体 → 英文
+  page.input("\r"); // Advance from Traditional Chinese to English.
   await shows(page, /Workspace history settings/);
   assert.equal((await config(h)).language, "en");
   assert.match(page.text(), /English/);
@@ -348,7 +348,7 @@ test("设置页关闭记录：停止记录、/undo 禁用、/diff 仍可看；�
   await h.runTurn("edit", () => write(root, "a.c", "changed\n"));
   const page = h.mountCustom();
   await h.command("workspace-history", "settings");
-  page.input("\r"); // 记录 → 关闭
+  page.input("\r"); // Disable recording without deleting history.
   await until(async () => (await config(h)).enabled === false, "enabled flag");
   await shows(page, /记录\s+关闭/);
   assert.equal(h.status, "⟲ wh:off");
@@ -363,7 +363,7 @@ test("设置页关闭记录：停止记录、/undo 禁用、/diff 仍可看；�
   assert.match(logs(h), /Workspace history：关闭（本项目）/);
   assert.match(logs(h), new RegExp(`存储：${h.state()!.storage!.stateDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
   await h.command("workspace-history", "settings");
-  page.input("\r"); // 记录 → 开启
+  page.input("\r"); // Resume recording in the same session.
   await until(async () => (await config(h)).enabled === true, "enabled flag");
   await shows(page, /记录\s+开启/);
   assert.equal(h.state()!.enabled, true);
@@ -383,8 +383,8 @@ test("标记优先级与多会话：切到 review 后未重载的旧会话被拒
     assert.equal(h.state()!.settings.mode, "review", "初始来自 settings.json");
     const page = h.mountCustom();
     await h.command("workspace-history", "settings");
-    page.input("\x1b[B"); page.input("\r"); // 模式菜单：值不来自标记 → default 选中
-    page.input("\x1b[A"); page.input("\x1b[A"); page.input("\x1b[A"); page.input("\r"); // default → direct → review → readonly
+    page.input("\x1b[B"); page.input("\r"); // No override: the menu opens on default.
+    page.input("\x1b[A"); page.input("\x1b[A"); page.input("\x1b[A"); page.input("\r"); // Move up to readonly.
     await until(async () => (await config(h)).mode === "readonly", "mode flag");
     await shows(page, /→ 模式\s+readonly（只读）/);
     assert.equal(h.state()!.settings.mode, "readonly");
@@ -400,8 +400,8 @@ test("标记优先级与多会话：切到 review 后未重载的旧会话被拒
 
     // default clears the flag and falls back to settings.json.
     await h.command("workspace-history", "settings");
-    page.input("\x1b[B"); page.input("\r"); // 值来自标记 → readonly 选中
-    page.input("\x1b[B"); page.input("\x1b[B"); page.input("\x1b[B"); page.input("\r"); // readonly → review → direct → default
+    page.input("\x1b[B"); page.input("\r"); // The saved override selects readonly on entry.
+    page.input("\x1b[B"); page.input("\x1b[B"); page.input("\x1b[B"); page.input("\r"); // Clear the override.
     await until(async () => (await config(h)).mode === undefined, "flag cleared");
     await shows(page, /→ 模式\s+review（审查后写入）/);
     assert.equal(h.state()!.settings.mode, "review", "回落到 settings.json");
@@ -416,8 +416,8 @@ test("改为 readonly 后当前会话立即停止写入，/diff 仍可用", asyn
   await h.runTurn("edit", () => write(root, "a.c", "agent\n"));
   const page = h.mountCustom();
   await h.command("workspace-history", "settings");
-  page.input("\x1b[B"); page.input("\r"); // 模式菜单（值不来自标记 → default 选中）
-  page.input("\x1b[A"); page.input("\x1b[A"); page.input("\x1b[A"); page.input("\r"); // default → direct → review → readonly
+  page.input("\x1b[B"); page.input("\r"); // Open the mode menu on default.
+  page.input("\x1b[A"); page.input("\x1b[A"); page.input("\x1b[A"); page.input("\r"); // Apply readonly.
   await until(async () => (await config(h)).mode === "readonly", "mode flag");
   await shows(page, /→ 模式\s+readonly（只读）/);
   assert.equal(h.status, "⟲ wh:readonly");

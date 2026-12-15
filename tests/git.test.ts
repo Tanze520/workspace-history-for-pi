@@ -96,7 +96,7 @@ test("真实仓库：status / index / head 只读查询", async () => {
   assert.equal(await g.isAncestor(root, head.sha!, head.sha!), true);
   assert.equal(await g.revVerify(root, "refs/stash"), null);
   assert.deepEqual(await g.inProgress(root), []);
-  // status 不改写 index（optionalLocks=false）
+  // With optional locks disabled, status must not refresh the index on disk.
   const idx1 = await fs.stat(path.join(root, ".git", "index"));
   await g.statusPorcelain(root);
   const idx2 = await fs.stat(path.join(root, ".git", "index"));

@@ -24,7 +24,7 @@ export function isBinary(buf: Buffer): boolean {
   return false;
 }
 
-/** 按 NUL 切分（git -z 输出），去掉末尾空段 */
+/** Decode NUL-separated Git output strictly and drop only the trailing empty field. */
 export function splitNul(buf: Buffer): string[] {
   if (buf.length === 0) return [];
   // A lossy replacement character must never be used as a restore path.
@@ -55,8 +55,8 @@ export function toPosix(p: string): string {
 }
 
 /**
- * 把相对路径安全地拼到 root 下。拒绝绝对路径、`..`、空段、`.git` 段。
- * 返回 null 表示不安全。
+ * Reject absolute paths, traversal and .git components by returning null.
+ * This is a lexical check; callers must also validate filesystem ancestors.
  */
 export function safeJoin(root: string, rel: string): string | null {
   if (!rel || rel.includes("\x00")) return null;
@@ -76,7 +76,7 @@ export async function mkdirp(p: string): Promise<void> {
   await fs.mkdir(p, { recursive: true });
 }
 
-/** 临时文件 + rename，同一目录内原子替换 */
+/** Stage and sync a temporary file in the destination directory before renaming it into place. */
 export async function atomicWrite(abs: string, data: Buffer, mode?: number): Promise<void> {
   await mkdirp(path.dirname(abs));
   const tmp = path.join(path.dirname(abs), `.${path.basename(abs)}.wsfp-tmp-${process.pid}-${randomBytes(4).toString("hex")}`);
@@ -113,7 +113,7 @@ export async function readContent(abs: string, maxBytes = 128 * 2 ** 20): Promis
     st = await fs.lstat(abs);
   } catch (error) {
     if (isAbsentFsError(error)) return { kind: "absent" };
-    // Node 的 fs 错误保留 code/path；EACCES、EIO 等必须交给调用者处理。
+    // Treat only ENOENT and ENOTDIR as absence. Preserve other errors for the caller.
     throw error;
   }
   if (st.isSymbolicLink()) {
@@ -178,7 +178,7 @@ export function truncateText(s: string, max: number): string {
   return t.length > max ? `${t.slice(0, max - 1)}…` : t;
 }
 
-/** 简单的异步互斥锁（串行化写操作） */
+/** Serialize asynchronous operations without letting a rejected task stall the queue. */
 export class Mutex {
   private chain: Promise<void> = Promise.resolve();
 
@@ -192,7 +192,7 @@ export class Mutex {
   }
 }
 
-/** 并发上限 */
+/** Limit concurrent workers while preserving input order in the results. */
 export async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
   const out: R[] = new Array(items.length);
   let next = 0;
@@ -208,7 +208,7 @@ export async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, in
   return out;
 }
 
-/** 单个码点的终端显示宽度：CJK / 全角 / emoji 记 2，组合记号与零宽字符记 0，其它 1 */
+/** Estimate terminal columns for one code point, not an entire grapheme cluster. */
 export function charWidth(cp: number): number {
   if (cp === 0 || (cp >= 0x0300 && cp <= 0x036f) || (cp >= 0x200b && cp <= 0x200f) || cp === 0xfeff) return 0;
   if (
@@ -238,7 +238,7 @@ export function displayWidth(s: string): number {
   return w;
 }
 
-/** 按可视宽度折行（不处理 ANSI；调用方先折行再着色） */
+/** Wrap unstyled text by estimated display width. Apply terminal styles after wrapping. */
 export function wrapPlain(line: string, width: number): string[] {
   if (width <= 0) return [line];
   const rows: string[] = [];

@@ -16,9 +16,9 @@ import { nowIso, safeJoin, sha256 } from "./util.ts";
 export interface ActionDeps { git: GitRunner; store: Store }
 export interface GitActionPlan {
   kind: GitActionKind; applicable: boolean; ok: boolean; message: string; warning?: string; cmd?: string;
-  /** Revalidate the whole confirmed set before its first write. run() repeats its own checks under the lease. */
+  /** Check this action before the first write in the group. run() checks it again under the lease. */
   preflight: () => Promise<string | null>;
-  /** Legacy caller hint can veto, but can never authorize an observed index fingerprint. */
+  /** An optional index hint can veto a write but never replaces verification of the live index. */
   run: (expectedIndexFp?: string) => Promise<GitActionResult>;
 }
 
@@ -67,7 +67,7 @@ export async function assertNoPendingGitIntent(store: Store): Promise<void> {
   if (!mine || (c.unresolved && !c.busy) || !st.isFile() || !(await c.files.read(p, INDEX_BYTES)).equals(Buffer.from(marker(c)))) throw new Error(pending(p));
 }
 
-/** Keep the first Git write ambiguous across the ENTIRE compound until the caller attests file/index completion. */
+/** Keep the intent on disk until the whole operation succeeds and all final checks pass. */
 export async function withGitCompound(store: Store, turnId: string, fn: () => Promise<boolean>): Promise<boolean> {
   return store.withWorkspaceWrite(async () => {
     await assertNoPendingGitIntent(store);
@@ -164,14 +164,14 @@ async function requireClean(git: GitRunner, p: Project): Promise<void> {
 }
 
 export interface RescueInfo { dir: string; files: number }
-/** A path list and ls-files dump are not a backup. Never use them to justify overwriting dirty data. */
+/** This preflight requires clean projects and writes no backup. An index listing cannot restore dirty files. */
 export async function rescueSnapshot(deps: ActionDeps, projects: Project[], _untrackedFiles: UntrackedFiles): Promise<RescueInfo | null> {
   let paths = 0, bytes = 0;
   check(projects.length <= MAX_PATHS, limitError());
   for (const p of projects) {
     if (p.rel === ROOT_FILES_REL) continue; // files-only, even if an older scope builder included it in this list
     check(await fs.realpath(p.root) === p.root && await deps.git.topLevel(p.root) === p.root);
-    await requireClean(deps.git, p); // allowed backup payload: zero dirty paths, zero bytes (no disk allocation)
+    await requireClean(deps.git, p); // No dirty or untracked data is eligible for automatic rollback.
     const head = await deps.git.headInfo(p.root);
     const raw = await boundedOutput(deps.git, p.root, ["ls-files", "-s", "-z"], Math.min(INDEX_BYTES, TOTAL_INDEX_BYTES - bytes));
     bytes += raw.length;
@@ -236,7 +236,7 @@ function action(deps: ActionDeps, p: Project, pt: ProjectTurn, s: Spec): GitActi
 export function planUndoCommit(deps: ActionDeps, p: Project, pt: ProjectTurn): GitActionPlan {
   const kind = "reset-soft", commits = pt.createdCommitShas ?? [], target = pt.resetTarget, head = pt.headAfter.sha;
   if (!coherent(pt)) return skipped(kind, true, unsupported());
-  // A rewind/cherry-pick onto a pre-existing same-branch tip is a real HEAD change, not a harmless no-op.
+  // A same-branch HEAD move with no new commits still needs a decision, not a silent skip.
   if (!pt.commitsCreated) return skipped(kind, pt.headMoved && pt.headBefore.ref === pt.headAfter.ref, t("git.noCommitToEnd"));
   if (!target || !head || !oid.test(target) || !oid.test(head) || !commits.includes(head) ||
       pt.commitsCreated !== commits.length || !commits.every((v) => oid.test(v))) return skipped(kind, true, t("git.noCommitToEnd"));
@@ -311,7 +311,7 @@ async function checkoutProof(deps: ActionDeps, p: Project, pt: ProjectTurn, step
     check(f && path.posix.basename(name) !== ".gitattributes");
     for (const [e, content, type, mode] of [[a, f!.after, f!.afterType, f!.modeAfter], [b, f!.before, f!.beforeType, f!.modeBefore]] as const) {
       if (!e || !content) { check(!e && content === null); continue; }
-      // Git blobs describe only the executable bit. Source permissions are compared in full by preflightSteps.
+      // Git tree entries preserve only the executable bit for regular files. Preflight checks the full source mode.
       // For materialized targets we also need the exact mode Git can create with this process's umask.
       check(e.mode === "120000" ? type === "symlink" : type === "file" && mode !== undefined &&
         !!(mode & 0o111) === (e.mode === "100755") && (e !== b || process.platform === "win32" || mode === ((e.mode === "100755" ? 0o777 : 0o666) & ~process.umask())));
@@ -412,8 +412,10 @@ async function indexSnapshot(deps: ActionDeps, p: Project, pt: ProjectTurn): Pro
   return map;
 }
 
-/** Reserve Git's own index.lock before checking the real index. Build and verify the candidate as a private
- * alternate index; failed update-index or a bad fingerprint never replaces the user's binary index. */
+/**
+ * Hold index.lock while preparing an alternate index. Recheck the live index and the candidate
+ * before renaming the verified candidate over the real index.
+ */
 async function replaceIndex(deps: ActionDeps, p: Project, pt: ProjectTurn, view: View): Promise<void> {
   if (view.indexFp === pt.indexBeforeFp) return;
   const git = deps.git;

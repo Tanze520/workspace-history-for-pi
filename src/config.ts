@@ -33,7 +33,7 @@ export const DEFAULT_SETTINGS: Settings = {
   log: false,
 };
 
-/** Current names first; observer/restore/legacy are the 0.2.0 aliases. Unknown values are not a mode. */
+/** Normalize the 0.2.0 mode names on input. Only canonical names reach the runtime. */
 const MODE_ALIASES: ReadonlyMap<string, OperationMode> = new Map([
   ["readonly", "readonly"], ["observer", "readonly"],
   ["review", "review"], ["restore", "review"],
@@ -76,15 +76,14 @@ async function readJson(p: string): Promise<Record<string, unknown>> {
 }
 
 export interface StorageContext {
-  /** 是否允许读取项目级 .pi/settings.json（pi 1.x 需要项目受信任） */
+  /** Read workspace settings only after Pi has established project trust. */
   trusted: boolean;
 }
 
 /**
- * 存储目录：
- * - 根目录有 .agents/ → .agents/state/workspace-history-for-pi/
- * - 否则 → <configDirName>/agent/state/workspace-history-for-pi/
- * - 为保证状态不写出项目根目录，不接受任意 stateDir 覆盖
+ * Reuse an existing state directory so a workspace keeps one set of locks and leases.
+ * For a new store, prefer .agents/state when .agents exists; otherwise use
+ * <configDirName>/agent/state. Never accept a caller-supplied state directory.
  */
 export async function resolveStorage(
   workspaceRoot: string,
@@ -120,7 +119,7 @@ export async function resolveStorage(
   };
 }
 
-/** 创建存储目录并写入自忽略的 .gitignore（内容 `*`），让项目自己的 git status 看不到它 */
+/** Create a self-ignoring state directory. Refuse to overwrite an existing, different ignore rule. */
 export async function ensureStateDir(stateDir: string): Promise<void> {
   await fs.mkdir(stateDir, { recursive: true, mode: 0o700 });
   const gi = path.join(stateDir, ".gitignore");
@@ -146,7 +145,7 @@ export async function readLanguageFlag(configPath: string): Promise<Lang | undef
   return canonicalLang(data.language);
 }
 
-/** 语言优先级：config.json（设置页） > settings.json > 系统区域 > 默认 en；zh_TW / zh-Hant 等写法规范化为 zh-Hant */
+/** Prefer the local override, then the workspace language, then the system locale. */
 export async function resolveLanguage(storage: Storage): Promise<Lang> {
   const flag = await readLanguageFlag(storage.configPath);
   if (flag) return flag;
@@ -179,7 +178,7 @@ async function writeConfig(storage: Storage, patch: Record<string, unknown>): Pr
   });
 }
 
-/** 模式优先级：config.json（/workspace-history settings 写入） > settings.json 的 mode > 默认 readonly */
+/** Read only the local mode override. An absent or unknown value lets the workspace mode take effect. */
 export async function readModeFlag(configPath: string): Promise<OperationMode | undefined> {
   return canonicalMode((await readConfig(configPath)).mode);
 }
@@ -188,7 +187,7 @@ export async function setModeFlag(storage: Storage, mode: OperationMode | undefi
   await writeConfig(storage, { mode });
 }
 
-/** Advanced flags share the same private, workspace-locked file as the three live switches. */
+/** Advanced overrides share config.json with the live switches but take effect on reload. */
 export async function readOptions(configPath: string): Promise<Partial<Settings>> {
   return parseOptions(await readConfig(configPath), true);
 }

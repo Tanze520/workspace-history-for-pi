@@ -173,7 +173,7 @@ export class Runtime {
     return st;
   }
 
-  /** settings.json (test overrides stand in for it), then the mode flag written by /workspace-history settings, which outranks it. */
+  /** Apply project settings (or test overrides), then local option and mode overrides. */
   private async policy(storage: Storage): Promise<Storage> {
     storage.settings = { ...storage.settings, ...this.policyOverrides, ...await readOptions(storage.configPath) };
     await applyModeFlag(storage);
@@ -428,8 +428,8 @@ export class Runtime {
     const s = st.settings;
     if (s.mode !== "direct" || !(tree ? s.treeRestore && s.fileRestore : s.conversationRestore ?? s.treeRestore)) return false;
     try {
-      // Command discovery can prove a collision, not absence of other hooks.
-      // treeRestore is an explicit operator assertion of exclusive file restoration.
+      // The user must opt in to navigation or tree sync. Command discovery can detect known
+      // conflicts but cannot prove that no other extension reacts to navigation.
       return !this.pi.getCommands().some((c) => /^(?:undo|redo):\d+$/.test(c.name) || c.name === "undo-cleanup" || /(?:^|[/@])(?:pi-undo-redo|pi-workspace-history)(?:$|[/@])/.test(c.sourceInfo?.path ?? ""));
     } catch { return false; }
   }
@@ -519,8 +519,8 @@ export class Runtime {
     const nav = st.nav;
     st.nav = null;
     if (st.ownNav) return;
-    // Any independent branch navigation invalidates redo. Do not append an entry
-    // in this event: it would change the very leaf other listeners are processing.
+    // Clear redo in memory on independent navigation. Appending a marker here would change
+    // the leaf while other listeners are still processing the tree event.
     st.redo = [];
     const marker = ctx.sessionManager.getBranch().findLast((e) => e.type === "custom" && e.customType === ANCHOR_REDO);
     st.undone = loadHistory(marker?.type === "custom" ? marker.data : undefined, st.turns).undone;
@@ -600,8 +600,8 @@ export class Runtime {
       this.warn(ctx, mode === "review" ? note : `${note}\n${t("safe.mixedBlocked")}`);
       return false;
     }
-    // Review always verifies a fresh digest. In direct mode an incomplete turn
-    // requires a named subset or interactive approval of the recorded paths.
+    // Review verifies the plan digest before writing. Direct mode requires an explicit
+    // selection or interactive approval for a partially captured turn.
     const needsConfirmation = (partial && !options.selected) || (protect && unknown.length > 0);
     if (mode === "review" || !needsConfirmation) return true;
     const names = partial ? steps.flatMap((step) => step.files.map((f) => JSON.stringify(fileName(step.project.rel, f.path)))) : [];
@@ -1017,7 +1017,7 @@ export class Runtime {
     notify(ctx, lines.join("\n"));
   };
 
-  /** Shared by the settings page. Rejects with a user-facing message. */
+  /** Update the live recording switch. Disabling it cancels any active capture before saving the flag. */
   private async changeEnabled(st: SessionState, ctx: ExtensionCommandContext, enabled: boolean): Promise<void> {
     if (st.closing || st.mutations.size) throw new Error(t("safe.policyBusy"));
     ++st.generation; ++st.navEpoch; st.nav = null;

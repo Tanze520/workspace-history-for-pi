@@ -77,7 +77,7 @@ export function notify(ctx: CtxLike, message: string, type: "info" | "warning" |
   try {
     ctx.ui.notify(terminalText(message, true), type);
   } catch {
-    // 非 TUI 宿主可能不实现 notify
+    // A host without a working notification UI must not interrupt the command.
   }
 }
 
@@ -86,11 +86,11 @@ export function setStatus(ctx: CtxLike, text: string | undefined): void {
   try {
     ctx.ui.setStatus(STATUS_KEY, text === undefined ? undefined : terminalText(text));
   } catch {
-    // 非 TUI 宿主可能不实现 setStatus
+    // Status rendering is optional, even when the host supports dialogs.
   }
 }
 
-/** 选项 id（与语言无关）；显示文案用 undoLabels() 取当前语言 */
+/** Keep choice IDs independent of the labels returned by undoLabels() for the active language. */
 export const UNDO_OPTIONS = {
   filesConv: "filesConv",
   conv: "conv",

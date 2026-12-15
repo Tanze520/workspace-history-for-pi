@@ -30,10 +30,9 @@ export async function read(root: string, rel: string): Promise<string> {
 }
 
 /**
- * repo 工具布局的 mock：
- *   root/.repo/projects/<proj>.git   （非 bare，但没有 worktree，repo 就是这样）
- *   root/<proj>/.git -> ../../.repo/projects/<proj>.git
- *   root/.repo/project.list
+ * Model repo's separate Git directories and working trees. Each project links its .git entry
+ * to .repo/projects/<project>.git using a relative path based on its nesting depth.
+ * The manifest in .repo/project.list names the worktrees relative to the workspace root.
  */
 export async function makeRepoWorkspace(projects = ["app/core", "app/tools"]): Promise<{ root: string; projects: string[] }> {
   const root = await tmpDir("wsfp-repo");

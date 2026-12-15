@@ -1,7 +1,7 @@
 import { setMaxListeners } from "node:events";
 import type { Settings } from "./types.ts";
 
-/** One ledger and cancellation domain across all projects and both phases (agent execution time is not observation time). */
+/** All projects share one budget. Only capture work, including tool sampling, uses the time limit. */
 export class CaptureBudget {
   readonly controller = new AbortController();
   readonly signal = this.controller.signal;

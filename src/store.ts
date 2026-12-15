@@ -81,7 +81,7 @@ export class Store {
     await this.files.directory(path.dirname(this.sessionDir), true);
   }
 
-  /** Compatibility entry point: old callers get the SAME protection as openSession(). */
+  /** Legacy initialization still acquires a session lease. */
   init(): Promise<void> { return this.openSession(); }
 
   openSession(): Promise<void> {
@@ -175,8 +175,10 @@ export class Store {
 
   private async turnBytes(): Promise<Buffer> { return await optional(() => this.files.read(this.turnsPath, STORE_LIMITS.turnsFile)) ?? Buffer.alloc(0); }
 
-  /** Do not reread the entire log on each append. Unknown/reopened/externally changed files must
-   * validate completely first; our own last synced write always ended in LF. Size is checked before read. */
+  /**
+   * Validate the full log after reopening or a stamp change. Our own synced appends end in LF,
+   * so an unchanged log can be extended without reading it again.
+   */
   private async appendLog(file: string, line: string, max: number, check: (bytes: Buffer) => void): Promise<void> {
     const stamp = async () => {
       const s = await optional(() => fs.lstat(file, { bigint: true }));
@@ -285,8 +287,8 @@ export class Store {
         if (exclusive && j.done !== 0) throw new Error("Cannot start a partially completed restore journal");
         const largest = length + String(j.ops.length).length - String(j.done).length;
         within(largest, STORE_LIMITS.journalFile, "restore journal progress headroom");
-        // This JSON format rewrites the plan for each acknowledged operation. Refuse an
-        // oversized NEW transaction before its first workspace write, never mid-recovery.
+        // Each progress update rewrites the full plan. Bound that cost before the first write,
+        // not partway through recovery.
         within(largest * (j.ops.length - j.done + 1), STORE_LIMITS.journalProgressIO, "restore journal progress I/O");
         await this.requireRefs(journalRefs(j));
         await reserveSpace(this.stateDir, 2 * largest, 0); // admission leaves room for an atomic progress replacement
@@ -310,7 +312,7 @@ export class Store {
       }
       try { await this.files.unlink(this.journalPath); }
       catch (error) {
-        // unlink may have landed before directory fsync/accounting failed. Never report failure when a stale journal still exists.
+        // Rethrow if the journal remains. Otherwise unlink succeeded; retry the directory sync.
         if (await optional(() => this.files.stat(this.journalPath))) throw error;
         await this.files.syncDir(path.dirname(this.journalPath));
       }

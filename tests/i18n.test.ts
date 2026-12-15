@@ -56,7 +56,7 @@ test("canonicalLang：常用区域写法规范化；非法值不是语言", () =
 test("繁体文案表：每个键都有、占位符与简体一致、没有漏翻的简体字", () => {
   const keys = Object.keys(STRINGS);
   const placeholders = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort().join(",");
-  // 这些字在繁体里写法不同；出现在繁体表里就说明漏翻了。
+  // These characters have distinct Traditional forms. Flag any Simplified forms left in the translation.
   const simplifiedOnly = "设软体数据扩时间关开对记录这个们来说为从会过还进运门问题图国变实现务删隐认误报码页节钩缩词预览键终镜应该让将单维确复边与后么仅记触发现场载参续旧执链签弹";
   for (const key of keys) {
     assert.ok(STRINGS_HANT[key as keyof typeof STRINGS], `${key} 缺少繁体文案`);
@@ -71,7 +71,7 @@ test("显示宽度：CJK 记 2 列，折行/截断按显示宽度", () => {
   assert.equal(displayWidth("中文"), 4);
   assert.equal(displayWidth("a中"), 3);
   assert.deepEqual(wrapPlain("中文字符abc", 6), ["中文字", "符abc"]);
-  assert.equal(truncateWidth("中文中文中文", 7), "中文中…"); // 3 个宽字符占 6 列 + 省略号
+  assert.equal(truncateWidth("中文中文中文", 7), "中文中…"); // Six columns of text plus the ellipsis.
   assert.equal(truncateWidth("abcdefg", 7), "abcdef…");
 });
 
@@ -80,7 +80,7 @@ async function settled(h: H, condition: () => Promise<boolean>): Promise<void> {
   assert.ok(await condition(), "settings change was not saved");
 }
 
-/** 语言行是第三项：下两次再 Enter。每按一次按 简体 → 繁体 → 英文 → 简体 循环。 */
+/** Move down twice to the language row, then advance one language. */
 function toggleLanguage(page: { input(data: string): void }): void {
   page.input("\x1b[B"); page.input("\x1b[B"); page.input("\r");
 }
@@ -104,13 +104,13 @@ test("设置页切换语言：简体 → 繁体 → 英文，立即生效并写�
   await h.command("undo", "--files-only");
   assert.match(logs(h), /已還原檔案：1 個檔案還原/);
 
-  page.input("\r"); // 光标仍在语言行：繁体 → 英文
+  page.input("\r"); // Focus stays on the language row. Advance from Traditional Chinese to English.
   await settled(h, async () => (await readConfig(h)).language === "en" && /English/.test(page.text()));
   assert.match(page.text(), /Workspace history settings/);
   await h.command("workspace-history", "status");
   assert.match(logs(h), /Language: English/);
 
-  // 新会话（同一状态目录）读取 config.json → 英文；再按一次循环回简体
+  // Reopen the same session to verify that English persists, then cycle back to Simplified Chinese.
   await h.fire("session_shutdown", {});
   const h2 = new Harness({ cwd: ws.root, hasUI: true });
   h2.entries.push(...h.entries);

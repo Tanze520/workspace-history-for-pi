@@ -27,14 +27,15 @@ export function sessionName(id: string): void {
   }
 }
 
-/** Ownership and permission bits are deliberately NOT checked anywhere in this file: the extension must run for
- * any user in any directory (umask 0002 trees, root-owned parents, shared workspaces). What is still refused is
- * structural: links, non-regular files and hard links, because those make writes land somewhere else. */
+/**
+ * Accept existing permissions in shared workspaces, but require a regular file with exactly one link.
+ * The descriptor checks below also guard against a path changing between lstat and open.
+ */
 function regular(st: Stats, file: string): void {
   if (!st.isFile() || st.nlink !== 1) throw new Error(`Unsafe state file (link or non-regular): ${file}`);
 }
 
-/** Tighten a directory or file we created; one owned by somebody else (shared workspace) is used with its own mode. */
+/** Tighten store permissions when permitted. A shared workspace may deny chmod even when I/O is allowed. */
 async function tighten(h: FileHandle, mode: number): Promise<void> {
   try { await h.chmod(mode); } catch (e) { if (!errno(e, "EPERM") && !errno(e, "EACCES")) throw e; }
 }
@@ -182,8 +183,7 @@ export class StoreFiles {
     if (!st) { await fs.lstat(dir); throw new Error(`Missing state directory: ${dir}`); }
     if (!st.isDirectory()) throw new Error(`Unsafe state directory (link or non-directory): ${dir}`);
     if (!priv) {
-      // Ancestors: no owner or permission-bit checks at all (umask 0002 project trees, root-owned parents and
-      // shared workspaces all work). Only a symlinked or non-directory ancestor is refused, by the checks above.
+      // Validate the parent path without changing permissions on directories outside the store.
       return;
     }
     if (process.platform !== "win32" && (st.mode & 0o7777) !== 0o700) {
@@ -298,9 +298,9 @@ export class StoreFiles {
 
   create(file: string, data: string | Buffer): Promise<void> { return this.newFile(file, data, false); }
 
-  /** Atomic replacement under the store mutex; reserve quota BEFORE publishing an object. */
+  /** Publish by same-directory rename. When accounting is enabled, reserve space for the temporary copy. */
   async replace(file: string, data: string | Buffer, account = true): Promise<void> {
-    const previous = await optional(() => this.stat(file)); // includes dangling links and special files
+    const previous = await optional(() => this.stat(file)); // Reject dangling links and special files.
     const dir = path.dirname(file);
     const tmp = path.join(dir, `.wsfp-tmp-${randomUUID()}`);
     await this.newFile(tmp, data, true, account);

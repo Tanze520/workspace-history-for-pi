@@ -12,7 +12,7 @@ import type { TurnRecord } from "../src/types.ts";
 const g = new GitRunner(20000);
 
 test("repo 根目录启动：作用域为全部项目", async () => {
-  setLang("zh"); // 断言的是中文文案；模块默认语言现在是英文
+  setLang("zh"); // Pin the language for the localized scope description.
   const ws = await makeRepoWorkspace(["app/core", "app/tools"]);
   const scope = await resolveScope(ws.root, g);
   assert.equal(scope.kind, "repo");

@@ -1,6 +1,7 @@
-/** /workspace-history settings: a terminal page built from pi-tui's SelectList (the widget behind pi's /tools
- * and open-tui's settings page), selection dialogs over RPC, and a text summary where there is no UI.
- * pi-tui is loaded lazily so the extension still loads where the component library is unavailable. */
+/**
+ * Load pi-tui only when mounting the interactive settings page.
+ * Use dialogs for RPC clients and a text summary when no UI is available.
+ */
 import type { Box, Input, Key, SelectList, SelectItem, Text, TuiMouseEvent, TuiMouseEventResult, matchesKey } from "@earendil-works/pi-tui";
 import { t, type Lang } from "./i18n.ts";
 import type { OperationMode } from "./types.ts";
@@ -62,7 +63,7 @@ const listTheme = (theme: ThemeLike) => ({
 });
 
 export function modeLabel(mode: Mode): string { return t("settings.modeValue", { mode, name: t(`mode.name.${mode}`) }); }
-/** Row order of the language switch: Enter cycles 简体中文 → 繁體中文 → English. */
+/** The language switch cycles through Simplified Chinese, Traditional Chinese and English. */
 const LANGUAGES: Lang[] = ["zh", "zh-Hant", "en"];
 
 export function languageLabel(language: Lang): string { return t(`settings.value.${language}`); }
@@ -98,7 +99,7 @@ class ModeMenu {
   private selected(): string { return this.list.getSelectedItem()?.value ?? "readonly"; }
   private build(selected: string): SelectList {
     const items = this.items();
-    // Labels carry a Chinese gloss and the confirmation notice; give the primary column room for them.
+    // Leave room for localized mode names and the confirmation prompt.
     const list = new this.kit.SelectList(items, items.length, listTheme(this.theme), { minPrimaryColumnWidth: 22, maxPrimaryColumnWidth: 44 });
     list.setSelectedIndex(Math.max(0, items.findIndex((item) => item.value === selected)));
     list.onSelect = (item) => {
@@ -154,7 +155,7 @@ class SettingsPage {
     const rows = this.tui.terminal?.rows ?? -1;
     if (width !== this.width || rows !== this.rows) {
       this.width = width; this.rows = rows;
-      // The global language may already have changed while view() is still reading the old frame's replacement.
+      // Do not rebuild a frame with new translations and stale settings while a save is pending.
       if (this.busy) this.invalidate(); else this.root = this.rebuild();
     }
     return (this.cached ??= [...this.root.render(width)]);
@@ -390,7 +391,7 @@ class SettingsPage {
     this.cached = undefined;
     const tabs = [t("settings.tab.switches"), t("settings.tab.file")].map((label, index) => (index === this.tab ? paint(theme, "accent", `[${label}]`) : paint(theme, "dim", ` ${label} `))).join(" ");
     if (this.tab === 1) { this.filePage(root, tabs); return root; }
-    const text = (value: string) => new kit.Text(value, 0, 0); // pi-tui Text defaults to 1 row/col of padding; the Box already pads
+    const text = (value: string) => new kit.Text(value, 0, 0); // The surrounding box already adds padding.
     root.addChild(text(strong(theme, paint(theme, "accent", safe(t("settings.title"))))));
     root.addChild(text(""));
     root.addChild(text(tabs));

@@ -289,7 +289,7 @@ export class Capture {
     const data = link ? await readLink(abs, st, reserve) : await readRegular(abs, st, reserve, run.budget.check);
     await this.filePath(p, rel); // recheck ancestors after the read
     run.budget.check();
-    // Intermediate tool states are evidence, not undo targets. Keep only the digest in memory.
+    // Retain only a fingerprint for intermediate tool samples; store blobs for restorable snapshots.
     const content = persist ? await this.store.putBlob(data) : { sha256: sha256(data), size: data.length };
     return link ? { content, type: "symlink", binary: false } : { content, type: "file", mode: st.mode & 0o7777, binary: isBinary(data) };
   }
@@ -308,9 +308,9 @@ export class Capture {
         ignored.add(rel);
       }
     }) : undefined;
-    // Keep names, not contents, for excluded paths. A later git add cannot prove absence.
-    // Even "no" needs exact names: Git's "normal" collapses a whole directory to one
-    // marker, hiding creations, deletions and renames within it. Never snapshot these entries.
+    // Compare exact untracked names even under the no-content policy. A collapsed directory
+    // can hide creations, deletions and renames. Keep the original exclusions for verifyAbsent:
+    // a later git add does not establish that a path was absent when the turn began.
     const policy = uf === "no" || uf === "agent" ? "all" : uf;
     let entries = await git.statusPorcelain(project.root, policy, cap, remember);
     if (uf === "normal" && entries.some((e) => e.untracked && e.path.endsWith("/") && !marker(e.path))) {
@@ -415,8 +415,10 @@ export class Capture {
     return projects;
   }
 
-  /** A missing tool target isn't a change until Git confirms a non-ignored result.
-   * Prefer the actual turn-start index over a later tool preimage for formerly tracked files. */
+  /**
+   * Include a new tool target only if Git sees a non-ignored file or a tracked change.
+   * Prefer the original index entry over a later tool sample for formerly tracked files.
+   */
   private async includeTargets(run: Observation, b: ProjectBefore, paths: Set<string>, fallback: Map<string, IndexEntry>): Promise<void> {
     const present: string[] = [];
     for (const [rel, pre] of b.targets) {
@@ -466,9 +468,9 @@ export class Capture {
     pt.stagingChanged = pt.indexAfterFp !== b.indexFp;
     await this.inspectIndex(run, p, indexAfter, paths, b.modes, false);
 
-    // At turn start every staged, unmerged or raw-only path was observed explicitly (or rejected).
-    // For every other tracked path the *old* stage-0 entry is also its old HEAD tree blob,
-    // even if HEAD moved. No per-file ls-tree/pathspecs and no accidental fallback to today's index.
+    // Staged and converted files already have before-images; unmerged entries abort capture.
+    // For other tracked paths, recover the original bytes from the saved stage-0 entries,
+    // not the live index or the new HEAD.
     const fallback = new Map<string, IndexEntry>();
     for (const e of indexEntries(b.indexRaw)) {
       if (!paths.has(e.path) || b.d0.has(e.path)) continue;

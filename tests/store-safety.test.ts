@@ -234,8 +234,8 @@ test("private state, no symlink/path/hardlink escape including dangling lease an
   assert.equal((await fs.stat(path.join(loose, "state"))).mode & 0o777, 0o700);
   assert.equal((await fs.stat(loose)).mode & 0o777, 0o777, "ancestors are never chmod-ed");
   await relaxed.close();
-  // Owner and permission bits are never a reason to refuse: a state tree that already exists with loose modes is
-  // used as-is and tightened where we own it; only links and non-regular files still fail.
+  // Loose permissions alone must not block a shared store. Tighten modes where permitted
+  // and still reject links and non-regular files.
   const shared = path.join(root, "shared", "state"); await fs.mkdir(path.join(shared, "sessions"), { recursive: true });
   await fs.chmod(shared, 0o777); await fs.writeFile(path.join(shared, "metadata.lock"), "", { mode: 0o666 });
   const lockMode = (await fs.stat(path.join(shared, "metadata.lock"))).mode & 0o777; // 0666 & ~umask

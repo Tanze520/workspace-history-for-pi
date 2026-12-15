@@ -1,7 +1,6 @@
 /**
- * 文案表：每种语言一列（zh / en）。`t("key", { 参数 })` 按 `{参数}` 插值。繁体中文（zh-Hant）在 STRINGS_HANT 里按键逐条给出。
- * 语言来源优先级：config.json（/workspace-history settings） > .pi/settings.json 的 language > 系统 LC_ALL/LANG > 默认 en。
- * zh 是简体；zh_TW / zh_HK / zh-Hant 等区域自动选繁体。
+ * Each STRINGS entry pairs Simplified Chinese with English. STRINGS_HANT supplies Traditional Chinese.
+ * Use the same {name} placeholders in every translation; t() substitutes them at runtime.
  */
 export type Lang = "zh" | "zh-Hant" | "en";
 
@@ -11,7 +10,7 @@ const LANG_ALIASES: ReadonlyMap<string, Lang> = new Map([
   ["en", "en"],
 ]);
 
-/** Accepts the canonical names and common locale spellings (zh_TW, zh-Hant, Hant …); anything else is not a language. */
+/** Map supported language names and locale aliases to a canonical tag, or return undefined. */
 export function canonicalLang(value: unknown): Lang | undefined {
   return typeof value === "string" ? LANG_ALIASES.get(value.toLowerCase().replace(/_/g, "-")) : undefined;
 }
@@ -305,7 +304,7 @@ export const STRINGS = {
 
 export type StringKey = keyof typeof STRINGS;
 
-/** 繁體中文（台灣用語）。每個鍵都必須存在：Record<StringKey, string> 讓漏譯在編譯期就報錯。 */
+/** Require a Traditional Chinese translation for every key at compile time. */
 export const STRINGS_HANT: Record<StringKey, string> = {
   // ---- ui.ts ----
   "undo.filesConv": "檔案 + 對話",
@@ -599,7 +598,10 @@ export function setLang(lang: Lang): void {
   current = canonicalLang(lang) ?? "en";
 }
 
-/** 按系統區域猜測：LC_ALL / LC_MESSAGES / LANG 以 zh 開頭時，zh_TW / zh_HK / zh-MO / zh-Hant 選繁體，其餘選簡體；其它 → en；都沒設 → en（預設） */
+/**
+ * Check LC_ALL, LC_MESSAGES, then LANG. Prefer Traditional Chinese for Hant, TW, HK or MO;
+ * use Simplified Chinese for other Chinese locales and English otherwise.
+ */
 export function detectLang(env: Record<string, string | undefined> = process.env): Lang {
   const locale = env.LC_ALL || env.LC_MESSAGES || env.LANG;
   if (!locale) return "en";

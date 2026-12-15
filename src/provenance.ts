@@ -4,7 +4,7 @@ export type FileTool = "write" | "edit";
 export interface ToolCall {
   id?: string;
   tool: FileTool;
-  /** Exact requested UTF-8 bytes for write, not the text itself. */
+  /** SHA-256 of the UTF-8 content requested by write. The trace never retains the input text. */
   expectedHash?: string;
 }
 
