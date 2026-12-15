@@ -33,6 +33,13 @@ export async function checkedPath(root: string, rel: string): Promise<string> {
   return abs;
 }
 
+/** Compare excluded entries without opening their contents or following symlinks. */
+export async function metadataFingerprint(abs: string): Promise<string> {
+  const st = await fs.lstat(abs, { bigint: true });
+  if (!st.isFile() && !st.isSymbolicLink()) throw new Error(`Unsupported untracked entry: ${abs}`);
+  return [st.dev, st.ino, st.mode, st.size, st.mtimeNs, st.ctimeNs].join(":");
+}
+
 export async function statOrAbsent(abs: string): Promise<Stats | null> {
   try { return await fs.lstat(abs); } catch (error) { if (missing(error)) return null; throw error; }
 }

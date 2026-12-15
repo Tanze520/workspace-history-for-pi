@@ -31,11 +31,16 @@ export interface FileChange {
   /** Older records can name a tool without proving that its writes were continuous. */
   tool?: "edit" | "write";
   origin?: ChangeOrigin;
+  /** Version 2 verifies the expected bytes of every write and edit in the chain. */
+  proofVersion?: 2;
 }
 
 export function changeOrigin(file: FileChange): ChangeOrigin {
   if (file.origin === "mixed") return "mixed";
-  return file.origin === "tool-matched" && (file.tool === "write" || file.tool === "edit") ? "tool-matched" : "unknown";
+  if (file.origin !== "tool-matched") return "unknown";
+  // Unversioned write matches already checked the requested hash; edits did not.
+  if (file.tool === "write" && file.proofVersion === undefined) return "tool-matched";
+  return file.proofVersion === 2 && (file.tool === "write" || file.tool === "edit") ? "tool-matched" : "unknown";
 }
 
 export interface HeadInfo {
@@ -219,6 +224,18 @@ export interface RestoreJournal {
   /** Version 2 resumes forward only. Version 3 can also compensate verified writes in reverse. */
   version?: 2 | 3;
   phase?: "apply" | "compensating";
+  /** One staged no-clobber creation. Its direction survives a switch to compensation. */
+  pendingLink?: {
+    txId: string;
+    index: number;
+    phase: "apply" | "compensating";
+    tmp: string;
+    dev: string;
+    ino: string;
+    sha256: string;
+    type: "file" | "symlink";
+    mode: number;
+  };
   /** File-only commands: identify the application state to finalize after a crash. */
   fileTurn?: { id: string; kind: "undo" | "redo" };
   ops: FileOp[];

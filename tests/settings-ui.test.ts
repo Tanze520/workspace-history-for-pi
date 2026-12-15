@@ -412,6 +412,50 @@ test("标记优先级与多会话：切到 review 后未重载的旧会话被拒
   }
 });
 
+test("TUI: default resolving to direct requires confirmation; cancellation leaves readonly active", async () =>
+  withHarness({ hasUI: true, useCompatibilityDefaults: false }, async (h, root) => {
+    await write(root, ".pi/settings.json", JSON.stringify({ workspaceHistoryForPi: { mode: "direct" } }));
+    const page = h.mountCustom();
+    await h.command("workspace-history", "settings");
+    page.input(DOWN); page.input(ENTER); page.input(ENTER);
+    assert.match(page.text(), /再按 Enter 确认/);
+    assert.equal(h.state()!.settings.mode, "readonly");
+    page.input(ESC);
+    assert.equal(h.state()!.settings.mode, "readonly");
+    page.input(ENTER); page.input(ENTER); page.input(ENTER);
+    await until(() => h.state()!.settings.mode === "direct", "confirmed direct via default");
+    assert.equal((await config(h)).mode, undefined);
+  }));
+
+test("RPC: clearing readonly over a direct default requires approval, even in a stale session", async () =>
+  withHarness({ mode: "rpc", hasUI: true, useCompatibilityDefaults: false }, async (h, root) => {
+    const other = await createHarness({ cwd: root, sessionId: "other", mode: "rpc", hasUI: true, useCompatibilityDefaults: false });
+    try {
+      other.choices.push("模式", "readonly（只读）");
+      await other.command("workspace-history", "settings");
+      assert.equal((await config(h)).mode, "readonly");
+      for (const target of ["default（按 settings.json）", "direct（直接执行）"]) {
+        h.confirms.push(false);
+        h.choices.push("模式", target);
+        await h.command("workspace-history", "settings");
+        assert.equal((await config(h)).mode, "readonly");
+        assert.equal(h.confirms.length, 0);
+      }
+    } finally { await other.fire("session_shutdown", {}); }
+  }, async root => write(root, ".pi/settings.json", JSON.stringify({ workspaceHistoryForPi: { mode: "direct" } }))));
+
+test("RPC: a changed default between selection and save fails closed", async () =>
+  withHarness({ mode: "rpc", hasUI: true, useCompatibilityDefaults: false }, async (h, root) => {
+    h.ctx.ui.select = async (_title, options) => {
+      if (options.includes("模式")) return "模式";
+      await write(root, ".pi/settings.json", JSON.stringify({ workspaceHistoryForPi: { mode: "direct" } }));
+      return "default（按 settings.json）";
+    };
+    await h.command("workspace-history", "settings");
+    assert.equal(h.state()!.settings.mode, "readonly");
+    assert.match(logs(h), /权限范围已变更/);
+  }));
+
 test("改为 readonly 后当前会话立即停止写入，/diff 仍可用", async () => withHarness({ hasUI: true }, async (h, root) => {
   await h.runTurn("edit", () => write(root, "a.c", "agent\n"));
   const page = h.mountCustom();

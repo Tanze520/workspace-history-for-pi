@@ -1,8 +1,10 @@
+import type { Stats } from "node:fs";
 import path from "node:path";
 import { GitRunner, indexEntries } from "./git.ts";
 import { CaptureBudget } from "./capture-budget.ts";
-import { checkIndependent, checkVisibility, convertedPaths, fallbackBlobs, regularMode, trackedTarget, untrackedTargets, verifyAbsent } from "./capture-git.ts";
-import { checkedPath, isWithin, readLink, readRegular, statOrAbsent } from "./capture-io.ts";
+import { checkIndependent, checkVisibility, convertedPaths, fallbackBlobs, regularMode, trackedPaths, trackedTarget, untrackedTargets, verifyAbsent } from "./capture-git.ts";
+import { checkedPath, isWithin, metadataFingerprint, readLink, readRegular, statOrAbsent } from "./capture-io.ts";
+import { expectedEditHash } from "./edit-proof.ts";
 import { checkProject, checkRootFile, checkScope, manifestProjects } from "./workspace.ts";
 import type { Store } from "./store.ts";
 import { ROOT_FILES_REL, projectTurnHasGitChanges, type Content, type FileChange, type HeadInfo, type IndexEntry, type Project, type ProjectTurn, type Scope, type Settings, type TurnRecord, type UntrackedFiles } from "./types.ts";
@@ -26,7 +28,7 @@ interface ProjectBefore {
   stashSha: string | null;
   modes: Map<string, number>;
   ignored: Set<string>;
-  excluded: Set<string>;
+  excluded: Map<string, string>;
   targets: Map<string, ContentInfo>;
   d0: Map<string, ContentInfo>;
 }
@@ -229,7 +231,7 @@ export class Capture {
         return;
       }
       try {
-        const sample = await run.budget.phase(() => this.track(this.observeTarget(run, before, absolute, phase === "start")));
+        const sample = await run.budget.phase(() => this.track(this.observeTarget(run, before, absolute, phase === "start", phase === "start" ? call : undefined)));
         if (!call) return;
         if (!sample) run.trace.invalidate(absolute);
         else if (phase === "start") run.trace.start(absolute, call, sample);
@@ -249,7 +251,7 @@ export class Capture {
     return st;
   }
 
-  private async observeTarget(run: Observation, before: ProjectBefore[], absolute: string, start: boolean): Promise<ContentInfo | undefined> {
+  private async observeTarget(run: Observation, before: ProjectBefore[], absolute: string, start: boolean, call?: ToolCall): Promise<ContentInfo | undefined> {
     if (!path.isAbsolute(absolute) || path.resolve(absolute) !== absolute) throw new Error(`Unsafe absolute tool path: ${absolute}`);
     const owner = this.owner(absolute);
     const b = before.find((item) => item.project === owner) ?? before.find((item) =>
@@ -257,7 +259,7 @@ export class Capture {
     if (!b) return; // outside the selected projects / rootFiles
     const p = b.project, rel = toPosix(path.relative(p.root, absolute));
     await checkScope(this.scope);
-    if (p.rel === ROOT_FILES_REL) return this.snapshot(run, p, rel, false);
+    if (p.rel === ROOT_FILES_REL) return this.snapshot(run, p, rel, { persist: false, call });
     await checkProject(this.scope, p, run.git);
     const st = await this.toolStat(p, rel);
     const tracked = st && await trackedTarget(run.git, p.root, rel);
@@ -265,9 +267,13 @@ export class Capture {
     const retain = start && !tracked && run.untrackedFiles === "agent" && !b.d0.has(rel) && !b.targets.has(rel);
     // A missing path needs no second lookup: do not read a new, possibly excluded file in that window.
     run.budget.path(p.rel, rel);
-    const sample = st ? await this.snapshot(run, p, rel, retain) : ABSENT;
-    if (st && !sample.content) throw new Error(`Tool target disappeared during observation: ${rel}`);
+    const changedEarlier = retain && (st ? await metadataFingerprint(absolute) : undefined) !== b.excluded.get(rel);
+    const sample = st ? await this.snapshot(run, p, rel, { initial: st, persist: retain, call }) : ABSENT;
     if (retain) b.targets.set(rel, sample);
+    if (changedEarlier) {
+      run.gap = true;
+      return; // The tool preimage is not evidence of the original state.
+    }
     return sample;
   }
 
@@ -278,10 +284,34 @@ export class Capture {
     return abs;
   }
 
-  private async snapshot(run: Observation, p: Project, rel: string, persist = true): Promise<ContentInfo> {
+  /** A staged deletion can also name an ignored replacement. Authorize the actual payload
+   * from the live index or an allowed Git-visible untracked path, never from status alone. */
+  private async *snapshots(run: Observation, b: ProjectBefore, paths: Set<string>): AsyncGenerator<[string, ContentInfo]> {
+    const p = b.project, names = [...paths];
+    for (let i = 0; i < names.length; i += 128) {
+      const batch = names.slice(i, i + 128);
+      const stats = await workers(batch, 4, run.budget, async rel => statOrAbsent(await this.filePath(p, rel)));
+      const present = batch.filter((_, index) => stats[index]);
+      const allowed = p.rel === ROOT_FILES_REL ? new Set(present) : await trackedPaths(run.git, p.root, present);
+      if (p.rel !== ROOT_FILES_REL && run.untrackedFiles !== "no") {
+        const others = present.filter(rel => !allowed.has(rel) && (run.untrackedFiles !== "agent" || b.targets.has(rel)));
+        for (const rel of await untrackedTargets(run.git, p.root, others)) allowed.add(rel);
+      }
+      for (const [index, rel] of batch.entries()) {
+        run.budget.check();
+        const initial = stats[index];
+        if (initial && !allowed.has(rel)) throw new Error(`Refusing excluded worktree payload: ${rel}`);
+        yield [rel, initial ? await this.snapshot(run, p, rel, { initial }) : ABSENT];
+      }
+    }
+  }
+
+  private async snapshot(run: Observation, p: Project, rel: string,
+    options: { initial?: Stats; persist?: boolean; call?: ToolCall }): Promise<ContentInfo> {
     run.budget.path(p.rel, rel);
     const abs = await this.filePath(p, rel);
-    const st = await statOrAbsent(abs);
+    // readRegular and readLink verify the same inode and timestamps after authorization.
+    const st = options.initial ?? await statOrAbsent(abs);
     if (!st) return ABSENT;
     if (st.nlink > 1 || (!st.isSymbolicLink() && !st.isFile())) throw new Error(`Unsupported directory, special file or hardlink: ${abs}`);
     const reserve = (n: number) => run.budget.reserve(n, abs);
@@ -290,7 +320,11 @@ export class Capture {
     await this.filePath(p, rel); // recheck ancestors after the read
     run.budget.check();
     // Retain only a fingerprint for intermediate tool samples; store blobs for restorable snapshots.
-    const content = persist ? await this.store.putBlob(data) : { sha256: sha256(data), size: data.length };
+    if (options.call?.tool === "edit" && !link) {
+      options.call.expectedHash = expectedEditHash(data, options.call.edits, this.settings.maxFileBytes);
+      run.budget.check();
+    }
+    const content = options.persist === false ? { sha256: sha256(data), size: data.length } : await this.store.putBlob(data);
     return link ? { content, type: "symlink", binary: false } : { content, type: "file", mode: st.mode & 0o7777, binary: isBinary(data) };
   }
 
@@ -317,17 +351,15 @@ export class Capture {
       // Let Git enumerate descendants with its own ignore/nested-worktree semantics.
       entries = await git.statusPorcelain(project.root, "all", cap, remember);
     }
-    const paths = new Set<string>();
+    const paths = new Set<string>(), excluded: string[] = [];
     for (const e of entries) {
       if (e.unmerged) throw new Error(`Unmerged Git index: ${e.path}`);
       if (e.untracked && marker(e.path)) continue;
       if ((uf === "no" || uf === "agent") && e.untracked) {
         if (e.path.endsWith("/")) throw new Error(`Incomplete Git status: embedded repository ${e.path}`);
         budget.path(project.rel, e.path);
-        if (before) {
-          remember!(e.path); // for verifyAbsent; do not consume this set during the comparison
-          b.excluded.add(e.path);
-        } else if (!b.excluded.delete(e.path) && !b.targets.has(e.path)) run.gap = true;
+        if (before) remember!(e.path); // Keep exclusions separate for verifyAbsent.
+        excluded.push(e.path);
         continue;
       }
       for (const rel of e.origPath ? [e.path, e.origPath] : [e.path]) {
@@ -337,7 +369,18 @@ export class Capture {
         paths.add(rel);
       }
     }
-    if (!before) for (const rel of b.excluded) {
+    // No file bytes are read for these paths. A changed stamp is a gap, not a restore target.
+    await workers(excluded, 4, budget, async rel => {
+      const stamp = await metadataFingerprint(await this.filePath(project, rel));
+      if (before) {
+        budget.reserve(Buffer.byteLength(stamp) + 32, "untracked metadata", false);
+        b.excluded.set(rel, stamp);
+      } else {
+        if (!b.targets.has(rel) && b.excluded.get(rel) !== stamp) run.gap = true;
+        b.excluded.delete(rel);
+      }
+    });
+    if (!before) for (const rel of b.excluded.keys()) {
       if (!b.targets.has(rel)) { run.gap = true; break; }
     }
     return paths;
@@ -390,7 +433,7 @@ export class Capture {
     const inputs = [...this.scope.projects];
     if (this.scope.rootFiles?.length) inputs.push({ root: this.scope.workspaceRoot, rel: ROOT_FILES_REL, key: "_root_files" });
     const projects = await workers(inputs, this.settings.maxConcurrency, budget, async (project) => {
-      const b: ProjectBefore = { project, head: NO_HEAD, refsBefore: new Map(), indexRaw: Buffer.alloc(0), indexFp: "", stashSha: null, modes: new Map(), ignored: new Set(), excluded: new Set(), targets: new Map(), d0: new Map() };
+      const b: ProjectBefore = { project, head: NO_HEAD, refsBefore: new Map(), indexRaw: Buffer.alloc(0), indexFp: "", stashSha: null, modes: new Map(), ignored: new Set(), excluded: new Map(), targets: new Map(), d0: new Map() };
       let paths: Set<string>;
       if (project.rel === ROOT_FILES_REL) {
         if (this.scope.kind !== "repo" || project.root !== this.scope.workspaceRoot || !this.scope.rootFiles?.length) throw new Error("Invalid rootFiles scope");
@@ -407,7 +450,7 @@ export class Capture {
         b.stashSha = await git.stashSha(project.root);
         await this.inspectIndex(run, project, b.indexRaw, paths, b.modes, true);
       }
-      for (const rel of paths) b.d0.set(rel, await this.snapshot(run, project, rel));
+      for await (const [rel, pre] of this.snapshots(run, b, paths)) b.d0.set(rel, pre);
       if (project.rel !== ROOT_FILES_REL) await checkProject(this.scope, project, git);
       return b;
     });
@@ -447,7 +490,7 @@ export class Capture {
     if (p.rel === ROOT_FILES_REL) {
       if (b.d0.size !== this.scope.rootFiles?.length || !this.scope.rootFiles.every((name) => b.d0.has(name))) throw new Error("rootFiles scope changed");
       for (const [rel, pre] of b.d0) {
-        const post = await this.snapshot(run, p, rel);
+        const post = await this.snapshot(run, p, rel, {});
         if (!same(pre, post)) pt.files.push(change(rel, pre, post, "snapshot"));
       }
       return pt;
@@ -482,8 +525,8 @@ export class Capture {
     const added = [...paths].filter((rel) => !b.d0.has(rel) && !fallback.has(rel));
     verifyAbsent(b.ignored, added, budget.check);
     const blobs = await fallbackBlobs(git, root, [...fallback.values()], budget, this.store, this.settings.maxGitOutputBytes);
-    for (const rel of paths) {
-      const post = await this.snapshot(run, p, rel), d0 = b.d0.get(rel), e = fallback.get(rel);
+    for await (const [rel, post] of this.snapshots(run, b, paths)) {
+      const d0 = b.d0.get(rel), e = fallback.get(rel);
       const pre: ContentInfo = d0 ?? (e ? { ...blobs.get(e.sha)!, type: e.mode === "120000" ? "symlink" : "file", mode: b.modes.get(e.path) ?? regularMode(e.mode) } : ABSENT);
       const f = change(rel, pre, post, d0 ? "snapshot" : e ? (pt.headMoved ? "headBefore" : "index") : "absent");
       if (!same(pre, post)) pt.files.push(f);

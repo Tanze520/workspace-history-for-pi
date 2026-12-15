@@ -31,18 +31,25 @@ export async function checkIndependent(git: GitRunner, parent: string, children:
 
 /** Never read an ignored/excluded payload just because a file tool named the path. */
 export async function trackedTarget(git: GitRunner, root: string, rel: string): Promise<boolean> {
-  const r = await git.checked(root, ["--literal-pathspecs", "ls-files", "--cached", "-z", "--", rel]);
-  return r.stdout.equals(Buffer.from(rel + "\0"));
+  return (await trackedPaths(git, root, [rel])).has(rel);
+}
+
+export async function trackedPaths(git: GitRunner, root: string, names: string[]): Promise<Set<string>> {
+  return listedPaths(git, root, names, ["--cached"]);
 }
 
 /** Ask Git for exact, non-ignored untracked targets only. Never expand an arbitrary tool path as a glob. */
 export async function untrackedTargets(git: GitRunner, root: string, names: string[]): Promise<Set<string>> {
+  return listedPaths(git, root, names, ["--others", "--exclude-standard"]);
+}
+
+async function listedPaths(git: GitRunner, root: string, names: string[], flags: string[]): Promise<Set<string>> {
   const result = new Set<string>();
   for (const batch of pathBatches(names)) {
     const exact = new Set(batch);
-    const r = await git.checked(root, ["--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z", "--", ...batch]);
+    const r = await git.checked(root, ["--literal-pathspecs", "ls-files", ...flags, "-z", "--", ...batch]);
     for (const name of nulFields(r.stdout)) {
-      if (!exact.has(name)) throw new Error(`Unexpected untracked directory or tool path: ${name}`);
+      if (!exact.has(name)) throw new Error(`Unexpected Git path: ${name}`);
       result.add(name);
     }
   }

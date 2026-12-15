@@ -83,12 +83,14 @@ async function sessionNames(f: StoreFiles): Promise<string[]> {
   return names;
 }
 
-async function sessionRoots(f: StoreFiles, dir: string, mark: (r: Ref) => void): Promise<void> {
+async function sessionRoots(f: StoreFiles, dir: string, mark: (r: Ref) => void, stages?: Array<() => Promise<void>>): Promise<void> {
   for (const name of await fs.readdir(dir)) {
     const file = path.join(dir, name);
     if (name === "lease.json" || name === "lease.lock") continue; // inspected under this lock
     if (name === "rescue") { await f.directory(file); continue; } // independent full copies, not blob refs
-    if (name === "started-at") {
+    if (name === "redo-retired") {
+      if (!SHA.test(decode(await f.read(file, 64)))) throw new Error(`Invalid redo retirement: ${file}`);
+    } else if (name === "started-at") {
       if (!Number.isFinite(Date.parse(decode(await f.read(file))))) throw new Error(`Invalid started-at: ${dir}`);
     } else if (name === "turns.jsonl") {
       const history = parseTurns(await f.read(file, STORE_LIMITS.turnsFile), file);
@@ -113,7 +115,9 @@ async function sessionRoots(f: StoreFiles, dir: string, mark: (r: Ref) => void):
         additionalRefs(j, mark);
       }
     } else {
-      // Includes repair backups and interrupted metadata writes. Never assume their refs are dead.
+      const cleanup = await f.journalStageCleanup(file);
+      if (cleanup) { stages?.push(cleanup); continue; }
+      // Includes repair backups and other interrupted metadata writes. Never assume their refs are dead.
       throw new Error(`Unreviewed session metadata (back up and inspect offline): ${file}`);
     }
   }
@@ -136,6 +140,7 @@ export async function garbage(f: StoreFiles): Promise<{ removed: number; bytes: 
   await noPendingPrune(f);
   await readUsage(f); // corrupted accounting is not permission to delete anything
   await readUsage(f, "log");
+  const stages: Array<() => Promise<void>> = [];
   const refs = new Map<string, number>();
   const mark = (r: Ref) => {
     if (refs.has(r.sha256) && refs.get(r.sha256) !== r.size) throw new Error(`Conflicting blob sizes: ${r.sha256}`);
@@ -145,9 +150,11 @@ export async function garbage(f: StoreFiles): Promise<{ removed: number; bytes: 
     const dir = path.join(f.root, "sessions", name);
     if ((await inspectLease(f, dir))?.status !== "closed") throw new Error(`Active, interrupted or unmanaged session; refusing GC: ${name}`);
     assertIdleGuard(dir);
-    await sessionRoots(f, dir, mark);
+    await f.journalExists(path.join(dir, "restore-journal.json")); // Finish a verified pair before listing roots.
+    await sessionRoots(f, dir, mark, stages);
   }
-  // Validate ALL roots and the complete object inventory before the first unlink.
+  // Validate ALL roots and the complete object inventory before sweeping.
+  await f.stateUsage(); // Do not silently replace damaged accounting during reconciliation.
   const all = await inventory(f);
   const seen = new Set<string>();
   const dead: ObjectEntry[] = [];
@@ -162,10 +169,12 @@ export async function garbage(f: StoreFiles): Promise<{ removed: number; bytes: 
   if (seen.size !== refs.size) throw new Error("Missing referenced blob; refusing GC");
   const logs = await logInventory(f);
   let bytes = 0;
+  for (const cleanup of stages) await cleanup();
   for (const o of dead) { await f.unlink(o.file); bytes += o.bytes; }
+  // A crashed reservation may fill the quota. Reconcile before the two accounted replacements.
+  await f.reconcileStateUsage();
   await setUsage(f, kept); // after durable deletions; an interruption is safe to rerun
   await setUsage(f, logs, "log");
-  await f.reconcileStateUsage();
   return { removed: dead.length, bytes };
 }
 
@@ -210,7 +219,7 @@ export async function prune(f: StoreFiles, current: string, retain: number): Pro
     if (name === current) continue;
     const dir = path.join(root, name);
     const lease = await inspectLease(f, dir);
-    if (lease?.status !== "closed" || await optional(() => f.stat(path.join(dir, "restore-journal.json")))) continue;
+    if (lease?.status !== "closed" || await f.journalExists(path.join(dir, "restore-journal.json"))) continue;
     assertIdleGuard(dir);
     candidates.push({ name, at: lease.at }); // time ranks *proven closed* sessions only
   }

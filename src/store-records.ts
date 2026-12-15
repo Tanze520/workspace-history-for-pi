@@ -54,6 +54,37 @@ export function verifyGcTurn(t: TurnRecord, session: string): void {
   }
 }
 
+const linkName = /^\.wsfp-restore-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const device = /^(?:0|[1-9][0-9]{0,19})$/;
+
+/** The cursor can point at an unrecorded apply, or just past the last completed apply. */
+export function validatePendingLink(j: RestoreJournal): void {
+  const p = j.pendingLink;
+  if (p === undefined) return;
+  const invalid = () => new Error("Invalid restore journal pending link");
+  if (!p || !j.txId || typeof j.txId !== "string" || j.txId.length > 256 || p.txId !== j.txId ||
+      !(j.version === 2 && (j.phase === undefined || j.phase === "apply") ||
+        j.version === 3 && (j.phase === "apply" || j.phase === "compensating")) ||
+      !Number.isSafeInteger(p.index) || !j.ops[p.index] || (p.type !== "file" && p.type !== "symlink") ||
+      typeof p.sha256 !== "string" || !SHA.test(p.sha256) ||
+      typeof p.tmp !== "string" || !linkName.test(p.tmp) ||
+      typeof p.dev !== "string" || !device.test(p.dev) || typeof p.ino !== "string" || !device.test(p.ino) || p.ino === "0" ||
+      !Number.isInteger(p.mode) || p.mode < 0 || p.mode > 0o7777) throw invalid();
+  const op = j.ops[p.index];
+  const reverse = p.phase === "compensating";
+  // An interrupted forward create keeps its original proof while compensation removes it.
+  if (reverse) {
+    if (j.phase !== "compensating" || (p.index !== j.done && p.index !== j.done - 1) || op.write !== null ||
+        op.expected?.sha256 !== p.sha256 || op.expected.type !== p.type) throw invalid();
+  } else if (p.phase !== "apply" || p.index !== j.done || op.expected !== null) throw invalid();
+  const content = reverse ? op.rescue : op.write;
+  const mode = reverse ? op.rescueMode : op.mode;
+  if (!content || p.sha256 !== content.sha256 || p.type !== (reverse ? op.rescueType : op.type) ||
+      (p.type === "file" && process.platform !== "win32" && p.mode !== (mode ?? 0o644))) throw invalid();
+  const sibling = op.path.slice(0, op.path.lastIndexOf("/") + 1).toLowerCase() + p.tmp;
+  if (j.ops.some((other) => other.project === op.project && other.path.toLowerCase() === sibling)) throw invalid();
+}
+
 export function journalRefs(j: RestoreJournal): Ref[] {
   if (!j || !Array.isArray(j.ops) || !Number.isSafeInteger(j.done) || j.done < 0 || j.done > j.ops.length ||
     (j.txId !== undefined && (typeof j.txId !== "string" || !j.txId || j.txId.length > 256))) throw new Error("Invalid restore journal");
@@ -69,6 +100,7 @@ export function journalRefs(j: RestoreJournal): Ref[] {
     ref(op.write, out); // expected.sha256 describes workspace contents, NOT a stored blob
     if (op.rescue !== undefined) ref(op.rescue, out);
   }
+  validatePendingLink(j);
   return out;
 }
 

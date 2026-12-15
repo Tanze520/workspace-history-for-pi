@@ -10,7 +10,7 @@ import type { TurnRecord } from "../../src/types.ts";
 
 const extension = fileURLToPath(new URL("../../extensions/index.ts", import.meta.url));
 const file = "sample.txt", prompt = "Update the same file again.";
-const versions = ["v0\r\n", "v1: 一\r\n", "v2: 二"];
+const versions = ["v0\r\n", "\ufeffv1: 一\r\n", "\ufeffv2: 二\r\nlast"];
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
 
 /** Commands may append private redo markers to the landed leaf; they must not add or lose any conversation IDs. */
@@ -53,13 +53,17 @@ export async function runGate(manifest: string): Promise<void> {
   const from = pathToFileURL(manifest).href;
   const sdk: typeof import("@earendil-works/pi-coding-agent") = await import(import.meta.resolve("@earendil-works/pi-coding-agent", from));
   const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import(import.meta.resolve("@earendil-works/pi-ai", from));
-  // The faux provider scripts only the model stream. Pi runs its real write tool.
+  // The faux provider scripts only the model stream. Pi runs its real write and edit tools.
   const faux = fauxProvider({ provider: "wsfp-offline", api: "wsfp-scripted", tokenSize: { min: 64, max: 64 } });
   const modelRuntime = await sdk.ModelRuntime.create({ authPath: path.join(agentDir, "auth.json"), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
   modelRuntime.registerNativeProvider(faux.provider);
   for (const n of [1, 2]) {
+    const call = n === 1 ? fauxToolCall("write", { path: file, content: versions[1] }, { id: "write-1" }) :
+      fauxToolCall("edit", { path: file, edits: [
+        { oldText: "一\n", newText: "二\nlast" }, { oldText: "v1", newText: "v2" },
+      ] }, { id: "edit-2" });
     faux.appendResponses([
-      fauxAssistantMessage(fauxToolCall("write", { path: file, content: versions[n] }, { id: `write-${n}` }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(call, { stopReason: "toolUse" }),
       fauxAssistantMessage(`finished ${n}`),
     ]);
   }
@@ -77,7 +81,7 @@ export async function runGate(manifest: string): Promise<void> {
         noPromptTemplates: true, noThemes: true,
       } });
       assert.ok(settingsManager.isProjectTrusted());
-      const result = await sdk.createAgentSessionFromServices({ ...options, services, model: faux.getModel(), thinkingLevel: "off", tools: ["write"] });
+      const result = await sdk.createAgentSessionFromServices({ ...options, services, model: faux.getModel(), thinkingLevel: "off", tools: ["write", "edit"] });
       assert.deepEqual(result.extensionsResult.errors, []);
       assert.deepEqual(result.extensionsResult.extensions.map(e => e.resolvedPath), [extension]);
       return { ...result, services, diagnostics: services.diagnostics };
@@ -128,7 +132,8 @@ export async function runGate(manifest: string): Promise<void> {
       assert.deepEqual(errors, [], `host extension errors during turn ${n}`);
       assert.equal(session.getLastAssistantText(), `finished ${n}`);
       assert.equal(faux.state.callCount, n * 2);
-      assert.equal(toolEnds[n - 1], `write-${n}:write:false`);
+      const tool = n === 1 ? "write" : "edit";
+      assert.equal(toolEnds[n - 1], `${tool}-${n}:${tool}:false`);
       await assertBytes(n);
       const branch = manager.getBranch();
       const users = branch.filter(e => e.type === "message" && e.message.role === "user");
@@ -146,7 +151,7 @@ export async function runGate(manifest: string): Promise<void> {
       const expected = { seq: n, sessionId: manager.getSessionId(), prompt, userEntryId: user.id,
         beforeLeafId: user.parentId ?? "", finalLeafId: final.id, anchorVersion: 2, canUndoConversation: true };
       assert.partialDeepStrictEqual(turn, expected);
-      assert.equal(turn.projects[0].files[0].origin, "tool-matched", "the real host paired the write call and result");
+      assert.partialDeepStrictEqual(turn.projects[0].files[0], { tool, origin: "tool-matched", proofVersion: 2 });
       assert.partialDeepStrictEqual(anchor.data, { id: turn.id, userEntryId: user.id, finalLeafId: final.id, anchorVersion: 2 });
       assert.equal(anchor.parentId, final.id);
       assert.deepEqual(turn.projects.flatMap(p => p.files.map(f => [p.project, f.path, f.before?.sha256, f.after?.sha256])),

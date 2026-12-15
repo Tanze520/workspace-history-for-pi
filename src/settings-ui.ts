@@ -32,6 +32,7 @@ export interface SettingsView {
   enabled: boolean; enabledFromFlag: boolean;
   language: Lang; languageFromFlag: boolean;
   mode: Mode; modeFromFlag: boolean;
+  workspaceMode?: Mode;
   /** Preview of the values that will apply on the next /reload, in display order. */
   file: SettingsFileRow[];
 }
@@ -41,7 +42,7 @@ export interface SettingsModel {
   setEnabled(value: boolean): Promise<void>;
   setLanguage(value: Lang): Promise<void>;
   /** undefined clears the flag written here and falls back to `mode` in settings.json. */
-  setMode(value: Mode | undefined): Promise<void>;
+  setMode(value: Mode | undefined, confirmedDirect: boolean, inherited?: Mode): Promise<void>;
   /** Save a local override, or clear it to inherit the workspace value. */
   setFile?(key: string, value: string | undefined): Promise<void>;
 }
@@ -82,19 +83,25 @@ class ModeMenu {
   private readonly kit: Kit;
   private readonly theme: ThemeLike;
   private list: SelectList;
-  private confirming = false;
-  onSelect?: (mode: Mode | undefined) => void;
+  private confirming?: string;
+  private readonly inherited: Mode;
+  onSelect?: (mode: Mode | undefined, confirmed: boolean) => void;
   onCancel?: () => void;
-  constructor(kit: Kit, theme: ThemeLike, current: Mode, fromFlag: boolean) {
+  constructor(kit: Kit, theme: ThemeLike, current: Mode, fromFlag: boolean, inherited: Mode) {
+    this.inherited = inherited;
     this.kit = kit; this.theme = theme;
     this.list = this.build(fromFlag ? current : "default");
   }
   private items(): SelectItem[] {
     return [...MODES.map((mode) => ({
       value: mode,
-      label: mode === "direct" && this.confirming ? t("settings.modeConfirm") : modeLabel(mode),
-      description: mode === "direct" && this.confirming ? t("settings.modeConfirm.desc") : t(`settings.modeDesc.${mode}`),
-    })), { value: "default", label: t("settings.modeDefault"), description: t("settings.modeDefault.desc") }];
+      label: this.confirming === mode ? t("settings.modeConfirm") : modeLabel(mode),
+      description: this.confirming === mode ? t("settings.modeConfirm.desc") : t(`settings.modeDesc.${mode}`),
+    })), {
+      value: "default",
+      label: this.confirming === "default" ? t("settings.modeConfirm") : t("settings.modeDefault"),
+      description: `${this.inherited} · ${t("settings.modeDefault.desc")}`,
+    }];
   }
   private selected(): string { return this.list.getSelectedItem()?.value ?? "readonly"; }
   private build(selected: string): SelectList {
@@ -103,12 +110,17 @@ class ModeMenu {
     const list = new this.kit.SelectList(items, items.length, listTheme(this.theme), { minPrimaryColumnWidth: 22, maxPrimaryColumnWidth: 44 });
     list.setSelectedIndex(Math.max(0, items.findIndex((item) => item.value === selected)));
     list.onSelect = (item) => {
-      if (item.value === "direct" && !this.confirming) { this.confirming = true; this.list = this.build("direct"); return; }
-      this.onSelect?.(item.value === "default" ? undefined : item.value as Mode);
+      const mode = item.value === "default" ? undefined : item.value as Mode;
+      if ((mode ?? this.inherited) === "direct" && this.confirming !== item.value) {
+        this.confirming = item.value;
+        this.list = this.build(item.value);
+        return;
+      }
+      this.onSelect?.(mode, this.confirming === item.value);
     };
     list.onCancel = () => this.onCancel?.();
-    // Moving off the direct row withdraws the pending confirmation.
-    list.onSelectionChange = () => { if (this.confirming) { this.confirming = false; this.list = this.build(this.selected()); } };
+    // Confirmation applies only to the row on which it was requested.
+    list.onSelectionChange = () => { if (this.confirming) { this.confirming = undefined; this.list = this.build(this.selected()); } };
     return list;
   }
   handleInput(data: string): void { this.list.handleInput(data); }
@@ -272,8 +284,9 @@ class SettingsPage {
   private async activate(id: SwitchId): Promise<void> {
     if (this.busy) return;
     if (id === "mode") {
-      const menu = new ModeMenu(this.kit, this.theme, this.view.mode, this.view.modeFromFlag);
-      menu.onSelect = (mode) => { this.menu = undefined; void this.apply(() => this.model.setMode(mode)); };
+      const inherited = this.view.workspaceMode ?? "readonly";
+      const menu = new ModeMenu(this.kit, this.theme, this.view.mode, this.view.modeFromFlag, inherited);
+      menu.onSelect = (mode, confirmed) => { this.menu = undefined; void this.apply(() => this.model.setMode(mode, confirmed, inherited)); };
       menu.onCancel = () => { this.menu = undefined; this.root = this.rebuild(); };
       this.menu = menu;
       this.root = this.rebuild();
@@ -482,12 +495,14 @@ async function dialogFlow(ctx: CtxLike, model: SettingsModel, view: SettingsView
     } else if (row.id === "mode") {
       const labels = [...MODES.map(modeLabel), t("settings.modeDefault")];
       value = await selectChoice(ctx, t("settings.pickValue", { name: row.label }), labels);
-      const mode = MODES[labels.indexOf(value ?? "")];
-      if (mode === "direct" && view.mode !== "direct" && !(await confirmAction(ctx, t("mode.directTitle"), t("mode.directConfirm")))) {
+      if (!value) return;
+      const mode = MODES[labels.indexOf(value)];
+      const direct = (mode ?? view.workspaceMode) === "direct";
+      if (direct && !(await confirmAction(ctx, t("mode.directTitle"), t("mode.directConfirm")))) {
         notify(ctx, t("mode.kept", { mode: view.mode, name: t(`mode.name.${view.mode}`) }));
         return;
       }
-      if (value) await model.setMode(mode);
+      await model.setMode(mode, direct, view.workspaceMode);
     } else {
       const labels = LANGUAGES.map(languageLabel);
       value = await selectChoice(ctx, t("settings.pickValue", { name: row.label }), labels);

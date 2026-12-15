@@ -4,7 +4,9 @@ export type FileTool = "write" | "edit";
 export interface ToolCall {
   id?: string;
   tool: FileTool;
-  /** SHA-256 of the UTF-8 content requested by write. The trace never retains the input text. */
+  /** Used only at capture time to predict the result from the pre-call snapshot. */
+  edits?: unknown;
+  /** SHA-256 of the exact bytes expected from write or edit. */
   expectedHash?: string;
 }
 
@@ -17,7 +19,7 @@ interface Sample {
 interface Chain {
   first?: string;
   last?: string;
-  pending?: ToolCall & { modeBefore?: number };
+  pending?: Pick<ToolCall, "id" | "tool" | "expectedHash"> & { modeBefore?: number };
   tool?: FileTool;
   uncertain: boolean;
   mixed: boolean;
@@ -47,7 +49,8 @@ export class ToolTrace {
     if (c.pending || (c.last !== undefined && c.last !== before)) c.mixed = true;
     if (sample.type !== "file") c.uncertain = true;
     c.first ??= before;
-    c.pending = { ...call, modeBefore: sample.mode };
+    const { id, tool, expectedHash } = call;
+    c.pending = { id, tool, expectedHash, modeBefore: sample.mode };
   }
 
   accepts(path: string, result: ToolCall): boolean {
@@ -70,7 +73,8 @@ export class ToolTrace {
       c.uncertain = true;
       return;
     }
-    if (call.tool === "write" && call.expectedHash !== sample.content.sha256) c.mixed = true;
+    if (call.expectedHash === undefined) c.uncertain = true;
+    else if (call.expectedHash !== sample.content.sha256) c.mixed = true;
     if (call.modeBefore !== undefined && call.modeBefore !== sample.mode) c.mixed = true;
     c.pending = undefined;
     c.tool = call.tool;
@@ -87,6 +91,7 @@ export class ToolTrace {
     } else if (c.tool && !c.uncertain && !c.pending) {
       file.tool = c.tool;
       file.origin = "tool-matched";
+      file.proofVersion = 2;
     }
   }
 }

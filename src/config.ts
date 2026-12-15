@@ -1,9 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { OperationMode, Settings, Storage } from "./types.ts";
 import { canonicalLang, detectLang, type Lang } from "./i18n.ts";
 import { exists, Mutex, readContent } from "./util.ts";
 import { StoreFiles } from "./store-fs.ts";
+import { metadata } from "./store-lock.ts";
 import { parseOptions, type OptionKey } from "./settings-options.ts";
 
 export const STATE_DIR_NAME = "workspace-history-for-pi";
@@ -202,13 +204,24 @@ export async function applyModeFlag(storage: Storage): Promise<void> {
   if (flag) storage.settings.mode = flag;
 }
 
+/** Read both fields from the same atomic config snapshot. Old files have no epoch. */
+export async function recordingPolicy(storage: Storage): Promise<{ enabled: boolean; epoch?: string }> {
+  const data = await readConfig(storage.configPath);
+  if (data.recordingEpoch !== undefined && typeof data.recordingEpoch !== "string") throw new Error("Invalid recording epoch");
+  return {
+    enabled: typeof data.enabled === "boolean" ? data.enabled : storage.settings.enabled,
+    epoch: data.recordingEpoch,
+  };
+}
+
 export async function isFeatureEnabled(storage: Storage): Promise<boolean> {
-  const flag = await readEnabledFlag(storage.configPath);
-  return flag === undefined ? storage.settings.enabled : flag;
+  return (await recordingPolicy(storage)).enabled;
 }
 
 export async function setEnabledFlag(storage: Storage, enabled: boolean): Promise<void> {
-  await writeConfig(storage, { enabled });
+  // Serialize revocation with blob and turn publication, including across Pi processes.
+  const files = new StoreFiles(storage.stateDir, undefined, storage.settings.maxStateBytes);
+  await metadata(files, () => writeConfig(storage, { enabled, recordingEpoch: randomUUID() }));
 }
 
 export async function setLanguageFlag(storage: Storage, language: Lang): Promise<void> {

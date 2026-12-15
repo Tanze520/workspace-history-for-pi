@@ -24,7 +24,8 @@ async function fixture(t: TestContext, settings: Partial<Settings> = {}, hasUI =
   };
   let counter = 0;
   const start = async (path: string, content: string, toolName = "write") => {
-    const event = { toolCallId: `call-${++counter}`, toolName, input: { path, ...(toolName === "write" ? { content } : {}) } };
+    const input = toolName === "write" ? { path, content } : { path, edits: [{ oldText: await read(root, path), newText: content }] };
+    const event = { toolCallId: `call-${++counter}`, toolName, input };
     await h.fire("tool_call", event);
     return async (isError = false) => h.fire("tool_result", { ...event, isError });
   };
@@ -79,17 +80,19 @@ test("partial coverage allows explicit recorded paths but never falls through to
   assert.equal(await read(root, "not-captured"), "private");
 });
 
-for (const timing of ["before", "between", "after", "during"] as const) {
-  test(`mixed: a save ${timing} tool writes is not authorized by a successful path match`, async (t) => {
+for (const timing of ["before", "between", "after", "during write", "during edit"] as const) {
+  test(`mixed: an external save breaks tool coverage (${timing})`, async (t) => {
     const { h, root, tool, start, origin, resume } = await fixture(t, {}, true);
     await h.runTurn("mixed", async () => {
       if (timing === "before") await write(root, "a.c", "human before");
-      if (timing === "during") {
-        const finish = await start("a.c", "agent");
+      if (timing === "during write" || timing === "during edit") {
+        const finish = await start("a.c", "agent", timing === "during edit" ? "edit" : "write");
+        await write(root, "a.c", "agent");
+        // The tool succeeded, but an editor saved before the result was sampled.
         await write(root, "a.c", "editor during");
         await finish();
       } else {
-        await tool("a.c", "agent");
+        await tool("a.c", "agent", "edit");
         if (timing === "between") await write(root, "a.c", "human between");
         await tool("a.c", "final", "edit");
         if (timing === "after") await write(root, "a.c", "editor after");
@@ -119,6 +122,7 @@ test("a continuous edit chain can be undone and redone; an edit after settlement
     await tool("a.c", "second", "edit");
   });
   assert.equal(origin("a.c"), "tool-matched");
+  assert.equal(h.state()!.turns[0].projects[0].files[0].proofVersion, 2);
   await h.command("undo", "--files-only");
   assert.equal(await read(root, "a.c"), "int a;\n");
   await h.command("redo");
@@ -126,6 +130,20 @@ test("a continuous edit chain can be undone and redone; an edit after settlement
   await write(root, "a.c", "external");
   await h.command("undo", "--files-only --safe-only");
   assert.equal(await read(root, "a.c"), "external");
+});
+
+test("a successful fuzzy edit stays unknown even after a verified write", async (t) => {
+  const { h, root, tool, origin } = await fixture(t);
+  await h.runTurn("fuzzy", async () => {
+    const event = { toolName: "edit", toolCallId: "fuzzy", input: { path: "a.c", edits: [{ oldText: "int a;  \n", newText: "A" }] } };
+    await h.fire("tool_call", event);
+    await write(root, "a.c", "A");
+    await h.fire("tool_result", { ...event, isError: false });
+    await tool("a.c", "final");
+  });
+  assert.equal(origin("a.c"), "unknown");
+  await h.command("undo", "--files-only --safe-only");
+  assert.equal(await read(root, "a.c"), "final");
 });
 
 for (const reason of ["failed", "overlap", "missing-result", "orphan-result", "wrong-id"] as const) {
@@ -205,6 +223,23 @@ test("TUI offers a safe subset and a read-only preview instead of overwriting a 
   await h.command("redo");
   assert.equal(await read(root, "a.c"), "A");
   assert.equal(await read(root, "other"), "human");
+});
+
+test("safe-only skips unversioned edit matches but honors verified legacy writes", async (t) => {
+  const { h, root, tool } = await fixture(t);
+  await h.runTurn("legacy", async () => {
+    await tool("a.c", "edited", "edit");
+    await tool("new.txt", "written");
+  });
+  const files = h.state()!.turns[0].projects[0].files;
+  assert.equal(files.length, 2);
+  for (const file of files) {
+    assert.equal(file.origin, "tool-matched");
+    delete file.proofVersion;
+  }
+  await h.command("undo", "--files-only --safe-only");
+  assert.equal(await read(root, "a.c"), "edited");
+  await assert.rejects(read(root, "new.txt"), { code: "ENOENT" });
 });
 
 test("legacy tool labels without proof are unknown; changed evidence invalidates a reviewed digest", async (t) => {

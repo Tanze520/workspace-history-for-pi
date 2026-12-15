@@ -1,9 +1,9 @@
 import path from "node:path";
-import { COVERAGE, conversationRecord, fileName, isObservation, loadHistory, markFiles, matchedSubset, parseFlags, pathsOf, redoTurn, saveHistory, subset, undoTarget, type Observation, type Undone } from "./history.ts";
+import { COVERAGE, conversationRecord, fileName, isObservation, markFiles, matchedSubset, parseFlags, pathsOf, redoTurn, restoreApplicationState, saveHistory, subset, undoTarget, type Observation, type Undone } from "./history.ts";
 import { optionRows, parseOption } from "./settings-options.ts";
 import type { AgentSettledEvent, BeforeAgentStartEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext, SessionBeforeTreeEvent, SessionShutdownEvent, SessionStartEvent, SessionTreeEvent, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import { Capture } from "./capture.ts";
-import { DEFAULT_SETTINGS, applyModeFlag, isFeatureEnabled, readEnabledFlag, readLanguageFlag, readModeFlag, readOptions, resolveLanguage, resolveStorage, setEnabledFlag, setLanguageFlag, setModeFlag, setOption } from "./config.ts";
+import { DEFAULT_SETTINGS, applyModeFlag, isFeatureEnabled, readEnabledFlag, readLanguageFlag, readModeFlag, readOptions, recordingPolicy, resolveLanguage, resolveStorage, setEnabledFlag, setLanguageFlag, setModeFlag, setOption } from "./config.ts";
 import { fileLabel, renderFilePatch, summarizeTurn } from "./diff.ts";
 import { GitRunner } from "./git.ts";
 import { assertNoPendingGitIntent, withGitCompound, planCheckoutBefore, planRestoreIndex, planUndoCommit, rescueSnapshot, type ActionDeps, type GitActionPlan } from "./git-actions.ts";
@@ -36,6 +36,8 @@ export interface SessionState {
   capture: Capture | null;
   settings: Settings;
   enabled: boolean;
+  recordingEpoch?: string;
+  changingRecording?: boolean;
   generation: number;
   turns: TurnRecord[];
   seq: number;
@@ -180,6 +182,33 @@ export class Runtime {
     return storage;
   }
 
+  /** Only a new turn may bind a new epoch. An off/on cycle must invalidate in-flight captures. */
+  private async checkRecording(st: SessionState, ctx: ExtensionContext, begin = false): Promise<boolean> {
+    if (st.changingRecording) return false;
+    const generation = st.generation;
+    let enabled = false, epoch: string | undefined;
+    try {
+      if (!ctx.isProjectTrusted()) throw new Error(t("safe.untrusted"));
+      const settings = await this.projectSettings(st);
+      ({ enabled, epoch } = await recordingPolicy({ ...st.storage!, settings }));
+    } catch (error) {
+      this.warn(ctx, (error as Error).message);
+    }
+    if (generation !== st.generation || st.changingRecording) return false;
+    const previous = st.enabled;
+    st.enabled = enabled;
+    if (begin) st.recordingEpoch = epoch;
+    const allowed = enabled && epoch === st.recordingEpoch;
+    if (!allowed) {
+      ++st.generation;
+      st.pending = null;
+      st.nav = null;
+      st.capture?.cancel();
+    }
+    if (previous !== enabled) this.updateStatus(ctx);
+    return allowed;
+  }
+
   private warn(ctx: ExtensionContext, message: string): void {
     const st = this.states.get(ctx.sessionManager.getSessionId());
     if (st) st.lastWarning = message;
@@ -251,18 +280,27 @@ export class Runtime {
         this.updateStatus(ctx);
         return;
       }
-      const store = new Store(storage.stateDir, st.sessionId, { workspaceRoot: scope.workspaceRoot, maxStoreBytes: storage.settings.maxStoreBytes, maxStateBytes: storage.settings.maxStateBytes });
+      const store = new Store(storage.stateDir, st.sessionId, {
+        workspaceRoot: scope.workspaceRoot, maxStoreBytes: storage.settings.maxStoreBytes, maxStateBytes: storage.settings.maxStateBytes,
+        guardCapture: async () => {
+          if (!await this.checkRecording(st, ctx)) throw new Error(t("safe.scopeChanged"));
+        },
+      });
       st.store = store;
       await store.openSession();
-      st.enabled = await isFeatureEnabled(storage);
+      const recording = await recordingPolicy(storage);
+      st.enabled = recording.enabled;
+      st.recordingEpoch = recording.epoch;
       st.capture = new Capture(scope, git, store, storage.settings, (m) => this.warn(ctx, m));
       st.turns = await store.loadTurns();
       for (const turn of st.turns) if (turn.anchorVersion !== 2) turn.canUndoConversation = false;
-      const redo = ctx.sessionManager.getBranch().findLast((e) => e.type === "custom" && e.customType === ANCHOR_REDO);
-      Object.assign(st, loadHistory(redo?.type === "custom" ? redo.data : undefined, st.turns));
+      const entries = ctx.sessionManager.getEntries();
+      const latest = entries.findLast((e) => e.type === "custom" && e.customType === ANCHOR_REDO);
+      const canRedo = !!latest && ctx.sessionManager.getBranch().some((e) => e.id === latest.id) && !await store.redoRetired(latest.id);
+      Object.assign(st, restoreApplicationState(latest?.type === "custom" ? latest.data : undefined, canRedo, st.turns));
       st.seq = st.turns.reduce((n, tp) => Math.max(n, tp.seq), 0);
       const known = new Set(st.turns.map((tp) => tp.id));
-      for (const e of ctx.sessionManager.getEntries()) {
+      for (const e of entries) {
         if (e.type !== "custom") continue;
         if (e.customType === COVERAGE && isObservation(e.data)) {
           st.observations.push(e.data);
@@ -309,8 +347,9 @@ export class Runtime {
     };
     return this.track((async () => {
       try {
+        if (!await this.checkRecording(st, ctx) || generation !== st.generation) return;
         const turn = await st.capture!.settle({ seq, sessionId: st.sessionId, finalLeafId, generation });
-        if (generation !== st.generation || !st.enabled) return;
+        if (generation !== st.generation || !await this.checkRecording(st, ctx)) return;
         const ids = branchIds(branchAt(ctx, finalLeafId || null));
         if (!trigger?.bound || trigger.ambiguous || !ids.has(trigger.bound.id)) {
           observation("failed");
@@ -372,7 +411,7 @@ export class Runtime {
 
   onBeforeAgentStart = async (event: BeforeAgentStartEvent, ctx: ExtensionContext): Promise<void> => {
     const st = this.state(ctx);
-    if (!st.ready || !st.enabled || !st.capture || st.closing) return;
+    if (!st.ready || !st.capture || st.closing || st.changingRecording) return;
     if (st.mutations.size) { this.warn(ctx, t("safe.restoreBusy")); return; }
     ++st.navEpoch;
     if (!await within(this.settlePending(), Math.min(3000, st.settings.turnTimeoutMs))) { this.warn(ctx, t("safe.draining")); return; }
@@ -381,6 +420,7 @@ export class Runtime {
       this.warn(ctx, t("capture.overlap"));
     }
     if (!await within(st.capture.drain(), Math.min(2000, st.settings.turnTimeoutMs))) { this.warn(ctx, t("safe.draining")); return; }
+    if (!await this.checkRecording(st, ctx, true) || st.closing) return;
     st.nav = null;
     if (st.redo.length) {
       st.redo = [];
@@ -411,8 +451,10 @@ export class Runtime {
     if (!st.capture?.active) return;
     await st.capture.waitBefore();
     if ((event.toolName === "edit" || event.toolName === "write") && typeof event.input?.path === "string") {
+      if (!await this.checkRecording(st, ctx)) return;
       await st.capture.observeToolPath(path.resolve(ctx.cwd, event.input.path), {
         id: event.toolCallId, tool: event.toolName,
+        edits: event.toolName === "edit" ? event.input.edits : undefined,
         expectedHash: event.toolName === "write" && typeof event.input.content === "string" ? sha256(event.input.content) : undefined,
       });
     }
@@ -519,11 +561,16 @@ export class Runtime {
     const nav = st.nav;
     st.nav = null;
     if (st.ownNav) return;
-    // Clear redo in memory on independent navigation. Appending a marker here would change
-    // the leaf while other listeners are still processing the tree event.
-    st.redo = [];
-    const marker = ctx.sessionManager.getBranch().findLast((e) => e.type === "custom" && e.customType === ANCHOR_REDO);
-    st.undone = loadHistory(marker?.type === "custom" ? marker.data : undefined, st.turns).undone;
+    // Navigation changes the conversation, not which file-only operations have landed.
+    // Retire redo without appending an entry to the leaf other listeners are processing.
+    if (st.redo.length) {
+      st.redo = [];
+      const marker = ctx.sessionManager.getEntries().findLast((e) => e.type === "custom" && e.customType === ANCHOR_REDO);
+      if (marker && st.store && !st.closing) {
+        try { await st.store.retireRedo(marker.id); }
+        catch (error) { this.warn(ctx, (error as Error).message); return; }
+      }
+    }
     if (!nav || !st.enabled || !st.store || !st.scope || !this.singleTreeWriter(st, true)) return;
     const newLeaf = event.newLeafId;
     const matched = newLeaf === nav.target || (event.summaryEntry?.id === newLeaf && event.summaryEntry.parentId === nav.target);
@@ -983,6 +1030,7 @@ export class Runtime {
     }
     const parts = args.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const sub = parts[0] ?? "";
+    if (sub === "settings" || sub === "status" || !sub) await this.checkRecording(st, ctx);
     if (sub === "recover") {
       await this.cmdRecover(ctx);
       return;
@@ -1019,12 +1067,16 @@ export class Runtime {
 
   /** Update the live recording switch. Disabling it cancels any active capture before saving the flag. */
   private async changeEnabled(st: SessionState, ctx: ExtensionCommandContext, enabled: boolean): Promise<void> {
-    if (st.closing || st.mutations.size) throw new Error(t("safe.policyBusy"));
+    if (!ctx.isProjectTrusted()) throw new Error(t("safe.untrusted"));
+    if (st.closing || st.mutations.size || st.changingRecording) throw new Error(t("safe.policyBusy"));
+    st.changingRecording = true;
     ++st.generation; ++st.navEpoch; st.nav = null;
     if (!enabled) { st.enabled = false; st.pending = null; st.capture?.cancel(); }
-    try { await st.store!.withWorkspaceWrite(() => setEnabledFlag(st.storage!, enabled)); }
-    catch (error) { throw new Error(t("safe.configFailed", { msg: (error as Error).message })); }
-    st.enabled = enabled;
+    try {
+      await st.store!.withWorkspaceWrite(() => setEnabledFlag(st.storage!, enabled));
+      st.enabled = enabled;
+    } catch (error) { throw new Error(t("safe.configFailed", { msg: (error as Error).message })); }
+    finally { st.changingRecording = false; }
     if (!await within(Promise.all([this.settlePending(), st.capture?.drain()]), 2000)) this.warn(ctx, t("safe.draining"));
     this.updateStatus(ctx);
   }
@@ -1038,12 +1090,19 @@ export class Runtime {
   }
 
   /** Writes the mode flag (undefined clears it) and applies it to this session. The caller handles confirmation. */
-  private async changeMode(st: SessionState, ctx: ExtensionCommandContext, mode: OperationMode | undefined): Promise<void> {
+  private async changeMode(st: SessionState, ctx: ExtensionCommandContext, mode: OperationMode | undefined,
+    confirmedDirect: boolean, inherited?: OperationMode): Promise<void> {
     if (st.closing || st.mutations.size) throw new Error(t("safe.policyBusy"));
     try {
-      await st.store!.withWorkspaceWrite(() => setModeFlag(st.storage!, mode));
-      if (mode) st.settings.mode = mode;
-      else st.settings.mode = (await this.policy(await resolveStorage(st.scope!.workspaceRoot, this.configDirName, { trusted: ctx.isProjectTrusted() }))).settings.mode;
+      await st.store!.withWorkspaceWrite(async () => {
+        if (!ctx.isProjectTrusted()) throw new Error(t("safe.untrusted"));
+        const effective = mode ?? (await this.projectSettings(st)).mode;
+        if ((mode === undefined && inherited !== effective) || (effective === "direct" && !confirmedDirect)) {
+          throw new Error(t("safe.scopeChanged"));
+        }
+        await setModeFlag(st.storage!, mode);
+        st.settings.mode = effective;
+      });
     } catch (error) { throw new Error(t("safe.configFailed", { msg: (error as Error).message })); }
     this.updateStatus(ctx);
   }
@@ -1074,12 +1133,14 @@ export class Runtime {
 
   private async settingsView(st: SessionState): Promise<SettingsView> {
     const flags = await readOptions(st.storage!.configPath);
+    const project = await this.projectSettings(st);
     return {
       configPath: st.storage!.configPath,
       enabled: st.enabled, enabledFromFlag: (await readEnabledFlag(st.storage!.configPath)) !== undefined,
       language: getLang(), languageFromFlag: (await readLanguageFlag(st.storage!.configPath)) !== undefined,
       mode: st.settings.mode, modeFromFlag: (await readModeFlag(st.storage!.configPath)) !== undefined,
-      file: optionRows(await this.projectSettings(st), flags),
+      workspaceMode: project.mode,
+      file: optionRows(project, flags),
     };
   }
 
@@ -1094,7 +1155,7 @@ export class Runtime {
       view: () => this.settingsView(st),
       setEnabled: (value) => this.changeEnabled(st, ctx, value),
       setLanguage: (value) => this.changeLanguage(st, ctx, value),
-      setMode: (value) => this.changeMode(st, ctx, value),
+      setMode: (value, confirmed, inherited) => this.changeMode(st, ctx, value, confirmed, inherited),
       setFile: (key, value) => this.changeOption(st, ctx, key, value),
     };
     await openSettings(ctx, model);
@@ -1135,7 +1196,7 @@ export class Runtime {
     this.pi.on("tool_result", async (event, ctx) => {
       if ((event.toolName !== "write" && event.toolName !== "edit") || typeof event.input?.path !== "string") return;
       const st = this.state(ctx);
-      if (!st.capture?.active) return;
+      if (!st.capture?.active || !await this.checkRecording(st, ctx)) return;
       if (!event.isError) st.hadFileTool = true;
       await st.capture.observeToolResult(path.resolve(ctx.cwd, event.input.path), {
         id: event.toolCallId, tool: event.toolName,

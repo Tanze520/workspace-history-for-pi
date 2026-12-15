@@ -12,6 +12,13 @@
 - Check per-call file fingerprints. Show tool-matched, mixed and unknown origins in diffs and previews. Add `--safe-only` for selective undo and require `--allow-mixed` for review of protected mixed edits.
 - Fixed checkout target verification, incompatible redo arguments and duplicate capture of manifest-listed nested projects.
 
+### Fixed
+
+- Validate exact Pi edit results before marking them tool-matched. Treat unverifiable edits, including legacy edit matches, as unknown.
+- Authorize worktree payloads against Git visibility, including replacements after staged deletion. Compare excluded paths by metadata to detect additional coverage gaps.
+- Confirm direct mode even when inherited. Synchronize recording revocation across sessions and retain file application state across tree navigation.
+- Publish the initial restore journal without overwriting existing transactions and recover verified temporary links left by interrupted file creation.
+
 ### Removed
 
 - `/workspace-history on`, `/workspace-history off`, `/workspace-history lang` and `/workspace-history language` are replaced by `/workspace-history settings`; typing them now prints the usage. In print mode, edit `<state directory>/config.json` (`enabled`, `language`, `mode`) or `.pi/settings.json` by hand.

@@ -54,6 +54,75 @@ for (const mode of ["review", "direct"] as const) {
   });
 }
 
+for (const treeRestore of [false, true]) {
+  test(`treeRestore=${treeRestore}: returning to an assistant node cannot resurrect an undone turn`, async (t) => {
+    const { h, root, change, resume } = await setup(t, { treeRestore });
+    await change("A"); await change("B");
+    const leaf = h.state()!.turns[1].finalLeafId;
+    await h.command("undo", "--files-only");
+    await h.runTurn("explain");
+    await h.ctx.navigateTree(leaf);
+    assert.equal(h.leafId, leaf);
+    await h.command("diff", "--undo");
+    assert.match(h.log.at(-1)!.message, /第 1 轮/);
+    const fresh = await resume();
+    assert.equal(fresh.state()!.redo.length, 0);
+    await fresh.command("undo", "--files-only");
+    assert.equal(await read(root, "a.c"), "int a;\n");
+  });
+}
+
+test("independent navigation retires redo durably even when revisiting the same marker", async (t) => {
+  const { h, root, change, resume } = await setup(t, { treeRestore: false });
+  await change("A"); await change("B");
+  await h.command("undo", "--files-only");
+  const marker = h.leafId!;
+  await h.ctx.navigateTree(h.state()!.turns[0].finalLeafId);
+  await h.ctx.navigateTree(marker);
+  const fresh = await resume();
+  assert.equal(fresh.state()!.redo.length, 0);
+  await fresh.command("redo");
+  assert.equal(await read(root, "a.c"), "A");
+  await fresh.command("undo", "--files-only");
+  assert.equal(await read(root, "a.c"), "int a;\n");
+  const newer = await resume();
+  await newer.command("redo");
+  assert.equal(await read(root, "a.c"), "A", "a newer undo still has its own redo");
+});
+
+test("partial undo survives tree navigation even when the target branch lacks the latest marker", async (t) => {
+  const { h, root, change, resume } = await setup(t);
+  await change("A");
+  await h.runTurn("two", async () => { await write(root, "a.c", "B"); await write(root, "b.c", "new"); });
+  const leaf = h.state()!.turns[1].finalLeafId;
+  await h.command("undo", "--files-only --path=a.c");
+  await h.runTurn("chat");
+  await h.ctx.navigateTree(leaf);
+  const fresh = await resume();
+  await fresh.command("diff", "--undo");
+  assert.doesNotMatch(fresh.log.at(-1)!.message, /a\.c/);
+  await fresh.command("undo", "--files-only");
+  await assert.rejects(read(root, "b.c"), { code: "ENOENT" });
+  assert.equal(await read(root, "a.c"), "A");
+});
+
+for (const policy of ["agent", "no"] as const) {
+  test(`${policy}: shell editing an existing same-size untracked path does not undo the previous turn`, async (t) => {
+    const { h, root, change, resume } = await setup(t, { untrackedFiles: policy });
+    await write(root, "notes", "old");
+    await change("A");
+    await h.runTurn("shell", async () => {
+      await write(root, "replacement", "new");
+      await fs.rename(`${root}/replacement`, `${root}/notes`);
+    });
+    const fresh = await resume();
+    await fresh.command("undo", "--files-only");
+    assert.match(fresh.log.at(-1)!.message, /采集不完整/);
+    assert.equal(await read(root, "a.c"), "A");
+    assert.equal(await read(root, "notes"), "new");
+  });
+}
+
 test("direct: malformed flags, a mismatched redo mode and unverified --apply never navigate or write", async (t) => {
   const { h, root, change } = await setup(t);
   await change("B");

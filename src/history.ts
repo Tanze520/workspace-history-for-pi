@@ -71,6 +71,13 @@ export function loadHistory(data: unknown, turns: TurnRecord[]): Pick<History, "
   return { redo, undone };
 }
 
+/** Use the last file state in session append order, never the state at a historical leaf. */
+export function restoreApplicationState(latest: unknown, canRedo: boolean, turns: TurnRecord[]): Pick<History, "undone" | "redo"> {
+  const state = loadHistory(latest, turns);
+  if (!canRedo) state.redo = [];
+  return state;
+}
+
 export function saveHistory(st: History) {
   const redo = st.redo.map((item) => ({ ...item }));
   if (!st.undone.size) return redo;

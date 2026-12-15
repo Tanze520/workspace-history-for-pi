@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants as F, lstatSync, openSync, promises as fs, type Stats } from "node:fs";
+import { closeSync, constants as F, lstatSync, openSync, promises as fs, type BigIntStats, type Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { STORE_LIMITS, within } from "./store-limits.ts";
+import { parseJournal } from "./store-records.ts";
 import { sha256 } from "./util.ts";
 
 export function errno(e: unknown, code: string): boolean {
@@ -42,6 +43,28 @@ async function tighten(h: FileHandle, mode: number): Promise<void> {
 
 export const TEMP_NAME = /^\.wsfp-tmp-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const NOFOLLOW = F.O_NOFOLLOW ?? 0;
+
+// A separate namespace from replacement temps: even a partial, unpublished stage
+// can be recognized by GC. Bind the nonce and intended digest to this session.
+function journalStage(dir: string, nonce: string, digest: string): string {
+  const tag = sha256(`wsfp-journal-v1:${path.basename(dir)}:${nonce}:${digest}`).slice(0, 32);
+  return path.join(dir, `.wsfp-journal-${nonce}-${digest}-${tag}`);
+}
+
+function stageDigest(file: string): string | undefined {
+  const m = /^\.wsfp-journal-([0-9a-f]{32})-([0-9a-f]{64})-[0-9a-f]{32}$/.exec(path.basename(file));
+  if (m && file === journalStage(path.dirname(file), m[1], m[2])) return m[2];
+}
+
+function journalInode(st: BigIntStats, expected: BigIntStats, links: bigint): boolean {
+  return st.isFile() && st.nlink === links && st.ino !== 0n && st.dev === expected.dev && st.ino === expected.ino;
+}
+
+function checkJournal(st: BigIntStats, expected: BigIntStats, links: bigint, file: string): void {
+  // Link and unlink change ctime but not mtime.
+  if (!journalInode(st, expected, links) || st.size !== expected.size || st.mtimeNs !== expected.mtimeNs ||
+      (links === expected.nlink && st.ctimeNs !== expected.ctimeNs)) throw new Error(`Unsafe or changed journal file: ${file}`);
+}
 
 /** Only for the private store. Never follow a state link, chmod a hard link, or hide an I/O error. */
 export class StoreFiles {
@@ -241,20 +264,22 @@ export class StoreFiles {
 
   async read(file: string, max: number = STORE_LIMITS.smallMetadata): Promise<Buffer> {
     const h = await this.handle(file, F.O_RDONLY);
-    try {
-      const before = await h.stat();
-      const size = before.size;
-      within(size, max, file); // no readFile on an oversized or concurrently growing file
-      const data = Buffer.allocUnsafe(size);
-      for (let pos = 0; pos < size;) {
-        const { bytesRead } = await h.read(data, pos, Math.min(size - pos, 256 * 1024), pos);
-        if (!bytesRead) throw new Error(`State file truncated during read: ${file}`);
-        pos += bytesRead;
-      }
-      const after = await h.stat();
-      if (after.size !== size || after.ctimeMs !== before.ctimeMs || after.mtimeMs !== before.mtimeMs) throw new Error(`State file changed during read: ${file}`);
-      return data;
-    } finally { await h.close(); }
+    try { return await this.readHandle(h, file, max); } finally { await h.close(); }
+  }
+
+  private async readHandle(h: FileHandle, file: string, max: number): Promise<Buffer> {
+    const before = await h.stat();
+    const size = before.size;
+    within(size, max, file); // no readFile on an oversized or concurrently growing file
+    const data = Buffer.allocUnsafe(size);
+    for (let pos = 0; pos < size;) {
+      const { bytesRead } = await h.read(data, pos, Math.min(size - pos, 256 * 1024), pos);
+      if (!bytesRead) throw new Error(`State file truncated during read: ${file}`);
+      pos += bytesRead;
+    }
+    const after = await h.stat();
+    if (after.size !== size || after.ctimeMs !== before.ctimeMs || after.mtimeMs !== before.mtimeMs) throw new Error(`State file changed during read: ${file}`);
+    return data;
   }
 
   /** GC and dedup must not allocate another full (possibly large legacy) blob. */
@@ -290,13 +315,120 @@ export class StoreFiles {
       try { await h.writeFile(data); await h.sync(); } finally { await h.close(); }
       if (!temporary) await this.syncDir(path.dirname(file));
     } catch (e) {
-      // Never remove an existing name on EEXIST, or silently clear a partial journal.
+      // Only temporary names are disposable on a write failure.
       if (temporary) await fs.unlink(file);
       throw e;
     }
   }
 
   create(file: string, data: string | Buffer): Promise<void> { return this.newFile(file, data, false); }
+
+  private async verifyJournal(h: FileHandle, file: string, st: BigIntStats, digest: string): Promise<void> {
+    checkJournal(await h.stat({ bigint: true }), st, st.nlink, file);
+    const bytes = await this.readHandle(h, file, STORE_LIMITS.journalFile);
+    parseJournal(bytes, file);
+    if (sha256(bytes) !== digest) throw new Error(`Restore journal digest mismatch: ${file}`);
+    checkJournal(await h.stat({ bigint: true }), st, st.nlink, file);
+  }
+
+  /** Under metadata(): the only allowed two-link state is our verified publication pair. */
+  private async finishJournalLink(file: string, tmp: string, st: BigIntStats): Promise<void> {
+    const dir = path.dirname(file);
+    await this.directory(dir);
+    await this.syncDir(dir);
+    const pair = await fs.lstat(file, { bigint: true });
+    checkJournal(pair, st, 2n, file);
+    checkJournal(await fs.lstat(tmp, { bigint: true }), pair, 2n, tmp);
+    await fs.unlink(tmp); // Both names share a single reservation.
+    await this.syncDir(dir);
+    checkJournal(await fs.lstat(file, { bigint: true }), pair, 1n, file);
+  }
+
+  private journalDir(file: string): string {
+    const dir = path.dirname(file);
+    if (path.dirname(dir) !== path.join(this.root, "sessions") || path.basename(file) !== "restore-journal.json") throw new Error(`Invalid journal path: ${file}`);
+    return dir;
+  }
+
+  /** Metadata lock required: finish any interrupted publication before reporting presence. */
+  async journalExists(file: string): Promise<boolean> {
+    const dir = this.journalDir(file);
+    const st = await optional(async () => { await this.directory(dir); return fs.lstat(file, { bigint: true }); });
+    if (!st) return false;
+    if (st.isFile() && st.nlink === 1n) return true;
+    if (st.isFile() && st.nlink === 2n) {
+      for (const name of await fs.readdir(dir)) {
+        const tmp = path.join(dir, name);
+        const digest = stageDigest(tmp);
+        if (!digest || !journalInode(await fs.lstat(tmp, { bigint: true }), st, 2n)) continue;
+        // Never chmod a hard link. Check the descriptor before reading even a byte.
+        const h = await fs.open(file, F.O_RDONLY | NOFOLLOW | (F.O_NONBLOCK ?? 0));
+        try { await this.verifyJournal(h, file, st, digest); } finally { await h.close(); }
+        await this.finishJournalLink(file, tmp, st);
+        return true;
+      }
+    }
+    throw new Error(`Unsafe state file (link or non-regular): ${file}`);
+  }
+
+  async readJournalBytes(file: string): Promise<Buffer | null> {
+    return await this.journalExists(file) ? this.read(file, STORE_LIMITS.journalFile) : null;
+  }
+
+  private async discardStage(tmp: string, owned: BigIntStats): Promise<void> {
+    await this.directory(path.dirname(tmp));
+    checkJournal(await fs.lstat(tmp, { bigint: true }), owned, 1n, tmp);
+    await fs.unlink(tmp);
+    await this.syncDir(path.dirname(tmp));
+  }
+
+  /** Only offline GC can reconcile a crashed writer's unknown reservation. */
+  async journalStageCleanup(file: string): Promise<(() => Promise<void>) | null> {
+    if (path.dirname(path.dirname(file)) !== path.join(this.root, "sessions") || !stageDigest(file)) return null;
+    const st = await fs.lstat(file, { bigint: true });
+    if (!st.isFile() || st.nlink !== 1n) throw new Error(`Unsafe journal stage: ${file}`);
+    within(Number(st.size), STORE_LIMITS.journalFile, file);
+    return () => this.discardStage(file, st);
+  }
+
+  /** Publish only a complete, synced journal. link is the kernel no-replace operation. */
+  async publishJournal(file: string, line: string): Promise<void> {
+    const size = Buffer.byteLength(line);
+    const digest = sha256(line);
+    const dir = this.journalDir(file);
+    const tmp = journalStage(dir, randomUUID().replaceAll("-", ""), digest);
+    await this.reserveState(size);
+    let h: FileHandle | undefined, owned: BigIntStats | undefined;
+    let linked = false;
+    try {
+      h = await this.handle(tmp, F.O_RDWR | F.O_CREAT | F.O_EXCL, true);
+      await h.writeFile(line);
+      await h.sync();
+      owned = await h.stat({ bigint: true });
+      if (!owned.isFile() || owned.nlink !== 1n) throw new Error(`Unsafe journal stage: ${tmp}`);
+      await this.verifyJournal(h, tmp, owned, digest);
+      await h.close();
+      h = undefined;
+      await this.directory(dir);
+      checkJournal(await fs.lstat(tmp, { bigint: true }), owned, 1n, tmp);
+      await fs.link(tmp, file);
+      linked = true;
+      await this.finishJournalLink(file, tmp, owned);
+    } catch (error) {
+      try {
+        if (h) {
+          // Snapshot a partial write through our descriptor, not a potentially replaced path.
+          try { owned ??= await h.stat({ bigint: true }); } finally { await h.close(); }
+        }
+        if (!linked) {
+          // A failed open owns nothing. An ambiguous link must never be uncharged.
+          if (owned) await this.discardStage(tmp, owned);
+          await this.releaseState(size);
+        }
+      } catch { /* Preserve the original error and leave uncertain bytes charged for GC. */ }
+      throw error;
+    }
+  }
 
   /** Publish by same-directory rename. When accounting is enabled, reserve space for the temporary copy. */
   async replace(file: string, data: string | Buffer, account = true): Promise<void> {

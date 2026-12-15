@@ -14,7 +14,13 @@ import { decode, journalRefs, parseJournal, parseTurns, SHA, turnRefs, type Turn
 
 export type { TurnHistory } from "./store-records.ts";
 export { STORE_LIMITS } from "./store-limits.ts";
-export interface StoreOptions { workspaceRoot?: string; maxStoreBytes?: number; maxStateBytes?: number }
+export interface StoreOptions {
+  workspaceRoot?: string;
+  maxStoreBytes?: number;
+  maxStateBytes?: number;
+  /** Runs inside metadata(), so never acquire another store lock from this callback. */
+  guardCapture?: () => Promise<void>;
+}
 
 /** One private stateDir per workspace. All participants must use this protocol on a local
  * filesystem supporting SQLite locking. Never run old non-leasing writers alongside it. */
@@ -27,6 +33,7 @@ export class Store {
   readonly stateDir: string;
   readonly sessionId: string;
   private readonly files: StoreFiles;
+  private readonly guardCapture: StoreOptions["guardCapture"];
   private readonly lease = new SessionLease();
   private readonly limit: number;
   readonly maxStateBytes: number;
@@ -37,6 +44,7 @@ export class Store {
 
   constructor(stateDir: string, sessionId: string, options: StoreOptions = {}) {
     sessionName(sessionId);
+    this.guardCapture = options.guardCapture;
     this.limit = options.maxStoreBytes ?? DEFAULT_SETTINGS.maxStoreBytes;
     this.maxStateBytes = options.maxStateBytes ?? DEFAULT_SETTINGS.maxStateBytes;
     if (!Number.isSafeInteger(this.limit) || this.limit < 0) throw new Error("Invalid maxStoreBytes");
@@ -116,7 +124,7 @@ export class Store {
       const dir = path.join(sessions, id);
       await this.files.directory(dir);
       const journal = path.join(dir, "restore-journal.json");
-      if (await optional(() => this.files.stat(journal))) throw new Error(`Another session has a pending restore: ${journal}`);
+      if (await this.files.journalExists(journal)) throw new Error(`Another session has a pending restore: ${journal}`);
     }
   }
 
@@ -130,11 +138,24 @@ export class Store {
     }));
   }
 
+  /** A navigation retires redo without appending a marker that would change the destination leaf. */
+  async retireRedo(marker: string): Promise<void> {
+    return this.owned(() => this.files.replace(path.join(this.sessionDir, "redo-retired"), sha256(marker)));
+  }
+
+  async redoRetired(marker: string): Promise<boolean> {
+    return this.owned(async () => {
+      const digest = await optional(() => this.files.read(path.join(this.sessionDir, "redo-retired"), 64));
+      return digest !== null && (!SHA.test(digest.toString()) || digest.toString() === sha256(marker));
+    });
+  }
+
   async putBlob(data: Buffer): Promise<Ref> {
     within(data.length, STORE_LIMITS.objectFile, "single blob");
     const bytes = Buffer.from(data); // do not hash one buffer and publish a later mutation of it
     const ref = { sha256: sha256(bytes), size: bytes.length };
     return this.owned(async () => {
+      await this.guardCapture?.();
       const file = this.blobPath(ref.sha256);
       await this.files.directory(path.dirname(file), true);
       const existing = await optional(() => this.files.stat(file));
@@ -219,6 +240,7 @@ export class Store {
   async appendTurn(input: TurnRecord): Promise<void> {
     const line = JSON.stringify(input);
     return this.owned(async () => {
+      await this.guardCapture?.();
       within(Buffer.byteLength(line), STORE_LIMITS.turnRecord, "turn record");
       const turn = JSON.parse(line) as TurnRecord;
       if (turn.sessionId !== undefined && turn.sessionId !== this.sessionId) throw new Error("Wrong session in turn record");
@@ -246,7 +268,7 @@ export class Store {
 
   readJournal(): Promise<RestoreJournal | null> {
     return this.run(() => metadata(this.files, async () => {
-      const bytes = await optional(() => this.files.read(this.journalPath, STORE_LIMITS.journalFile));
+      const bytes = await this.files.readJournalBytes(this.journalPath);
       if (!bytes) return null;
       const j = parseJournal(bytes, this.journalPath);
       writeContext(this.files)?.legacy.set(this.journalPath, sha256(bytes));
@@ -267,7 +289,7 @@ export class Store {
       const length = Buffer.byteLength(line);
       within(length, STORE_LIMITS.journalFile, "restore journal");
       const j = parseJournal(Buffer.from(line), this.journalPath);
-      const prev = await optional(() => this.files.read(this.journalPath, STORE_LIMITS.journalFile));
+      const prev = await this.files.readJournalBytes(this.journalPath);
       const legacy = writeContext(this.files)!.legacy;
       if (prev) {
         if (exclusive) throw new Error(`Unfinished restore journal already exists: ${this.journalPath}`);
@@ -279,20 +301,35 @@ export class Store {
             ((old.phase ?? "apply") === "apply" && j.phase === "compensating" && j.done === old.done) ||
             (old.phase === "compensating" && j.phase === "compensating" && j.done <= old.done)
           : j.done >= old.done;
-        if (!same || old.version !== j.version || !progress || !isDeepStrictEqual(j.fileTurn, old.fileTurn) || !isDeepStrictEqual(ops(j), ops(old))) throw new Error("Restore journal transaction mismatch");
+        const phase = j.phase ?? "apply";
+        const samePhase = (old.phase ?? "apply") === phase;
+        // Arm at the current cursor, retain the same proof across a rollback decision,
+        // and retire it only with progress for that exact operation.
+        const linkProgress = old.pendingLink
+          ? j.pendingLink
+            ? j.done === old.done && isDeepStrictEqual(j.pendingLink, old.pendingLink)
+            : samePhase && j.done === old.pendingLink.index + (phase === "apply" ? 1 : 0)
+          : !j.pendingLink || (samePhase && j.done === old.done && j.pendingLink.phase === phase);
+        if (!same || old.version !== j.version || !progress || !linkProgress || !isDeepStrictEqual(j.fileTurn, old.fileTurn) || !isDeepStrictEqual(ops(j), ops(old))) throw new Error("Restore journal transaction mismatch");
         await reserveSpace(this.stateDir, length, 0); // progress may use reserved space
         await this.files.replaceManagement(this.journalPath, line);
       } else {
         if (legacy.has(this.journalPath)) throw new Error("Missing previously observed restore journal");
         if (exclusive && j.done !== 0) throw new Error("Cannot start a partially completed restore journal");
-        const largest = length + String(j.ops.length).length - String(j.done).length;
+        if (j.pendingLink) throw new Error("Cannot start a restore journal with a pending link");
+        const creates = j.ops.filter((op, i) => i >= j.done && op.expected === null && op.write).length;
+        const reversals = j.version === 3 ? j.ops.filter((op) => op.write === null && op.rescue).length : 0;
+        // Fixed proof fields (including two decimal uint64s), plus the escaped transaction id.
+        // Leave room for assigning an id to a legacy v2 journal and for the longer rollback phase.
+        const proof = creates + reversals ? 512 + Buffer.byteLength(JSON.stringify(j.txId ?? "")) : 0;
+        const largest = length + String(j.ops.length).length - String(j.done).length + proof + (j.version === 3 ? 16 : 0);
         within(largest, STORE_LIMITS.journalFile, "restore journal progress headroom");
-        // Each progress update rewrites the full plan. Bound that cost before the first write,
-        // not partway through recovery.
-        within(largest * (j.ops.length - j.done + 1), STORE_LIMITS.journalProgressIO, "restore journal progress I/O");
+        // Each create requires a pre-link write in addition to normal progress, in either direction.
+        const writes = 1 + j.ops.length - j.done + creates + (j.version === 3 ? 1 + j.ops.length + reversals : 0);
+        within(largest * writes, STORE_LIMITS.journalProgressIO, "restore journal progress I/O");
         await this.requireRefs(journalRefs(j));
         await reserveSpace(this.stateDir, 2 * largest, 0); // admission leaves room for an atomic progress replacement
-        await this.files.create(this.journalPath, line); // kernel O_EXCL, including first-write compatibility
+        await this.files.publishJournal(this.journalPath, line);
       }
       legacy.set(this.journalPath, sha256(line));
     });
@@ -303,7 +340,7 @@ export class Store {
 
   clearJournal(txId?: string): Promise<void> {
     return this.journalChange(async () => {
-      const bytes = await optional(() => this.files.read(this.journalPath, STORE_LIMITS.journalFile));
+      const bytes = await this.files.readJournalBytes(this.journalPath);
       if (!bytes) { if (txId !== undefined) throw new Error("Missing restore journal"); return; }
       const j = parseJournal(bytes, this.journalPath);
       const legacy = writeContext(this.files)!.legacy;

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants, promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
 import type { Store } from "./store.ts";
+import { validatePendingLink } from "./store-records.ts";
 import { changeOrigin, ROOT_FILES_REL, type Conflict, type Content, type FileChange, type FileOp, type PlanStep, type Project, type RestoreJournal, type RestoreSummary, type Scope, type TurnRecord } from "./types.ts";
 import { getLang, t } from "./i18n.ts";
 import { safeJoin, sha256 } from "./util.ts";
@@ -93,6 +94,7 @@ export function planHasFiles(steps: PlanStep[]): boolean {
 
 type State = NonNullable<FileOp["expected"]> | null;
 type Op = FileOp & { expected: State };
+type PendingLink = NonNullable<RestoreJournal["pendingLink"]>;
 const digest = /^[0-9a-f]{64}$/;
 const fileType = (v: unknown) => v === "file" || v === "symlink";
 const validMode = (v: number | undefined) => v === undefined || (Number.isInteger(v) && v >= 0 && v <= 0o7777);
@@ -165,18 +167,37 @@ async function safeParents(root: string, abs: string, create = false): Promise<v
 }
 
 function stable(a: BigIntStats, b: BigIntStats): boolean {
-  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.ctimeNs === b.ctimeNs && a.mtimeNs === b.mtimeNs && a.mode === b.mode;
+  return a.dev === b.dev && a.ino === b.ino && a.nlink === b.nlink && a.size === b.size &&
+    a.ctimeNs === b.ctimeNs && a.mtimeNs === b.mtimeNs && a.mode === b.mode;
 }
 
-/** Never interpret a directory, special file, permission error, or an unstable read as absence. */
-async function current(op: Address, scope: Scope): Promise<State> {
+async function checkedAbs(op: Address, scope: Scope): Promise<string> {
   await checkScope(scope);
   const abs = resolveOpAbs(op, scope);
   if (op.project === ROOT_FILES_REL) await checkRootFile(scope, op.path);
   await safeParents(projectByRel(scope, op.project)!.root, abs);
-  let st;
-  try { st = await fs.lstat(abs, { bigint: true }); } catch (e) { if (missing(e)) return null; throw e; }
-  if (st.nlink !== 1n) throw conflict(op, t("conflict.typeMode")); // snapshots cannot attest a shared inode
+  return abs;
+}
+
+async function statLeaf(abs: string): Promise<BigIntStats | null> {
+  try { return await fs.lstat(abs, { bigint: true }); } catch (e) { if (missing(e)) return null; throw e; }
+}
+
+function matchesLink(st: BigIntStats, p: PendingLink): boolean {
+  return String(st.dev) === p.dev && String(st.ino) === p.ino && Number(st.mode & 0o7777n) === p.mode &&
+    (p.type === "file" ? st.isFile() : st.isSymbolicLink());
+}
+
+/** Never interpret a directory, special file, permission error, or an unstable read as absence. */
+async function current(op: Address, scope: Scope, pin?: PendingLink): Promise<State> {
+  const abs = await checkedAbs(op, scope);
+  const st = await statLeaf(abs);
+  if (!st) return null;
+  if (st.nlink !== 1n || (pin && !matchesLink(st, pin))) throw conflict(op, t("conflict.typeMode"));
+  return fingerprint(op, abs, st);
+}
+
+async function fingerprint(op: Address, abs: string, st: BigIntStats): Promise<NonNullable<State>> {
   let value: State;
   if (st.isSymbolicLink()) {
     value = { type: "symlink", sha256: sha256(await fs.readlink(abs, { encoding: "buffer" })) };
@@ -200,6 +221,24 @@ async function current(op: Address, scope: Scope): Promise<State> {
   } else throw conflict(op, t("conflict.typeMode"));
   if (!stable(st, await fs.lstat(abs, { bigint: true }))) throw conflict(op, t("conflict.modified"));
   return value;
+}
+
+/** Only the two specific names in a validated creation may share an inode. Never scan the directory. */
+async function observeLink(op: Address, scope: Scope, pin: PendingLink) {
+  const abs = await checkedAbs(op, scope);
+  const tmp = path.join(path.dirname(abs), pin.tmp);
+  const dest = await statLeaf(abs), staged = await statLeaf(tmp);
+  const st = dest ?? staged;
+  if (st) {
+    if (!matchesLink(st, pin) || st.nlink !== (dest && staged ? 2n : 1n) ||
+        (dest && staged && !stable(dest, staged)) ||
+        !same(await fingerprint(op, dest ? abs : tmp, st), pin)) throw conflict(op, t("conflict.modified"));
+    // Recheck parents and both names after the potentially slow hash, just before link/unlink.
+    await checkedAbs(op, scope);
+    const unchanged = (a: BigIntStats | null, b: BigIntStats | null) => a && b ? stable(a, b) : a === b;
+    if (!unchanged(dest, await statLeaf(abs)) || !unchanged(staged, await statLeaf(tmp))) throw conflict(op);
+  }
+  return { abs, tmp, dest, staged };
 }
 
 async function verifiedContent(store: Store, ref: NonNullable<Content>, type: "file" | "symlink", label: string): Promise<Buffer> {
@@ -229,7 +268,7 @@ async function verifyBlobs(store: Store, ops: Op[]): Promise<void> {
  * Validate the entire operation chain, then compare each path with its expected state at the journal offset.
  * Only ops[done] may have been written without a corresponding progress update.
  */
-async function inspect(ops: Op[], scope: Scope, done: number, policy: "strict" | "checkout" | "recovery"): Promise<Conflict[]> {
+async function inspect(ops: Op[], scope: Scope, done: number, policy: "strict" | "checkout" | "recovery", pin?: PendingLink): Promise<Conflict[]> {
   const paths = new Map<string, { op: Op; last: State; frontier: State; first: number }>();
   const conflicts: Conflict[] = [];
   for (const [i, op] of ops.entries()) {
@@ -242,11 +281,18 @@ async function inspect(ops: Op[], scope: Scope, done: number, policy: "strict" |
   }
   const projects = new Set([...paths.values()].map((p) => p.op.project));
   for (const rel of projects) if (rel !== ROOT_FILES_REL) await checkProject(scope, projectByRel(scope, rel)!, scopeGit);
+  const pinnedAbs = pin && resolveOpAbs(ops[pin.index], scope);
   for (const [abs, p] of paths) {
     for (let dir = path.dirname(abs); dir !== path.dirname(dir); dir = path.dirname(dir)) {
       if (paths.has(dir)) throw conflict(p.op, t("conflict.chain"));
     }
-    const cur = await current(p.op, scope);
+    // Keep preflight read-only until the whole chain, other paths and blobs have passed.
+    let cur: State;
+    if (pin && pinnedAbs === abs) {
+      const pair = await observeLink(p.op, scope, pin);
+      if (!pair.dest && !pair.staged) throw conflict(p.op);
+      cur = pair.dest ? pin : null;
+    } else cur = await current(p.op, scope);
     if (same(cur, p.frontier)) continue;
     if (policy === "checkout" && same(cur, target(p.op))) {
       // The confirmed checkout target is the file transaction's starting state, including for compensation.
@@ -273,10 +319,10 @@ export function describeConflicts(conflicts: Conflict[], limit = 10, pending = f
   return pending ? `${t("recover.pending")}\n${lines.join("\n")}` : t("conflicts.header", { n: conflicts.length, lines: lines.join("\n") });
 }
 
-async function preflight(ops: Op[], scope: Scope, store: Store, done: number, policy: Parameters<typeof inspect>[3]): Promise<void> {
+async function preflight(ops: Op[], scope: Scope, store: Store, done: number, policy: Parameters<typeof inspect>[3], pin?: PendingLink): Promise<void> {
   // Checkout inspection can replace a path's first op. Still verify both original blob references.
   const original = policy === "checkout" ? ops.slice() : ops;
-  const conflicts = await inspect(ops, scope, done, policy);
+  const conflicts = await inspect(ops, scope, done, policy, pin);
   if (conflicts.length) throw new RestoreConflictError(conflicts);
   await verifyBlobs(store, original);
 }
@@ -331,14 +377,37 @@ async function syncDir(dir: string): Promise<void> {
 }
 
 type Change = "restored" | "created" | "deleted" | "noop";
-async function applyOne(store: Store, op: Op, scope: Scope, mayHaveLanded: boolean): Promise<Change> {
+async function finishLink(op: Op, scope: Scope, pin: PendingLink, cancelForward: boolean): Promise<Change> {
+  if (op.project !== ROOT_FILES_REL) await checkProject(scope, projectByRel(scope, op.project)!, scopeGit);
+  let pair = await observeLink(op, scope, pin);
+  const create = !pair.dest && !cancelForward;
+  if (create) {
+    // The staged directory entry was synced before the proof. Never substitute a new inode.
+    if (!pair.staged) throw conflict(op);
+    await fs.link(pair.tmp, pair.abs); // atomic no-clobber creation, including symlinks
+    pair = await observeLink(op, scope, pin);
+    if (!pair.dest || !pair.staged) throw conflict(op);
+  }
+  if (pair.staged) await fs.unlink(pair.tmp);
+  await syncDir(path.dirname(pair.abs));
+  if (!same(await current(op, scope, pin), pair.dest ? pin : null)) throw conflict(op, t("conflict.modified"));
+  return create ? "created" : "noop";
+}
+
+async function applyOne(store: Store, op: Op, scope: Scope, mayHaveLanded: boolean, j: RestoreJournal, index: number): Promise<Change> {
   const abs = resolveOpAbs(op, scope);
   const root = projectByRel(scope, op.project)!.root;
   const dir = path.dirname(abs);
   const next = target(op);
+  if (j.pendingLink) {
+    const cancelForward = j.phase === "compensating" && j.pendingLink.phase === "apply";
+    const result = await finishLink(op, scope, j.pendingLink, cancelForward);
+    if (!cancelForward) return result;
+    // The forward link is now either absent or a verified single link. Undo it normally.
+  }
   const check = async (): Promise<boolean> => {
     if (op.project !== ROOT_FILES_REL) await checkProject(scope, projectByRel(scope, op.project)!, scopeGit);
-    const cur = await current(op, scope);
+    const cur = await current(op, scope, j.pendingLink);
     if (mayHaveLanded && same(cur, next)) return false;
     if (!same(cur, op.expected)) throw conflict(op, mismatch(cur, op.expected));
     return !same(cur, next);
@@ -361,20 +430,48 @@ async function applyOne(store: Store, op: Op, scope: Scope, mayHaveLanded: boole
     // All slow blob I/O and staging precedes the last expected-state check. Never unlink a symlink to replace it.
     await safeParents(root, abs, true);
     const tmp = path.join(dir, `.wsfp-restore-${randomUUID()}`);
-    let staged = false;
+    let staged: BigIntStats | undefined;
     try {
-      if (op.type === "symlink") { await fs.symlink(data, tmp); staged = true; }
-      else {
+      if (op.type === "symlink") {
+        await fs.symlink(data, tmp);
+        staged = await fs.lstat(tmp, { bigint: true });
+      } else {
         const handle = await fs.open(tmp, "wx", 0o600);
-        staged = true;
-        try { await handle.writeFile(data); await handle.chmod(op.mode ?? 0o644); await handle.sync(); }
-        finally { await handle.close(); }
+        try {
+          staged = await handle.stat({ bigint: true });
+          await handle.writeFile(data); await handle.chmod(op.mode ?? 0o644); await handle.sync();
+          if (op.expected === null) staged = await handle.stat({ bigint: true });
+        } finally { await handle.close(); }
       }
       if (!await check()) return "noop";
-      if (op.expected === null) await fs.link(tmp, abs); // atomic no-clobber creation, including links
-      else { await fs.rename(tmp, abs); staged = false; } // atomic same-directory replacement
+      if (op.expected === null) {
+        await syncDir(dir);
+        j.txId ??= randomUUID(); // Upgrade a txId-less v2 only under the legacy workspace CAS.
+        const pin: PendingLink = {
+          txId: j.txId, index, phase: j.phase ?? "apply", tmp: path.basename(tmp),
+          dev: String(staged.dev), ino: String(staged.ino), mode: Number(staged.mode & 0o7777n),
+          type: op.type, sha256: op.write.sha256,
+        };
+        const armed = { ...j, pendingLink: pin };
+        validatePendingLink(armed);
+        const owned = staged;
+        staged = undefined; // After publication only the journal-aware path may remove this name.
+        try { await store.writeJournal(armed); }
+        catch (e) {
+          // A failed acknowledgement need not mean the proof was not published.
+          if ((await store.readJournal())?.pendingLink?.tmp !== pin.tmp) staged = owned;
+          throw e;
+        }
+        return await finishLink(op, scope, pin, false);
+      }
+      await fs.rename(tmp, abs); // atomic same-directory replacement
+      staged = undefined;
     } finally {
-      if (staged) { await safeParents(root, abs); await fs.unlink(tmp); }
+      if (staged) {
+        await safeParents(root, abs);
+        const leaf = await statLeaf(tmp);
+        if (leaf?.nlink === 1n && leaf.dev === staged.dev && leaf.ino === staged.ino) await fs.unlink(tmp);
+      }
     }
   }
   await syncDir(dir);
@@ -386,25 +483,21 @@ function emptySummary(): RestoreSummary { return { restored: 0, created: 0, dele
 
 async function compensate(store: Store, scope: Scope, j: RestoreJournal, ops: Op[]): Promise<RestoreSummary> {
   const summary = emptySummary();
+  validatePendingLink(j);
   if (j.phase !== "compensating") {
-    await store.writeJournal({ ...j, version: 3, phase: "compensating" });
     j = { ...j, version: 3, phase: "compensating" };
+    await store.writeJournal(j);
   }
-  for (let i = Math.min(j.done, ops.length - 1); i >= 0; i--) {
+  for (let i = j.pendingLink?.index ?? Math.min(j.done, ops.length - 1); i >= 0; i--) {
     const op = ops[i];
     if (op.rescue === undefined || !op.rescueType) throw new Error(t("restore.legacyJournal"));
-    const original = stateOf(op.rescue, op.rescueType, op.rescueMode);
-    const cur = await current(op, scope);
-    if (!same(cur, original)) {
-      if (!same(cur, target(op))) throw conflict(op, t("conflict.modified"));
-      const reverse: Op = {
-        ...op, write: op.rescue, type: op.rescueType, mode: op.rescueMode,
-        expected: target(op), rescue: op.write, rescueType: op.type, rescueMode: op.mode,
-      };
-      await applyOne(store, reverse, scope, true);
-    }
-    await store.writeJournal({ ...j, version: 3, phase: "compensating", done: i });
-    j = { ...j, version: 3, phase: "compensating", done: i };
+    const reverse: Op = {
+      ...op, write: op.rescue, type: op.rescueType, mode: op.rescueMode,
+      expected: target(op), rescue: op.write, rescueType: op.type, rescueMode: op.mode,
+    };
+    await applyOne(store, reverse, scope, true, j, i);
+    j = { ...j, pendingLink: undefined, done: i };
+    await store.writeJournal(j);
   }
   await store.clearJournal(j.txId);
   return summary;
@@ -418,10 +511,11 @@ async function execute(store: Store, scope: Scope, j: RestoreJournal, ops: Op[],
   try {
     for (let i = start; i < ops.length; i++) {
       try {
-        const change = await applyOne(store, ops[i], scope, recovering && i === start);
+        const change = await applyOne(store, ops[i], scope, recovering && i === start, j, i);
         if (change !== "noop") summary[change]++;
       } catch (e) { if (e instanceof RestoreConflictError) throw new RestoreConflictError(e.conflicts, true); throw e; }
-      await store.writeJournal({ ...j, done: i + 1 }); // also durable for an already-landed/no-op step
+      j = { ...j, pendingLink: undefined, done: i + 1 };
+      await store.writeJournal(j); // also durable for an already-landed/no-op step
     }
     const conflicts = await inspect(ops, scope, ops.length, "strict");
     if (conflicts.length) throw new RestoreConflictError(conflicts, true);
@@ -477,12 +571,13 @@ export async function recoverJournal(store: Store, scope: Scope, commit?: FileCo
     if ((j.version !== 2 && j.version !== 3) || !Array.isArray(j.ops) || !Number.isSafeInteger(j.done) || j.done < 0 || j.done > j.ops.length ||
         (j.txId !== undefined && (typeof j.txId !== "string" || !j.txId))) throw new Error(t("restore.legacyJournal"));
     const ops = j.ops.map((op) => { validateOp(op); return { ...op, abs: "" }; });
+    validatePendingLink(j);
     if (j.version === 3) {
       if (!j.txId || (j.phase !== "apply" && j.phase !== "compensating") || ops.some((op) => op.rescue === undefined)) throw new Error(t("restore.legacyJournal"));
       await verifyBlobs(store, ops);
       if (j.phase === "compensating") return compensate(store, scope, { ...j, ops }, ops);
     }
-    await preflight(ops, scope, store, j.done, "recovery");
+    await preflight(ops, scope, store, j.done, "recovery", j.pendingLink);
     // A v2 journal without txId is safe only while this workspace lease stays held (no release/re-begin gap).
     return execute(store, scope, { ...j, ops }, ops, true, commit);
   });

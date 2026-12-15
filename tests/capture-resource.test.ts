@@ -301,6 +301,7 @@ test("agent captures only first tool preimages and visible new targets, alongsid
   await write(s.root, "old.txt", "no new tool call");
   assert.equal(await s.finish(), null);
   assert.ok(!s.capture.failed, s.capture.failureReason);
+  assert.equal(s.capture.coverageGap, true);
 });
 
 test("agent preserves preimages through git add and refuses to invent absence after an earlier deletion", async (t) => {
@@ -363,11 +364,50 @@ test("agent cannot cross a filtered child boundary or read a target after it bec
   assert.ok(!s.store.blobs.has(sha256("secret")));
 });
 
-test("no reports newly excluded untracked names only, not ignored files or old names, and resets per turn", async (t) => {
+for (const policy of ["no", "agent", "normal", "all"] as const) {
+  test(`staged deletion does not authorize reading the ignored replacement: ${policy}`, async (t) => {
+    const s = await setup(t, { untrackedFiles: policy });
+    await git(s.root, "rm", "--cached", "--", "a.c");
+    await fs.appendFile(path.join(s.root, ".git/info/exclude"), "a.c\n");
+    await write(s.root, "a.c", "private replacement");
+    await s.before();
+    await s.finish();
+    assert.ok(s.capture.failed || s.capture.coverageGap, "a content gap cannot be an empty turn");
+    assert.equal(s.store.blobs.size, 0);
+  });
+}
+
+test("a path that leaves the index during a turn must be authorized again at settlement", async (t) => {
+  const s = await setup(t, { untrackedFiles: "all" });
+  await fs.appendFile(path.join(s.root, ".git/info/exclude"), "a.c\n");
+  await write(s.root, "a.c", "tracked despite ignore rule");
+  await s.before();
+  assert.ok(s.store.blobs.has(sha256("tracked despite ignore rule")));
+  await git(s.root, "rm", "-f", "--cached", "--", "a.c");
+  await write(s.root, "a.c", "no longer tracked");
+  assert.equal(await s.finish(), null);
+  assert.ok(s.capture.failed || s.capture.coverageGap);
+  assert.ok(!s.store.blobs.has(sha256("no longer tracked")));
+});
+
+test("an excluded but visible replacement of a staged deletion is not an authorized snapshot", async (t) => {
+  const s = await setup(t, { untrackedFiles: "no" });
+  await git(s.root, "rm", "--cached", "--", "a.c");
+  await write(s.root, "a.c", "excluded");
+  await s.before();
+  await s.finish();
+  assert.equal(s.store.blobs.size, 0);
+  assert.ok(s.capture.failed || s.capture.coverageGap);
+});
+
+test("no detects metadata changes without reading excluded payloads, ignores ignored files and resets per turn", async (t) => {
   const s = await setup(t, { untrackedFiles: "no" });
   await write(s.root, "existing", "user");
   await s.before();
   await write(s.root, "existing", "changed");
+  assert.equal(await s.finish(), null);
+  assert.equal(s.capture.coverageGap, true);
+  await s.before();
   await write(s.root, "out/ignored", "ignored");
   assert.equal(await s.finish(), null);
   assert.equal(s.capture.coverageGap, false);
