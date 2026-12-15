@@ -1,29 +1,37 @@
 /** /workspace-history settings: a terminal page built from pi-tui's SelectList (the widget behind pi's /tools
  * and open-tui's settings page), selection dialogs over RPC, and a text summary where there is no UI.
  * pi-tui is loaded lazily so the extension still loads where the component library is unavailable. */
-import type { Box, Key, SelectList, SelectItem, Text, TuiMouseEvent, TuiMouseEventResult, matchesKey } from "@earendil-works/pi-tui";
+import type { Box, Input, Key, SelectList, SelectItem, Text, TuiMouseEvent, TuiMouseEventResult, matchesKey } from "@earendil-works/pi-tui";
 import { t, type Lang } from "./i18n.ts";
 import type { OperationMode } from "./types.ts";
 import { confirmAction, hasUI, notify, selectChoice, type CtxLike } from "./ui.ts";
-import { previewText } from "./viewer-text.ts";
+import { previewText, terminalText } from "./viewer-text.ts";
 
 type Mode = OperationMode;
 type ThemeLike = { fg?(color: string, text: string): string; bold?(text: string): string };
 type TuiLike = { terminal?: { rows?: number }; requestRender?(): void };
 interface Kit {
-  Box: typeof Box; Text: typeof Text; SelectList: typeof SelectList; Key: typeof Key; matchesKey: typeof matchesKey;
+  Box: typeof Box; Text: typeof Text; SelectList: typeof SelectList; Input: typeof Input; Key: typeof Key; matchesKey: typeof matchesKey;
   truncateToWidth: (text: string, maxWidth: number, ellipsis?: string) => string;
+  wrapTextWithAnsi: (text: string, width: number) => string[];
   visibleWidth: (text: string) => number;
 }
 
-export interface SettingsFileRow { key: string; value: string; gloss: string }
+export interface SettingsFileRow {
+  key: string; value: string; gloss: string;
+  /** Editable value, distinct from the human-readable preview (e.g. bytes or a JSON array). */
+  raw?: string;
+  options?: string[];
+  fromFlag?: boolean;
+  risky?: boolean;
+}
 export interface SettingsView {
   /** Where the runtime flags live, for users who cannot open the page and must edit the file by hand. */
   configPath: string;
   enabled: boolean; enabledFromFlag: boolean;
   language: Lang; languageFromFlag: boolean;
   mode: Mode; modeFromFlag: boolean;
-  /** Only .pi/settings.json can change these; the page shows them read-only. */
+  /** Preview of the values that will apply on the next /reload, in display order. */
   file: SettingsFileRow[];
 }
 export interface SettingsModel {
@@ -33,6 +41,8 @@ export interface SettingsModel {
   setLanguage(value: Lang): Promise<void>;
   /** undefined clears the flag written here and falls back to `mode` in settings.json. */
   setMode(value: Mode | undefined): Promise<void>;
+  /** Save a local override, or clear it to inherit the workspace value. */
+  setFile?(key: string, value: string | undefined): Promise<void>;
 }
 
 type SwitchId = "enabled" | "mode" | "language";
@@ -107,6 +117,13 @@ class ModeMenu {
   invalidate(): void { this.list.invalidate(); }
 }
 
+const editValue = (row: SettingsFileRow) => row.raw ?? row.value;
+const fileChoices = (row: SettingsFileRow) => [
+  ...(row.options?.length ? row.options : [t("settings.file.edit")]),
+  ...(row.fromFlag ? [t("settings.file.reset")] : []),
+];
+const proposed = (row: SettingsFileRow, value: string | undefined) => `${row.key} → ${value ?? t("settings.file.reset")}`;
+
 class SettingsPage {
   private readonly tui: TuiLike;
   private readonly theme: ThemeLike;
@@ -117,8 +134,11 @@ class SettingsPage {
   private tab: 0 | 1 = 0;
   private selectedId: SwitchId = "enabled";
   private list?: SelectList;
-  private detail?: Text;
   private menu?: ModeMenu;
+  private fileKey?: string;
+  private editor?: { row: SettingsFileRow; input?: Input; choice: number };
+  private pending?: { row: SettingsFileRow; value: string | undefined };
+  private saved = false;
   private error?: string;
   private busy = false;
   private root: Box;
@@ -131,9 +151,11 @@ class SettingsPage {
   }
 
   render(width: number): string[] {
-    if (width !== this.width || this.tui.terminal?.rows !== this.rows) {
-      this.width = width; this.rows = this.tui.terminal?.rows ?? -1;
-      this.root = this.rebuild();
+    const rows = this.tui.terminal?.rows ?? -1;
+    if (width !== this.width || rows !== this.rows) {
+      this.width = width; this.rows = rows;
+      // The global language may already have changed while view() is still reading the old frame's replacement.
+      if (this.busy) this.invalidate(); else this.root = this.rebuild();
     }
     return (this.cached ??= [...this.root.render(width)]);
   }
@@ -141,21 +163,44 @@ class SettingsPage {
 
   handleInput(data: string): void {
     const { kit } = this;
+    if (this.busy) return;
     this.invalidate(); // the menu may swap its inner list; never serve the previous frame
-    if (kit.matchesKey(data, kit.Key.tab) || kit.matchesKey(data, kit.Key.right)) { this.switchTab(1); return; }
-    if (kit.matchesKey(data, kit.Key.shift("tab")) || kit.matchesKey(data, kit.Key.left)) { this.switchTab(-1); return; }
-    if (kit.matchesKey(data, kit.Key.escape)) {
-      if (this.menu) { this.menu = undefined; this.root = this.rebuild(); } else this.done();
+    if (kit.matchesKey(data, kit.Key.tab) || kit.matchesKey(data, kit.Key.shift("tab"))) { this.switchTab(); return; }
+    if (this.pending) {
+      const { row, value } = this.pending;
+      if (kit.matchesKey(data, kit.Key.enter)) { this.saveFile(row, value); return; }
+      if (kit.matchesKey(data, kit.Key.escape) || kit.matchesKey(data, kit.Key.ctrl("c"))) this.cancelEdit();
       return;
     }
-    if (!this.menu && data === "q") { this.done(); return; }
+    // While typing, arrows, spaces and q belong to Input, not to the surrounding page.
+    const input = this.editor?.input;
+    if (input) {
+      input.handleInput(data);
+      const clean = terminalText(input.getValue()); // bracketed paste can contain terminal commands
+      if (clean !== input.getValue()) input.setValue(clean);
+      return;
+    }
+    if (kit.matchesKey(data, kit.Key.right) || kit.matchesKey(data, kit.Key.left)) { this.switchTab(); return; }
+    if (kit.matchesKey(data, kit.Key.escape)) {
+      if (this.menu || this.editor) this.cancelEdit(); else this.done();
+      return;
+    }
+    if (!this.menu && !this.editor && data === "q") { this.done(); return; }
     if (this.menu) { this.menu.handleInput(data === " " ? "\r" : data); return; }
-    if (this.tab === 1) return;
+    if (this.tab === 1) {
+      if (!this.editor && data === "r") {
+        const row = this.view.file.find((item) => item.key === this.fileKey);
+        if (row?.fromFlag) this.submitFile(row, undefined);
+      } else this.list?.handleInput(data === " " ? "\r" : data);
+      return;
+    }
     if (data === " ") { void this.activate(this.selectedId); return; }
     this.list?.handleInput(data);
   }
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (this.busy) return;
+    this.cached = undefined;
     const result = this.root.handleMouse(event) as { handled: boolean; render?: boolean } | undefined;
     return result ? { handled: result.handled, render: result.render } : undefined;
   }
@@ -175,10 +220,52 @@ class SettingsPage {
     };
   }
 
-  private switchTab(delta: number): void {
+  private switchTab(): void {
+    this.tab = this.tab === 0 ? 1 : 0;
+    this.cancelEdit();
+  }
+
+  private cancelEdit(): void {
     this.menu = undefined;
-    this.tab = ((this.tab + delta + 2) % 2) as 0 | 1;
+    this.editor = undefined;
+    this.pending = undefined;
+    this.error = undefined;
+    this.saved = false;
     this.root = this.rebuild();
+  }
+
+  /** Keep all editing and confirmation inside this overlay. Host dialogs would wait on it. */
+  private editFile(row: SettingsFileRow): void {
+    if (!this.model.setFile) return;
+    this.saved = false;
+    this.error = undefined;
+    const raw = editValue(row);
+    if (row.options?.length) {
+      this.editor = { row, choice: Math.max(0, row.options.indexOf(raw)) };
+    } else {
+      const input = new this.kit.Input();
+      input.focused = true;
+      input.setValue(terminalText(raw));
+      input.onEscape = () => this.cancelEdit();
+      input.onSubmit = (value) => this.submitFile(row, value);
+      this.editor = { row, input, choice: 0 };
+    }
+    this.root = this.rebuild();
+  }
+
+  private submitFile(row: SettingsFileRow, value: string | undefined): void {
+    if (!this.model.setFile) return;
+    if (!row.risky) { this.saveFile(row, value); return; }
+    this.pending = { row, value };
+    this.saved = false;
+    this.error = undefined;
+    this.root = this.rebuild();
+  }
+
+  private saveFile(row: SettingsFileRow, value: string | undefined): void {
+    this.pending = undefined; // a failed save must be confirmed again, but keeps the draft
+    this.saved = false;
+    void this.apply(() => this.model.setFile!(row.key, value));
   }
 
   private async activate(id: SwitchId): Promise<void> {
@@ -199,28 +286,120 @@ class SettingsPage {
     this.busy = true;
     // Leave the menu at once and show the previous value; a width-triggered re-render must not race the save.
     this.root = this.rebuild();
-    try { await change(); this.view = await this.model.view(); this.error = undefined; }
-    catch (error) { this.error = (error as Error).message; }
+    try {
+      await change();
+      this.view = await this.model.view();
+      this.editor = undefined;
+      this.saved = this.tab === 1;
+      this.error = undefined;
+    } catch (error) { this.error = error instanceof Error ? error.message : String(error); }
     finally { this.busy = false; }
     this.root = this.rebuild();
     this.tui.requestRender?.();
   }
 
+  private filePage(root: Box, tabs: string): void {
+    const { kit, theme, editor } = this;
+    const width = Math.max(1, (this.width > 0 ? this.width : 80) - 2);
+    let room = this.tui.terminal?.rows ?? 24;
+    // Leave space for either the confirmation keys or a selection and its scroll indicator.
+    const confirm = t("settings.file.confirm");
+    const height = (value: string) => kit.wrapTextWithAnsi(value, width).length;
+    const reserved = this.pending ? height(confirm) : 2;
+    const note = (value: string, color: string, lines = 1) => {
+      const limit = Math.min(lines, room - reserved);
+      if (limit < 1) return;
+      const wrapped = kit.wrapTextWithAnsi(value, width);
+      const shown = wrapped.slice(0, limit);
+      if (wrapped.length > limit) shown[limit - 1] = kit.truncateToWidth(shown[limit - 1] + "…", width, "…");
+      root.addChild(new kit.Text(paint(theme, color, shown.join("\n")), 0, 0));
+      room -= shown.length;
+    };
+    if (room >= 16) note(strong(theme, t("settings.title")), "accent");
+    if (room >= 10) note(kit.visibleWidth(tabs) <= width ? tabs : `[${t("settings.tab.file")}]`, "accent");
+    const notice = t(this.saved ? "settings.file.saved" : "settings.file.title");
+    if (this.pending) {
+      const warning = t("settings.file.risk");
+      // On a short terminal, prioritize the proposed change over the repeated page notice.
+      if (height(notice) + height(warning) + 2 + reserved <= room) note(notice, "warning", room);
+      note(warning, "warning", Math.max(1, room - reserved - 2));
+      note(safe(proposed(this.pending.row, this.pending.value)), "accent", room);
+      root.addChild(new kit.Text(paint(theme, "warning", confirm), 0, 0));
+      return;
+    }
+    if (!this.model.setFile) note(t("settings.file.readOnly"), "muted", 3);
+    else note(notice, this.saved ? "success" : "warning", 4);
+    if (this.error) note(safe(this.error), "error", 3);
+    if (editor) {
+      const { row, input } = editor;
+      note(`${safe(row.key)} · ${safe(row.gloss)}`, "accent", 2);
+      if (input) {
+        note(t("settings.file.input"), "muted");
+        note(t("settings.file.inputHint"), "dim", 2);
+        root.addChild(input);
+        return;
+      }
+      note(t("settings.modeMenu.hint"), "dim", 2);
+      const items = fileChoices(row).map((label, index) => ({ value: String(index), label: safe(label) }));
+      const list = new kit.SelectList(items, Math.max(1, room - 1), listTheme(theme));
+      list.setSelectedIndex(editor.choice);
+      list.onSelectionChange = (item) => { editor.choice = Number(item.value); };
+      // The optional last item is reset, not an empty or user-supplied value.
+      list.onSelect = (item) => this.submitFile(row, row.options?.[Number(item.value)]);
+      list.onCancel = () => this.cancelEdit();
+      this.list = list;
+      root.addChild(list);
+      return;
+    }
+    const rows = this.view.file;
+    if (!rows.length) { note(t("settings.file.none"), "muted"); return; }
+    if (this.model.setFile) note(t(room < 6 && width < 45 ? "settings.file.compact" : "settings.file.hint"), "dim", 3);
+    const current = rows.find((row) => row.key === this.fileKey) ?? rows[0];
+    this.fileKey = current.key;
+    // SelectList hides descriptions on narrow screens. Keep key and value in its primary column.
+    const keys = rows.map((row) => `${row.fromFlag ? "* " : ""}${safe(row.key)}`);
+    const widest = keys.reduce((max, key) => Math.max(max, kit.visibleWidth(key)), 0);
+    const keyWidth = Math.max(1, Math.min(widest, Math.floor((width - 6) * 0.6)));
+    const items = rows.map((row, index) => {
+      const key = kit.truncateToWidth(keys[index], keyWidth, "…");
+      const gap = " ".repeat(keyWidth - kit.visibleWidth(key) + 2);
+      return { value: String(index), label: `${key}${gap}${safe(row.value)}` };
+    });
+    const detail = new kit.Text("", 0, 0);
+    const describe = (row: SettingsFileRow) => {
+      this.fileKey = row.key;
+      const line = `${safe(row.key)}: ${safe(row.gloss)}`;
+      detail.setText(paint(theme, "muted", kit.truncateToWidth(line, width)));
+      this.cached = undefined;
+    };
+    const list = new kit.SelectList(items, Math.max(1, room - 2), listTheme(theme));
+    list.setSelectedIndex(rows.indexOf(current));
+    describe(current);
+    list.onSelectionChange = (item) => describe(rows[Number(item.value)]);
+    list.onSelect = (item) => this.editFile(rows[Number(item.value)]);
+    list.onCancel = () => this.done();
+    this.list = list;
+    root.addChild(list);
+    if (room >= 3) root.addChild(detail);
+  }
+
   private rebuild(): Box {
     const { kit, theme } = this;
     const root = new kit.Box(1, 0);
-    this.list = undefined; this.detail = undefined;
+    this.list = undefined;
+    this.cached = undefined;
+    const tabs = [t("settings.tab.switches"), t("settings.tab.file")].map((label, index) => (index === this.tab ? paint(theme, "accent", `[${label}]`) : paint(theme, "dim", ` ${label} `))).join(" ");
+    if (this.tab === 1) { this.filePage(root, tabs); return root; }
     const text = (value: string) => new kit.Text(value, 0, 0); // pi-tui Text defaults to 1 row/col of padding; the Box already pads
     root.addChild(text(strong(theme, paint(theme, "accent", safe(t("settings.title"))))));
     root.addChild(text(""));
-    const tabs = [t("settings.tab.switches"), t("settings.tab.file")].map((label, index) => (index === this.tab ? paint(theme, "accent", `[${label}]`) : paint(theme, "dim", ` ${label} `))).join(" ");
     root.addChild(text(tabs));
     root.addChild(text(paint(theme, "dim", safe(t("settings.hint")))));
     if (this.error) root.addChild(text(paint(theme, "error", safe(this.error))));
     root.addChild(text(""));
     if (this.menu) {
       root.addChild(this.menu);
-    } else if (this.tab === 0) {
+    } else {
       const rows = switchRows(this.view);
       const items = rows.map((row) => ({ value: row.id, label: row.label, description: row.value }));
       const list = new kit.SelectList(items, items.length, listTheme(theme));
@@ -234,30 +413,11 @@ class SettingsPage {
         detail.invalidate();
         this.cached = undefined;
       };
-      this.list = list; this.detail = detail;
+      this.list = list;
       root.addChild(list);
       root.addChild(text(""));
       root.addChild(detail);
-    } else {
-      const rows = this.view.file;
-      root.addChild(text(paint(theme, "muted", safe(t("settings.file.title")))));
-      root.addChild(text(""));
-      const labelWidth = Math.min(28, Math.max(0, ...rows.map((row) => kit.visibleWidth(row.key))));
-      const room = Math.max(1, (this.tui.terminal?.rows ?? 30) - 8);
-      // Truncate to the Box's inner width so Text does not wrap the line again; drop the gloss on narrow terminals.
-      const inner = this.width > 0 ? Math.max(1, this.width - 2) : 160;
-      const compact = this.width >= 0 && this.width < 60;
-      for (const row of rows.slice(0, room)) {
-        const key = safe(row.key), value = safe(row.value);
-        const padded = key + " ".repeat(Math.max(0, labelWidth - kit.visibleWidth(key)));
-        const line = compact ? `${padded}  ${value}` : `${padded}  ${value}   ${paint(theme, "dim", safe(row.gloss))}`;
-        root.addChild(text(kit.truncateToWidth(line, inner, "")));
-      }
-      if (rows.length > room) root.addChild(text(paint(theme, "dim", t("settings.file.more", { n: rows.length - room }))));
-      root.addChild(text(""));
-      root.addChild(text(paint(theme, "dim", safe(t("settings.file.hint")))));
     }
-    this.cached = undefined;
     return root;
   }
 }
@@ -277,13 +437,42 @@ function summary(view: SettingsView): string {
   ].join("\n");
 }
 
+/** Dialog cancellation is never a reset. Only the explicit reset choice passes undefined to the model. */
+async function fileDialog(ctx: CtxLike, model: SettingsModel, row: SettingsFileRow): Promise<void> {
+  if (!model.setFile) return;
+  const prompt = `${row.key} = ${safe(row.value)} · ${row.gloss} · ${t("settings.file.title")}`;
+  for (;;) {
+    let value: string | undefined;
+    const choice = row.options?.length || row.fromFlag ? await selectChoice(ctx, prompt, fileChoices(row)) : t("settings.file.edit");
+    if (choice === undefined) return;
+    if (choice !== t("settings.file.reset")) {
+      if (row.options?.length) value = choice;
+      else {
+        if (!ctx.ui.input) { notify(ctx, t("settings.file.noInput"), "warning"); return; }
+        value = await ctx.ui.input(terminalText(`${prompt} · ${t("settings.file.input")}`), terminalText(editValue(row)));
+        if (typeof value !== "string") return;
+      }
+    }
+    if (row.risky && !(await confirmAction(ctx, t("settings.file.risk"), `${proposed(row, value)}\n${t("settings.file.title")}`))) return;
+    try { await model.setFile(row.key, value); }
+    catch (error) { notify(ctx, error instanceof Error ? error.message : String(error), "warning"); continue; }
+    const updated = (await model.view()).file.find((item) => item.key === row.key);
+    const preview = updated ? `${row.key} = ${updated.value} · ` : "";
+    notify(ctx, preview + t("settings.file.saved"));
+    return;
+  }
+}
+
 /** RPC and other clients with dialogs but no custom components: pick a setting, then a value. */
 async function dialogFlow(ctx: CtxLike, model: SettingsModel, view: SettingsView): Promise<void> {
   const rows = switchRows(view);
-  const picked = await selectChoice(ctx, t("settings.title"), rows.map((row) => row.label));
-  const row = rows.find((candidate) => candidate.label === picked);
-  if (!row) return;
+  const files = model.setFile ? view.file : [];
+  const picked = await selectChoice(ctx, t("settings.title"), [...rows.map((row) => row.label), ...files.map((row) => row.key)]);
   try {
+    const file = files.find((candidate) => candidate.key === picked);
+    if (file) return await fileDialog(ctx, model, file);
+    const row = rows.find((candidate) => candidate.label === picked);
+    if (!row) return;
     let value: string | undefined;
     if (row.id === "enabled") {
       const on = t("settings.value.on");
@@ -330,6 +519,6 @@ export async function openSettings(ctx: CtxLike & { mode: string }, model: Setti
     const kit = await loadKit();
     if (kit) return pageFlow(ctx, model, view, kit);
   }
-  if (hasUI(ctx)) return dialogFlow(ctx, model, view);
+  if (ctx.mode !== "print" && hasUI(ctx)) return dialogFlow(ctx, model, view);
   notify(ctx, summary(view));
 }

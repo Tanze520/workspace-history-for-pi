@@ -170,6 +170,7 @@ export class GitRunner {
   // ---- 只读查询 ----
 
   async statusPorcelain(cwd: string, untrackedFiles: UntrackedFiles = "all", maxPaths = Infinity, ignored?: (path: string) => void): Promise<StatusEntry[]> {
+    if (untrackedFiles === "agent") throw new Error("Agent path selection must be resolved before invoking Git");
     const r = await this.checked(cwd, ["status", "--porcelain=v1", "--ignore-submodules=none", ...(ignored ? ["--ignored=matching"] : []), "-z", `--untracked-files=${untrackedFiles}`]);
     return parseStatusPorcelain(r.stdout, maxPaths, ignored);
   }

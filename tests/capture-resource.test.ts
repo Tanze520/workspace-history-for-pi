@@ -9,7 +9,7 @@ import { GitRunner, type GitRunOptions } from "../src/git.ts";
 import type { Store } from "../src/store.ts";
 import type { Ref, Settings } from "../src/types.ts";
 import { sha256 } from "../src/util.ts";
-import { configureRootFiles, resolveScope } from "../src/workspace.ts";
+import { configureProjects, configureRootFiles, resolveScope } from "../src/workspace.ts";
 import { git, makePlainGit, makeRepoWorkspace, write } from "./helpers/fixture.ts";
 
 class MemoryStore {
@@ -32,8 +32,8 @@ function deferred() {
   return { promise, resolve };
 }
 
-async function setup(t: TestContext, patch: Partial<Settings> = {}, rootFiles?: string[]) {
-  const { root } = rootFiles ? await makeRepoWorkspace(["app/core"]) : await makePlainGit();
+async function setup(t: TestContext, patch: Partial<Settings> = {}, repo?: { projects: string[]; cwd?: string }) {
+  const { root } = repo ? await makeRepoWorkspace(repo.projects) : await makePlainGit();
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const runner = new GitRunner();
   const original = runner.run;
@@ -42,8 +42,10 @@ async function setup(t: TestContext, patch: Partial<Settings> = {}, rootFiles?: 
     calls.push({ cwd, args });
     return original.call(this, cwd, args, { ...opts, env: { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null", ...opts.env } });
   };
-  const scope = await resolveScope(root, runner);
-  if (rootFiles) await configureRootFiles(scope, root, rootFiles);
+  const cwd = path.join(root, repo?.cwd ?? "");
+  const scope = await resolveScope(cwd, runner);
+  if (patch.rootFiles) await configureRootFiles(scope, cwd, patch.rootFiles);
+  if (patch.projects) await configureProjects(scope, patch.projects);
   calls.length = 0;
   const store = new MemoryStore(root), warnings: string[] = [], settings: Settings = { ...DEFAULT_SETTINGS, mode: "direct", untrackedFiles: "all", ...patch };
   const capture = new Capture(scope, runner, store as unknown as Store, settings, (m) => warnings.push(m));
@@ -177,6 +179,210 @@ test("normal expands Git-reported directories with Git ignore rules, but refuses
   assert.match(s.capture.failureReason!, /directory|embedded/);
 });
 
+const nested = { projects: ["parent", "parent/child"] };
+
+for (const untrackedFiles of ["normal", "all"] as const) {
+  test(`${untrackedFiles}: listed nested worktrees belong to the innermost project, not their parents`, async (t) => {
+    const projects = [...nested.projects, "parent/child/deep"];
+    const s = await setup(t, { untrackedFiles, maxPathsPerTurn: 3 }, { projects });
+    await write(s.root, "parent/child/deep/old", "user");
+    await s.before();
+    assert.ok(!s.capture.failed, s.capture.failureReason);
+    if (untrackedFiles === "normal") assert.ok(!s.calls.some((c) => c.args.includes("--untracked-files=all")));
+    await write(s.root, "parent/child-neighbor/file", "parent");
+    await write(s.root, "parent/child/main.c", "child");
+    await write(s.root, "parent/child/deep/old", "changed");
+    const turn = await s.finish();
+    assert.ok(turn, s.capture.failureReason);
+    assert.deepEqual(turn.projects.map((p) => [p.project, p.files.map((f) => f.path)]), [
+      ["parent", ["child-neighbor/file"]], ["parent/child", ["main.c"]], ["parent/child/deep", ["old"]],
+    ]);
+    assert.deepEqual(turn.projects.map((p) => p.d0Paths), [[], [], ["old"]]);
+    await fs.mkdir(path.join(s.root, "parent/unknown"));
+    await git(path.join(s.root, "parent/unknown"), "init", "-q");
+    await write(s.root, "parent/unknown/file", "unknown");
+    await s.before();
+    assert.equal(await s.finish(), null);
+    assert.match(s.capture.failureReason!, /embedded repository/);
+  });
+}
+
+test("cwd and project filters retain unselected child boundaries, even when the child disappears", async (t) => {
+  for (const cwd of ["parent", ""]) {
+    const s = await setup(t, { projects: ["parent"] }, { ...nested, cwd });
+    await s.before();
+    await write(s.root, "parent/child/main.c", "not selected");
+    await write(s.root, "parent/main.c", "selected");
+    const turn = await s.finish();
+    assert.ok(turn, s.capture.failureReason);
+    assert.deepEqual(turn.projects.map((p) => [p.project, p.files.map((f) => f.path)]), [["parent", ["main.c"]]]);
+    assert.ok(s.calls.every((c) => !c.cwd.endsWith("child") || !c.args.includes("status")));
+    await s.before();
+    await fs.unlink(path.join(s.root, "parent/child/.git"));
+    assert.equal(await s.finish(), null);
+    assert.match(s.capture.failureReason!, /topLevel/);
+  }
+});
+
+test("a filtered subtree checks excluded ancestors with batched literal paths, never a full parent status", async (t) => {
+  const projects = ["parent/mid/a", "parent/mid/b"];
+  const s = await setup(t, { projects }, { projects: ["parent", "parent/mid", ...projects] });
+  const parent = path.join(s.root, "parent"), mid = path.join(parent, "mid");
+  await s.before();
+  await write(mid, "a/new", "selected");
+  const turn = await s.finish();
+  assert.ok(turn, s.capture.failureReason);
+  assert.deepEqual(turn.projects.map((p) => p.project), [projects[0]]);
+  assert.equal(s.calls.filter((c) => c.cwd === mid && c.args.includes("ls-files")).length, 2);
+  assert.ok(!s.calls.some((c) => (c.cwd === mid || c.cwd === parent) && c.args.includes("status")));
+  await s.before();
+  await git(parent, "add", "--", "mid");
+  assert.equal(await s.finish(), null);
+  assert.match(s.capture.failureReason!, /overlap/);
+});
+
+test("a clean gitlink is not an independent nested worktree, even from the child", async (t) => {
+  for (const cwd of ["", "parent/child"]) {
+    const s = await setup(t, {}, { ...nested, cwd });
+    const parent = path.join(s.root, "parent");
+    await git(parent, "add", "--", "child");
+    await git(parent, "commit", "-qm", "gitlink");
+    await s.before();
+    assert.equal(await s.finish(), null);
+    assert.match(s.capture.failureReason!, /submodule|overlap/);
+  }
+});
+
+test("a parent tracking even a clean file under a child is rejected on either side", async (t) => {
+  const s = await setup(t, { untrackedFiles: "normal" }, nested);
+  const parent = path.join(s.root, "parent");
+  await s.before();
+  const oid = (await git(parent, "hash-object", "-w", "child/main.c")).trim();
+  await git(parent, "update-index", "--add", "--cacheinfo", `100644,${oid},child/main.c`);
+  assert.equal(await s.finish(), null);
+  assert.match(s.capture.failureReason!, /overlap/);
+  await git(parent, "commit", "-qm", "tracked overlap");
+  await s.before();
+  assert.equal(await s.finish(), null);
+  assert.match(s.capture.failureReason!, /overlap/);
+});
+
+test("agent captures only first tool preimages and visible new targets, alongside tracked edits", async (t) => {
+  const s = await setup(t, { untrackedFiles: "agent" });
+  const target = (rel: string) => s.capture.observeToolPath(path.join(s.root, rel));
+  await write(s.root, "old.txt", "existing");
+  await write(s.root, "unrelated", "private");
+  await write(s.root, "out/existing", "private");
+  await write(s.root, "new/f", "private sibling in an existing untracked directory");
+  await s.before();
+  await Promise.all(["old.txt", "new/[file]", "out/existing", "out/new", "a.c"].map(target));
+  await write(s.root, "old.txt", "intermediate");
+  await target("old.txt");
+  await write(s.root, "old.txt", "final");
+  await write(s.root, "new/[file]", "created");
+  await write(s.root, "new/f", "private");
+  await write(s.root, "unrelated", "private changed");
+  await write(s.root, "out/existing", "private changed");
+  await write(s.root, "out/new", "private new");
+  await write(s.root, "a.c", "tracked");
+  const turn = await s.finish();
+  assert.ok(turn, s.capture.failureReason);
+  const [p] = turn.projects;
+  assert.equal(p.untrackedFiles, "agent");
+  assert.deepEqual(p.files.map((f) => f.path).sort(), ["a.c", "new/[file]", "old.txt"]);
+  assert.deepEqual(p.d0Paths, ["old.txt"]);
+  const old = p.files.find((f) => f.path === "old.txt")!;
+  assert.equal(s.store.blobs.get(old.before!.sha256)?.toString(), "existing");
+  assert.equal(s.store.blobs.get(old.after!.sha256)?.toString(), "final");
+  assert.equal(p.files.find((f) => f.path === "new/[file]")!.beforeSource, "absent");
+  assert.ok([...s.store.blobs.values()].every((data) => !data.toString().includes("private")));
+  assert.ok(!s.calls.some((c) => c.args.includes("--untracked-files=agent")));
+  await s.before();
+  await write(s.root, "old.txt", "no new tool call");
+  assert.equal(await s.finish(), null);
+  assert.ok(!s.capture.failed, s.capture.failureReason);
+});
+
+test("agent preserves preimages through git add and refuses to invent absence after an earlier deletion", async (t) => {
+  const s = await setup(t, { untrackedFiles: "agent" });
+  await write(s.root, "untracked", "user");
+  await s.before();
+  await s.capture.observeToolPath(path.join(s.root, "untracked"));
+  await write(s.root, "untracked", "staged");
+  await git(s.root, "add", "--", "untracked");
+  const turn = await s.finish();
+  assert.ok(turn, s.capture.failureReason);
+  assert.equal(s.store.blobs.get(turn.projects[0].files[0].before!.sha256)?.toString(), "user");
+  await write(s.root, "already-here", "user");
+  await s.before();
+  const abs = path.join(s.root, "already-here");
+  await fs.unlink(abs);
+  await s.capture.observeToolPath(abs);
+  await write(s.root, "already-here", "new");
+  assert.equal(await s.finish(), null);
+  assert.match(s.capture.failureReason!, /Cannot prove path was absent/);
+});
+
+test("agent targets use the selected innermost worktree and reject unknown repositories and symlink ancestors", async (t) => {
+  const s = await setup(t, { untrackedFiles: "agent" }, nested);
+  const child = path.join(s.root, "parent/child");
+  await s.before();
+  await s.capture.observeToolPath(path.join(child, "new"));
+  await write(child, "new", "selected");
+  const turn = await s.finish();
+  assert.ok(turn, s.capture.failureReason);
+  assert.deepEqual(turn.projects.map((p) => [p.project, p.files[0].path]), [["parent/child", "new"]]);
+  await fs.mkdir(path.join(child, "unknown"));
+  await git(path.join(child, "unknown"), "init", "-q");
+  await fs.symlink(s.root, path.join(child, "link"));
+  for (const dir of ["unknown", "link"]) {
+    await s.before();
+    await s.capture.observeToolPath(path.join(child, dir, "new"));
+    assert.equal(await s.finish(), null);
+    assert.match(s.capture.failureReason!, /embedded repository|Symlink ancestor/);
+  }
+});
+
+test("agent cannot cross a filtered child boundary or read a target after it becomes ignored", async (t) => {
+  const s = await setup(t, { untrackedFiles: "agent", projects: ["parent"] }, nested);
+  const parent = path.join(s.root, "parent");
+  await write(parent, "child/hidden", "outside");
+  await s.before();
+  await s.capture.observeToolPath(path.join(parent, "child/hidden"));
+  await write(parent, "child/hidden", "changed");
+  assert.equal(await s.finish(), null);
+  assert.ok(!s.capture.failed, s.capture.failureReason);
+  assert.equal(s.store.blobs.size, 0);
+  await write(parent, "visible", "before");
+  await s.before();
+  await s.capture.observeToolPath(path.join(parent, "visible"));
+  await write(parent, ".git/info/exclude", "visible\n");
+  await write(parent, "visible", "secret");
+  assert.equal(await s.finish(), null);
+  assert.match(s.capture.failureReason!, /no longer visible/);
+  assert.ok(!s.store.blobs.has(sha256("secret")));
+});
+
+test("no reports newly excluded untracked names only, not ignored files or old names, and resets per turn", async (t) => {
+  const s = await setup(t, { untrackedFiles: "no" });
+  await write(s.root, "existing", "user");
+  await s.before();
+  await write(s.root, "existing", "changed");
+  await write(s.root, "out/ignored", "ignored");
+  assert.equal(await s.finish(), null);
+  assert.equal(s.capture.coverageGap, false);
+  await s.before();
+  await write(s.root, "newdir/created", "unrecorded");
+  assert.equal(await s.finish(), null);
+  assert.ok(!s.capture.failed, s.capture.failureReason);
+  assert.equal(s.capture.coverageGap, true);
+  await s.before();
+  assert.equal(s.capture.coverageGap, false);
+  assert.equal(await s.finish(), null);
+  assert.equal(s.capture.coverageGap, false);
+  assert.equal(s.store.blobs.size, 0);
+});
+
 test("raw CRLF/attribute-sensitive bytes and noncanonical modes are not replaced by Git's canonical representation", async (t) => {
   const s = await setup(t);
   await write(s.root, ".gitattributes", "*.txt text eol=crlf\n");
@@ -253,7 +459,7 @@ test("many small tracked files use batched attribute checks, size queries and bl
 });
 
 test("root allowlist snapshots creation/deletion only, no Git commands against synthetic project", async (t) => {
-  const s = await setup(t, {}, ["Readme.txt", "nested/target"]);
+  const s = await setup(t, { rootFiles: ["Readme.txt", "nested/target"] }, { projects: ["app/core"] });
   await s.before();
   await fs.rm(path.join(s.root, "Readme.txt"));
   await write(s.root, "nested/target", "new");

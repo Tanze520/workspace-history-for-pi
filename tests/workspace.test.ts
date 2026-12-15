@@ -4,8 +4,10 @@ import { promises as fs } from "node:fs";
 import { test } from "node:test";
 import { makeNonGit, makePlainGit, makeRepoWorkspace, write } from "./helpers/fixture.ts";
 import { GitRunner } from "../src/git.ts";
-import { configureRootFiles, describeScope, resolveScope } from "../src/workspace.ts";
+import { configureProjects, configureRootFiles, describeScope, manifestProjects, resolveScope } from "../src/workspace.ts";
 import { setLang } from "../src/i18n.ts";
+import { stepsForTurn } from "../src/restore.ts";
+import type { TurnRecord } from "../src/types.ts";
 
 const g = new GitRunner(20000);
 
@@ -42,6 +44,71 @@ test("嵌套项目选择 cwd 匹配的最长 root，而不是清单首项", asyn
   } finally {
     await fs.rm(ws.root, { recursive: true, force: true });
   }
+});
+
+test("projects intersects the current scope atomically and preserves unselected manifest boundaries", async (t) => {
+  const ws = await makeRepoWorkspace(["parent", "parent/child", "other"]);
+  t.after(() => fs.rm(ws.root, { recursive: true, force: true }));
+  const scope = await resolveScope(ws.root, g);
+  await configureRootFiles(scope, ws.root, ["Readme.txt"]);
+  await configureProjects(scope, ["parent/child", "parent", "parent"]);
+  const selected = () => scope.projects.map((p) => p.rel);
+  assert.deepEqual(selected(), ["parent", "parent/child"]);
+  assert.deepEqual(scope.skipped, []);
+  assert.deepEqual(scope.rootFiles, ["Readme.txt"]);
+  for (const invalid of ["other", "missing", "", "parent/", "./parent", "parent//child", "../parent", "parent/*", path.join(ws.root, "parent")]) {
+    await assert.rejects(configureProjects(scope, ["parent", invalid]), /project/i);
+    assert.deepEqual(selected(), ["parent", "parent/child"]);
+  }
+  await configureProjects(scope, ["parent"]);
+  await configureProjects(scope, []);
+  assert.deepEqual(selected(), ["parent"]);
+  assert.deepEqual(manifestProjects(scope).map((p) => p.rel), ws.projects);
+  const overlap = { id: "old", seq: 1, projects: [{ project: "parent", files: [{ path: "child/main.c" }], unavailablePaths: [] }] } as unknown as TurnRecord;
+  assert.throws(() => stepsForTurn(overlap, "undo", scope), { name: "RestoreConflictError" });
+  await fs.unlink(path.join(ws.root, "other/.git"));
+  await assert.rejects(configureRootFiles(scope, ws.root, ["other/main.c"]), /overlaps manifest/);
+  await fs.appendFile(path.join(ws.root, ".repo/project.list"), "# changed\n");
+  await assert.rejects(configureProjects(scope, ["parent"]), /project.list changed/);
+});
+
+test("cwd-scoped projects cannot expand to ancestors, children or siblings, or select plain Git", async (t) => {
+  const ws = await makeRepoWorkspace(["parent", "parent/child", "sibling"]), plain = await makePlainGit();
+  t.after(async () => { await Promise.all([ws.root, plain.root].map((dir) => fs.rm(dir, { recursive: true, force: true }))); });
+  for (const cwd of ["parent", "parent/child"]) {
+    const scope = await resolveScope(path.join(ws.root, cwd), g);
+    assert.deepEqual(manifestProjects(scope).map((p) => p.rel), ws.projects);
+    await configureProjects(scope, ws.projects);
+    assert.deepEqual(scope.projects.map((p) => p.rel), [cwd], "workspace-wide presets do not expand startup scope");
+    await configureProjects(scope, [cwd]);
+    for (const rel of ws.projects.filter((p) => p !== cwd)) await assert.rejects(configureProjects(scope, [rel]), /scope/);
+    assert.deepEqual(scope.projects.map((p) => p.rel), [cwd]);
+    assert.deepEqual(scope.skipped, []);
+  }
+  const git = await resolveScope(plain.root, g);
+  await configureProjects(git, []);
+  await assert.rejects(configureProjects(git, ["."]), /repo/);
+});
+
+test("manifest validation is bounded and preserves the order of valid and skipped projects", async (t) => {
+  const { root } = await makeNonGit();
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const names = Array.from({ length: 20 }, (_, i) => `p${i}`);
+  await Promise.all(names.map((name) => fs.mkdir(path.join(root, name))));
+  await write(root, ".repo/project.list", names.join("\n"));
+  const runner = new GitRunner();
+  let active = 0, peak = 0;
+  runner.topLevel = async (dir) => {
+    peak = Math.max(peak, ++active);
+    await new Promise((resolve) => setTimeout(resolve, dir.endsWith("p0") ? 20 : 5));
+    active--;
+    return /p[03]$/.test(dir) ? null : dir;
+  };
+  const scope = await resolveScope(root, runner);
+  assert.ok(peak > 1 && peak <= 8, `peak ${peak}`);
+  assert.deepEqual(scope.skipped, ["p0", "p3"]);
+  assert.deepEqual(scope.projects.map((p) => p.rel), names.filter((p) => !scope.skipped.includes(p)));
+  await assert.rejects(configureProjects(scope, ["p3"]), /project/);
 });
 
 test("project.list 过滤绝对路径、父目录、NUL 与重复项", async () => {

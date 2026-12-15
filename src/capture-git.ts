@@ -10,7 +10,40 @@ export function regularMode(mode: string): number | undefined {
   return mode === "100755" ? 0o755 : mode === "100644" ? 0o644 : undefined;
 }
 
-export async function checkVisibility(git: GitRunner, root: string): Promise<boolean> {
+function* pathBatches(names: string[]): Generator<string[]> {
+  for (let i = 0; i < names.length;) {
+    const start = i;
+    for (let bytes = 0; i < names.length && bytes < 16 * 1024; i++) bytes += Buffer.byteLength(names[i]) + 1;
+    yield names.slice(start, i);
+  }
+}
+
+/** A narrowed scope doesn't inspect this parent's full status/index. Check just the boundary,
+ * including staged removals (which no longer appear in ls-files) and clean gitlinks. */
+export async function checkIndependent(git: GitRunner, parent: string, children: string[]): Promise<void> {
+  for (const batch of pathBatches(children)) {
+    for (const args of [["ls-files", "--cached"], ["diff", "--cached", "--ignore-submodules=none", "--no-renames", "--name-only"]]) {
+      const r = await git.checked(parent, ["--literal-pathspecs", ...args, "-z", "--", ...batch]);
+      if (r.stdout.length) throw new Error(`Tracked path or submodule overlaps nested project: ${nulFields(r.stdout).next().value}`);
+    }
+  }
+}
+
+/** Ask Git for exact, non-ignored untracked targets only. Never expand an arbitrary tool path as a glob. */
+export async function untrackedTargets(git: GitRunner, root: string, names: string[]): Promise<Set<string>> {
+  const result = new Set<string>();
+  for (const batch of pathBatches(names)) {
+    const exact = new Set(batch);
+    const r = await git.checked(root, ["--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z", "--", ...batch]);
+    for (const name of nulFields(r.stdout)) {
+      if (!exact.has(name)) throw new Error(`Unexpected untracked directory or tool path: ${name}`);
+      result.add(name);
+    }
+  }
+  return result;
+}
+
+export async function checkVisibility(git: GitRunner, root: string, needConversion = true): Promise<boolean> {
   // ls-files -s does not encode assume-unchanged, skip-worktree or intent-to-add; never promise to restore such an index.
   const debug = (await git.checked(root, ["ls-files", "--debug", "-z"])).stdout;
   for (let i = 0; i < debug.length;) {
@@ -18,6 +51,7 @@ export async function checkVisibility(git: GitRunner, root: string): Promise<boo
     if (nul <= i || flags <= nul || end <= flags || debug.toString("ascii", flags + 8, end) !== "0") throw new Error("Unsupported Git index flags (skip-worktree/assume-unchanged/intent-to-add) or malformed ls-files --debug");
     i = end + 1;
   }
+  if (!needConversion) return false;
   // With auto-CRLF even a path with no attributes may not equal its canonical blob.
   const args = ["config", "--get", "core.autocrlf"];
   const r = await git.run(root, args);

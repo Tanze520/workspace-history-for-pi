@@ -277,7 +277,7 @@ export class Store {
             ((old.phase ?? "apply") === "apply" && j.phase === "compensating" && j.done === old.done) ||
             (old.phase === "compensating" && j.phase === "compensating" && j.done <= old.done)
           : j.done >= old.done;
-        if (!same || old.version !== j.version || !progress || !isDeepStrictEqual(ops(j), ops(old))) throw new Error("Restore journal transaction mismatch");
+        if (!same || old.version !== j.version || !progress || !isDeepStrictEqual(j.fileTurn, old.fileTurn) || !isDeepStrictEqual(ops(j), ops(old))) throw new Error("Restore journal transaction mismatch");
         await reserveSpace(this.stateDir, length, 0); // progress may use reserved space
         await this.files.replaceManagement(this.journalPath, line);
       } else {

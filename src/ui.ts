@@ -32,6 +32,7 @@ export interface UILike {
   setStatus(key: string, text: string | undefined): void;
   select(title: string, options: string[], opts?: { signal?: AbortSignal }): Promise<string | undefined>;
   confirm(title: string, message: string): Promise<boolean>;
+  input?(title: string, placeholder?: string): Promise<string | undefined>;
   setEditorText?(text: string): void;
   /** Options such as `{ overlay: true }` are passed through to the host; older hosts ignore them. */
   custom<T>(factory: (tui: ViewerTui, theme: ViewerTheme, keybindings: ViewerKeys, done: (value: T) => void) => ViewerComponent, options?: { overlay?: boolean }): Promise<T | undefined>;

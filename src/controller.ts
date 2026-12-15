@@ -1,6 +1,9 @@
+import path from "node:path";
+import { COVERAGE, conversationRecord, fileName, isObservation, loadHistory, markFiles, parseFlags, pathsOf, redoTurn, saveHistory, subset, undoTarget, type Observation, type Undone } from "./history.ts";
+import { optionRows, parseOption } from "./settings-options.ts";
 import type { AgentSettledEvent, BeforeAgentStartEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext, SessionBeforeTreeEvent, SessionShutdownEvent, SessionStartEvent, SessionTreeEvent, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import { Capture } from "./capture.ts";
-import { DEFAULT_SETTINGS, applyModeFlag, isFeatureEnabled, readEnabledFlag, readLanguageFlag, readModeFlag, resolveLanguage, resolveStorage, setEnabledFlag, setLanguageFlag, setModeFlag } from "./config.ts";
+import { DEFAULT_SETTINGS, applyModeFlag, isFeatureEnabled, readEnabledFlag, readLanguageFlag, readModeFlag, readOptions, resolveLanguage, resolveStorage, setEnabledFlag, setLanguageFlag, setModeFlag, setOption } from "./config.ts";
 import { fileLabel, renderFilePatch, summarizeTurn } from "./diff.ts";
 import { GitRunner } from "./git.ts";
 import { assertNoPendingGitIntent, withGitCompound, planCheckoutBefore, planRestoreIndex, planUndoCommit, rescueSnapshot, type ActionDeps, type GitActionPlan } from "./git-actions.ts";
@@ -10,9 +13,9 @@ import { openSettings, type SettingsModel, type SettingsView } from "./settings-
 import { appliedTurns, applyPreTurnDirtySteps, applySteps, branchIds, buildPlan, checkSteps, describeConflicts, describeSummary, planHasFiles, preflightSteps, preTurnDirtySteps, previewSteps, projectByRel, recoverJournal, stepsForTurn, summarizeFileChanges } from "./restore.ts";
 import { Store } from "./store.ts";
 import { ROOT_FILES_REL, projectTurnHasGitChanges, turnHasChanges, type OperationMode, type PlanStep, type Project, type ProjectTurn, type RedoItem, type Scope, type Settings, type Storage, type TurnRecord, type UndoMode } from "./types.ts";
-import { formatBytes, nowIso, truncateText } from "./util.ts";
+import { formatBytes, mapLimit, nowIso, truncateText } from "./util.ts";
 import { confirmAction, hasUI, notify, selectChoice, setStatus, showPatch, undoLabels } from "./ui.ts";
-import { checkProject, checkRootFile, checkScope, configureRootFiles, resolveScope } from "./workspace.ts";
+import { checkProject, checkRootFile, checkScope, configureProjects, configureRootFiles, resolveScope } from "./workspace.ts";
 
 export const ANCHOR_TURN = "wsfp:turn";
 export const ANCHOR_REDO = "wsfp:redo";
@@ -36,6 +39,9 @@ export interface SessionState {
   generation: number;
   turns: TurnRecord[];
   seq: number;
+  observations: Observation[];
+  undone: Undone;
+  toolPaths: Map<string, "write" | "edit">;
   redo: RedoItem[];
   pending: { start: string | null; custom: boolean; bound?: { id: string; parent: string | null }; ambiguous?: boolean } | null;
   nav: { old: string | null; target: string | null; generation: number; signal?: AbortSignal; steps: PlanStep[] } | null;
@@ -64,9 +70,8 @@ function anchorOf(turn: TurnRecord): Record<string, unknown> {
   };
 }
 
-function parseRedo(data: unknown): RedoItem[] {
-  if (!Array.isArray(data)) return [];
-  return data.filter((x): x is RedoItem => Boolean(x && typeof x === "object" && typeof x.turnId === "string" && ["files", "conv", "files+conv", "files+conv+git"].includes(x.mode) && (x.originLeaf === null || typeof x.originLeaf === "string"))).map((x) => ({ ...x }));
+function isPrivateEntry(type: string): boolean {
+  return type === ANCHOR_REDO || type === ANCHOR_TURN || type === COVERAGE;
 }
 
 async function within(job: Promise<unknown>, ms: number): Promise<boolean> {
@@ -81,7 +86,7 @@ function branchAt(ctx: ExtensionContext, leaf: string | null): SessionEntry[] {
 }
 
 function semanticLeaf(ctx: ExtensionContext): string | null {
-  return ctx.sessionManager.getBranch().findLast((e) => e.type !== "custom" || (e.customType !== ANCHOR_REDO && e.customType !== ANCHOR_TURN))?.id ?? null;
+  return ctx.sessionManager.getBranch().findLast((e) => e.type !== "custom" || !isPrivateEntry(e.customType))?.id ?? null;
 }
 
 function treeTarget(ctx: ExtensionContext, id: string): { leaf: string | null } | null {
@@ -151,6 +156,9 @@ export class Runtime {
         generation: 0,
         turns: [],
         seq: 0,
+        observations: [],
+        undone: new Map(),
+        toolPaths: new Map(),
         redo: [],
         pending: null,
         nav: null,
@@ -166,7 +174,7 @@ export class Runtime {
 
   /** settings.json (test overrides stand in for it), then the mode flag written by /workspace-history settings, which outranks it. */
   private async policy(storage: Storage): Promise<Storage> {
-    storage.settings = { ...storage.settings, ...this.policyOverrides };
+    storage.settings = { ...storage.settings, ...this.policyOverrides, ...await readOptions(storage.configPath) };
     await applyModeFlag(storage);
     return storage;
   }
@@ -199,7 +207,7 @@ export class Runtime {
   }
 
   private async persistRedo(st: SessionState): Promise<void> {
-    this.pi.appendEntry(ANCHOR_REDO, st.redo.map((item) => ({ ...item })));
+    this.pi.appendEntry(ANCHOR_REDO, saveHistory(st));
   }
 
   async whenSettled(_ctx: ExtensionContext): Promise<void> {
@@ -228,6 +236,7 @@ export class Runtime {
       await this.policy(storage);
       git.configure(storage.settings.gitTimeoutMs, storage.settings.maxConcurrency, storage.settings.maxGitOutputBytes);
       await configureRootFiles(scope, ctx.cwd, storage.settings.rootFiles);
+      await configureProjects(scope, storage.settings.projects);
       st.git = git;
       st.scope = scope;
       st.storage = storage;
@@ -249,11 +258,15 @@ export class Runtime {
       st.turns = await store.loadTurns();
       for (const turn of st.turns) if (turn.anchorVersion !== 2) turn.canUndoConversation = false;
       const redo = ctx.sessionManager.getBranch().findLast((e) => e.type === "custom" && e.customType === ANCHOR_REDO);
-      st.redo = redo?.type === "custom" ? parseRedo(redo.data) : [];
+      Object.assign(st, loadHistory(redo?.type === "custom" ? redo.data : undefined, st.turns));
       st.seq = st.turns.reduce((n, tp) => Math.max(n, tp.seq), 0);
       const known = new Set(st.turns.map((tp) => tp.id));
       for (const e of ctx.sessionManager.getEntries()) {
         if (e.type !== "custom") continue;
+        if (e.customType === COVERAGE && isObservation(e.data)) {
+          st.observations.push(e.data);
+          st.seq = Math.max(st.seq, e.data.seq);
+        }
         if (e.customType === ANCHOR_TURN && e.data && typeof e.data === "object") {
           const d = e.data as Partial<TurnRecord>;
           if (typeof d.id === "string" && !known.has(d.id)) {
@@ -284,17 +297,34 @@ export class Runtime {
     const trigger = st.pending;
     st.pending = null;
     const generation = st.generation;
+    const prompt = st.capture.currentPrompt, seq = ++st.seq;
+    const observation = (status: Observation["status"]) => {
+      if (!finalLeafId || generation !== st.generation || !st.enabled) return;
+      const o: Observation = { seq, status, id: `o-${seq}-${finalLeafId}`, finalLeafId, prompt,
+        userEntryId: trigger?.bound?.id ?? "", conversation: !!trigger?.bound && !trigger.custom && !trigger.ambiguous };
+      st.observations.push(o);
+      if (semanticLeaf(ctx) === finalLeafId) this.pi.appendEntry("wsfp:coverage", o);
+      if (status === "failed") this.warn(ctx, t("safe.gap", { seq }));
+    };
     return this.track((async () => {
       try {
-        const turn = await st.capture!.settle({ seq: ++st.seq, sessionId: st.sessionId, finalLeafId, generation });
-        if (!turn || generation !== st.generation || !st.enabled) {
+        const turn = await st.capture!.settle({ seq, sessionId: st.sessionId, finalLeafId, generation });
+        if (generation !== st.generation || !st.enabled) return;
+        const ids = branchIds(branchAt(ctx, finalLeafId || null));
+        if (!trigger?.bound || trigger.ambiguous || !ids.has(trigger.bound.id)) {
+          observation("failed");
+          this.warn(ctx, t("safe.unbound"));
+          return;
+        }
+        if (!turn) {
+          // A successful file tool with no verified change may have written outside coverage.
+          observation(st.capture!.failed || st.capture!.coverageGap || st.toolPaths.size ? "failed" : "empty");
           this.updateStatus(ctx);
           return;
         }
-        const ids = branchIds(branchAt(ctx, finalLeafId || null));
-        if (!trigger?.bound || trigger.ambiguous || !ids.has(trigger.bound.id)) {
-          this.warn(ctx, t("safe.unbound"));
-          return;
+        for (const project of turn.projects) for (const f of project.files) {
+          const tool = st.toolPaths.get(path.resolve(st.scope!.workspaceRoot, project.project, f.path));
+          if (tool) f.tool = tool;
         }
         turn.userEntryId = trigger.bound.id;
         turn.beforeLeafId = trigger.bound.parent ?? ""; // old on-disk field; navigation uses userEntryId, never this sentinel
@@ -306,6 +336,7 @@ export class Runtime {
         this.updateStatus(ctx);
         await log(`turn recorded seq=${turn.seq} files=${turn.projects.reduce((n, pp) => n + pp.files.length, 0)}`);
       } catch (error) {
+        if (!st.observations.some((o) => o.seq === seq)) observation("failed");
         this.warn(ctx, t("settle.failed", { msg: (error as Error).message }));
       }
     })());
@@ -357,6 +388,7 @@ export class Runtime {
       st.redo = [];
       await this.persistRedo(st);
     }
+    st.toolPaths.clear();
     st.pending = { start: ctx.sessionManager.getLeafId(), custom: event.messageType === "custom" };
     st.capture.beginBefore({
       prompt: event.messageType === "custom" ? (typeof event.message.content === "string" ? event.message.content : "custom message") : event.prompt,
@@ -375,10 +407,14 @@ export class Runtime {
     else if (candidates.length > 1) p.ambiguous = true;
   }
 
-  onToolCall = async (_event: ToolCallEvent, ctx: ExtensionContext): Promise<void> => {
+  onToolCall = async (event: ToolCallEvent, ctx: ExtensionContext): Promise<void> => {
     const st = this.state(ctx);
     this.bindTrigger(st, ctx);
-    if (st.capture?.active) await st.capture.waitBefore();
+    if (!st.capture?.active) return;
+    await st.capture.waitBefore();
+    if ((event.toolName === "edit" || event.toolName === "write") && typeof event.input?.path === "string") {
+      await st.capture.observeToolPath(path.resolve(ctx.cwd, event.input.path));
+    }
   };
 
   onAgentSettled = (_event: AgentSettledEvent, ctx: ExtensionContext): Promise<void> | undefined => {
@@ -387,8 +423,9 @@ export class Runtime {
     return this.finishTurn(ctx, semanticLeaf(ctx) ?? "");
   };
 
-  private singleTreeWriter(st: SessionState): boolean {
-    if (st.settings.mode !== "direct" || !st.settings.treeRestore) return false;
+  private singleTreeWriter(st: SessionState, tree = false): boolean {
+    const s = st.settings;
+    if (s.mode !== "direct" || !(tree ? s.treeRestore && s.fileRestore : s.conversationRestore ?? s.treeRestore)) return false;
     try {
       // Command discovery can prove a collision, not absence of other hooks.
       // treeRestore is an explicit operator assertion of exclusive file restoration.
@@ -398,6 +435,9 @@ export class Runtime {
 
   private nativePlan(st: SessionState, ctx: ExtensionContext, from: string | null, to: string | null): PlanStep[] | null {
     const a = branchIds(branchAt(ctx, from)), b = branchIds(branchAt(ctx, to));
+    if (st.observations.some((o) => o.status === "failed" && a.has(o.finalLeafId) !== b.has(o.finalLeafId))) return null;
+    // Do not navigate files through an incomplete history or a selectively undone turn.
+    if (st.turns.some((tp) => (st.undone.has(tp.id) || !turnHasChanges(tp)) && a.has(tp.finalLeafId) !== b.has(tp.finalLeafId))) return null;
     // Do not move files at intermediate tool nodes or across unverified old anchors.
     for (const turn of st.turns.filter(turnHasChanges)) {
       if (a.has(turn.userEntryId) !== a.has(turn.finalLeafId) || b.has(turn.userEntryId) !== b.has(turn.finalLeafId)) return null;
@@ -411,11 +451,28 @@ export class Runtime {
     const scope = st.scope!;
     if (scope.skipped.length) throw new Error(t("init.skipped", { list: scope.skipped.join(", ") }));
     await checkScope(scope);
-    for (const p of scope.projects) if (p.rel !== ROOT_FILES_REL) await checkProject(scope, p, st.git!);
-    const current = await resolveStorage(scope.workspaceRoot, this.configDirName, { trusted: ctx.isProjectTrusted() });
+    await mapLimit(scope.projects, st.settings.maxConcurrency, async (p) => {
+      if (p.rel !== ROOT_FILES_REL) await checkProject(scope, p, st.git!);
+    });
+    await this.recheckPolicy(st, ctx);
+    if (recover && !st.settings.fileRestore) throw new Error(t("safe.filesOff"));
+    await assertNoPendingGitIntent(st.store!);
+    if (!recover && await st.store!.readJournal()) throw new Error(t("recover.pending"));
+  }
+
+  /** Re-read permissions after UI waits without repeating a full repo scan. */
+  private async recheckPolicy(st: SessionState, ctx: ExtensionContext): Promise<void> {
+    if (!ctx.isProjectTrusted()) throw new Error(t("safe.untrusted"));
+    if (!st.enabled || st.closing) throw new Error(t("common.disabled"));
+    const scope = st.scope!;
+    await checkScope(scope);
+    const current = await resolveStorage(scope.workspaceRoot, this.configDirName, { trusted: true });
     await this.policy(current);
     if (current.stateDir !== st.store!.stateDir || !await isFeatureEnabled(current) ||
         current.settings.mode !== st.settings.mode || current.settings.treeRestore !== st.settings.treeRestore ||
+        current.settings.conversationRestore !== st.settings.conversationRestore || current.settings.fileRestore !== st.settings.fileRestore ||
+        current.settings.protectUserChanges !== st.settings.protectUserChanges || current.settings.undoDefault !== st.settings.undoDefault ||
+        JSON.stringify(current.settings.projects) !== JSON.stringify(st.settings.projects) ||
         current.settings.gitActions !== st.settings.gitActions) throw new Error(t("safe.scopeChanged"));
     if (scope.rootFiles?.length) {
       // A running session must not keep restore authority after a root filename is revoked.
@@ -424,14 +481,12 @@ export class Runtime {
         await checkRootFile(scope, name);
       }
     }
-    await assertNoPendingGitIntent(st.store!);
-    if (!recover && await st.store!.readJournal()) throw new Error(t("recover.pending"));
   }
 
   onSessionBeforeTree = async (event: SessionBeforeTreeEvent, ctx: ExtensionContext): Promise<{ cancel: true } | undefined> => {
     const st = this.state(ctx), serial = ++st.navEpoch;
     st.nav = null; // before/after are not paired when another handler cancels
-    if (st.closing || !st.ready || !st.enabled || !st.scope || !this.singleTreeWriter(st)) return;
+    if (st.closing || !st.ready || !st.enabled || !st.scope || !this.singleTreeWriter(st, true)) return;
     const old = event.preparation.oldLeafId, id = event.preparation.targetId;
     if (st.ownNav) return st.ownNav.old === old && st.ownNav.targetId === id ? undefined : { cancel: true };
     await this.settlePending();
@@ -448,6 +503,7 @@ export class Runtime {
       if (!choice || choice === L.cancel) return { cancel: true };
       if (choice !== L.filesConv) return;
     }
+    if (!await this.approvePaths(st, ctx, steps)) return { cancel: true };
     const conflicts = await checkSteps(steps, st.scope);
     if (conflicts.length) {
       this.warn(ctx, t("tree.notFollowed", { conflicts: describeConflicts(conflicts) }));
@@ -465,7 +521,9 @@ export class Runtime {
     // Any independent branch navigation invalidates redo. Do not append an entry
     // in this event: it would change the very leaf other listeners are processing.
     st.redo = [];
-    if (!nav || !st.enabled || !st.store || !st.scope || !this.singleTreeWriter(st)) return;
+    const marker = ctx.sessionManager.getBranch().findLast((e) => e.type === "custom" && e.customType === ANCHOR_REDO);
+    st.undone = loadHistory(marker?.type === "custom" ? marker.data : undefined, st.turns).undone;
+    if (!nav || !st.enabled || !st.store || !st.scope || !this.singleTreeWriter(st, true)) return;
     const newLeaf = event.newLeafId;
     const matched = newLeaf === nav.target || (event.summaryEntry?.id === newLeaf && event.summaryEntry.parentId === nav.target);
     if (nav.signal?.aborted || nav.generation !== st.generation || nav.old !== event.oldLeafId || !matched || ctx.sessionManager.getLeafId() !== newLeaf) {
@@ -513,6 +571,21 @@ export class Runtime {
     try { await p; }
     catch (error) { this.warn(ctx, t("recover.failed", { msg: (error as Error).message })); }
     finally { st.mutations.delete(p); }
+  }
+
+  private unknownPaths(steps: PlanStep[]): string {
+    const paths = steps.flatMap((step) => step.files.filter((f) => f.tool !== "write" && f.tool !== "edit")
+      .map((f) => JSON.stringify(fileName(step.project.rel, f.path))));
+    return paths.length ? t("safe.unknown", { paths: paths.join("\n") }) : "";
+  }
+
+  private async approvePaths(st: SessionState, ctx: ExtensionContext, steps: PlanStep[]): Promise<boolean> {
+    if (!st.settings.protectUserChanges || st.settings.mode === "review") return true;
+    const note = this.unknownPaths(steps);
+    if (!note) return true;
+    if (hasUI(ctx) && await confirmAction(ctx, t("safe.unknownConfirm"), note)) return true;
+    this.warn(ctx, note);
+    return false;
   }
 
   private unavailableMessage(st: SessionState): string {
@@ -592,11 +665,7 @@ export class Runtime {
       if (!flags.valid || !flags.dryRun) throw new Error(t("safe.flags"));
       if (!ctx.isProjectTrusted()) throw new Error(t("safe.untrusted"));
       const ids = branchIds(ctx.sessionManager.getBranch());
-      const undone = new Set(st.redo.map((item) => item.turnId));
-      const turn = appliedTurns(st.turns, ids)
-        .filter((item) => item.anchorVersion === 2 && turnHasChanges(item) && !undone.has(item.id))
-        .filter((item) => item.projects.some((project) => project.files.length))
-        .at(-1);
+      const turn = undoTarget(st, ids, true, flags);
       if (!turn) {
         notify(ctx, t("undo.nothing"));
         return;
@@ -605,7 +674,7 @@ export class Runtime {
       const preview = await previewSteps(steps, st.scope, st.store);
       notify(ctx, t("undo.preview", {
         digest: preview.digest,
-        lines: preview.lines.join("\n"),
+        lines: [...preview.lines, this.unknownPaths(steps)].filter(Boolean).join("\n"),
         untracked: turn.projects.find((project) => project.files.length)?.untrackedFiles ?? "unknown",
       }));
     } catch (error) {
@@ -616,37 +685,45 @@ export class Runtime {
   private cmdUndo = (args: string, ctx: ExtensionCommandContext): Promise<void> =>
     parseFlags(args).dryRun ? this.previewUndo(args, ctx) : this.mutate(ctx, async (st) => {
     const ids = branchIds(ctx.sessionManager.getBranch());
-    const undone = new Set(st.redo.map((r) => r.turnId));
     const flags = parseFlags(args);
-    if (!flags.valid) throw new Error(t("safe.flags"));
-    if (st.settings.mode === "review" && (!flags.filesOnly || flags.convOnly || flags.withConversation || flags.git || !flags.apply)) {
-      throw new Error(t("safe.applyRequired"));
-    }
-    const turns = appliedTurns(st.turns, ids).filter((tp) => tp.anchorVersion === 2 && turnHasChanges(tp) && !undone.has(tp.id));
-    const explicitFile = flags.filesOnly || (ctx.mode !== "tui" && !flags.convOnly && !flags.withConversation && !flags.git);
-    const turn = turns.filter((tp) => !explicitFile || tp.projects.some((p) => p.files.length)).at(-1);
-    if (!turn) { notify(ctx, t("undo.nothing")); return; }
+    if (!flags.valid || (flags.apply && st.settings.mode !== "review")) throw new Error(t("safe.flags"));
+    if (st.settings.mode === "review" && (!flags.filesOnly || !flags.apply)) throw new Error(t("safe.applyRequired"));
+    const s = st.settings;
+    const leaf = semanticLeaf(ctx);
     const owner = this.singleTreeWriter(st);
-    const canConv = owner && turn.canUndoConversation === true && semanticLeaf(ctx) === turn.finalLeafId;
-    const hasGit = canConv && st.settings.gitActions && turn.projects.some(projectTurnHasGitChanges);
+    const observation = st.observations.find((o) => o.finalLeafId === leaf && o.conversation && ids.has(o.userEntryId));
+    const current = st.turns.find((tp) => tp.finalLeafId === leaf && tp.anchorVersion === 2 && ids.has(tp.userEntryId));
+    const fallback = { ask: ctx.mode === "tui" ? undefined : "files", files: "files", conversation: "conv", both: "files+conv" } as const;
+    const requested = flags.request ?? fallback[s.undoDefault];
+    // An exact conversation target is independent of file history, including pure Q&A.
+    const conversation = observation ? conversationRecord(observation, st.sessionId) : current;
+    const turn = requested === "conv" || (!requested && owner && observation)
+      ? conversation : undoTarget(st, ids, requested === "files", flags);
+    if (!turn) { notify(ctx, t("undo.nothing")); return; }
+    const canConv = owner && turn.canUndoConversation === true && leaf === turn.finalLeafId;
+    const hasGit = canConv && s.gitActions && turn.projects.some(projectTurnHasGitChanges);
     const hasFiles = turn.projects.some((p) => p.files.length);
-    const L = undoLabels();
+    const partial = st.undone.has(turn.id);
     let mode: UndoMode;
-    if (ctx.mode === "tui" && !args.trim()) {
-      const options = [...(canConv ? [L.filesConv, L.conv] : []), ...(hasFiles ? [L.files] : []), ...(hasGit ? [L.filesConvGit] : [])];
+    if (!requested) {
+      const L = undoLabels();
+      const options = [...(canConv && s.fileRestore && !partial && hasFiles ? [L.filesConv] : []),
+        ...(canConv ? [L.conv] : []), ...(hasFiles && s.fileRestore ? [L.files] : []),
+        ...(hasGit && s.fileRestore && !partial ? [L.filesConvGit] : [])];
       if (!options.length) { this.warn(ctx, t("safe.owner")); return; }
       const choice = await selectChoice(ctx, t("undo.title", { seq: turn.seq, prompt: truncateText(turn.prompt, 50), desc: describeTurn(turn) }), [...options, L.cancel]);
       if (!choice || !options.includes(choice)) return;
       mode = choice === L.conv ? "conv" : choice === L.files ? "files" : choice === L.filesConvGit ? "files+conv+git" : "files+conv";
-    } else {
-      mode = flags.git ? "files+conv+git" : flags.convOnly ? "conv" : flags.withConversation ? "files+conv" : "files";
-    }
+    } else mode = requested;
+    if (mode.includes("files") && !s.fileRestore) throw new Error(t("safe.filesOff"));
+    if (partial && mode.includes("files+conv")) throw new Error(t("safe.selection"));
     if (mode.includes("conv") && !canConv) { this.warn(ctx, t("safe.owner")); return; }
     if (mode === "files+conv+git" && (!hasGit || !hasUI(ctx))) { this.warn(ctx, t("safe.gitDisabled")); return; }
     const [onlyProject] = turn.projects;
     const preserveSourceTip = mode === "files+conv+git" && turn.projects.length === 1 && onlyProject.project !== ROOT_FILES_REL &&
       onlyProject.headBefore.ref !== onlyProject.headAfter.ref && onlyProject.commitsCreated > 0;
-    const steps = stepsForTurn(turn, "undo", st.scope!);
+    const steps = mode.includes("files") ? stepsForTurn(turn, "undo", st.scope!) : [];
+    if (!await this.approvePaths(st, ctx, steps)) return;
     const protectedSteps = mode === "files+conv+git" ? preTurnDirtySteps(turn, st.scope!) : [];
     if (st.settings.mode === "review") {
       const preview = await previewSteps(steps, st.scope!, st.store!);
@@ -655,12 +732,24 @@ export class Runtime {
     if (mode.includes("files")) await preflightSteps([...steps, ...protectedSteps], st.scope!, st.store!);
     let moved = false, completed = false;
     const move = async () => {
+      // A confirmation dialog may have been open while permissions or scope changed.
+      await this.recheckPolicy(st, ctx);
       if (!mode.includes("conv")) return true;
       if (semanticLeaf(ctx) !== turn.finalLeafId) return false;
       // Selecting the verified user entry moves to its actual parent (including null).
       moved = await this.navigate(st, ctx, turn.userEntryId);
       if (!moved) this.warn(ctx, t("safe.navCancelled"));
       return moved;
+    };
+    const commit = async () => {
+      const switched = mode === "files+conv+git" && turn.projects.some((p) => p.headBefore.ref !== p.headAfter.ref);
+      if (switched) st.redo = []; // Do not replay another branch's files on the restored branch.
+      else {
+        if (mode === "files") markFiles(st, turn, true);
+        const paths = mode === "files" && (partial || flags.path || flags.project) ? pathsOf(turn) : undefined;
+        st.redo.push({ turnId: turn.id, mode, originLeaf: semanticLeaf(ctx), ...(paths ? { paths } : {}) });
+      }
+      await this.persistRedo(st);
     };
     const execute = async (): Promise<boolean> => {
       let prepared: Awaited<ReturnType<Runtime["prepareAndRunGitActions"]>> | undefined;
@@ -670,7 +759,10 @@ export class Runtime {
         if (preserveSourceTip) return true; // Git already verified the restored files and index.
       } else if (!(await move())) return false;
       if (mode.includes("files") && steps.length) {
-        const summary = await applySteps(steps, st.scope!, st.store!, { allowAlreadyWritten: mode === "files+conv+git", compensateOnFailure: st.settings.mode === "review" && mode === "files" });
+        const summary = await applySteps(steps, st.scope!, st.store!, {
+          allowAlreadyWritten: mode === "files+conv+git", compensateOnFailure: st.settings.mode === "review" && mode === "files",
+          commitFiles: mode === "files" ? commit : undefined,
+        });
         notify(ctx, t("undo.filesRestored", { summary: describeSummary(summary) }));
       }
       if (protectedSteps.length) await applyPreTurnDirtySteps(protectedSteps, st.scope!, st.store!);
@@ -684,9 +776,7 @@ export class Runtime {
     try {
       const ran = mode === "files+conv+git" ? await withGitCompound(st.store!, turn.id, execute) : await execute();
       if (!ran) return;
-      if (preserveSourceTip) st.redo = []; // Do not replay feature files into the original branch.
-      else st.redo.push({ turnId: turn.id, mode, originLeaf: semanticLeaf(ctx) });
-      await this.persistRedo(st);
+      if (mode !== "files") await commit();
       completed = true;
       if (moved) ctx.ui.setEditorText(turn.prompt);
       this.updateStatus(ctx);
@@ -713,18 +803,18 @@ export class Runtime {
     try {
       if (!st.ready || !st.store || !st.scope) { this.warn(ctx, this.unavailableMessage(st)); return; }
       const flags = parseFlags(args);
-      if (!flags.valid || !flags.dryRun) throw new Error(t("safe.flags"));
+      if (!flags.valid || !flags.dryRun || flags.path || flags.project) throw new Error(t("safe.flags"));
       if (!ctx.isProjectTrusted()) throw new Error(t("safe.untrusted"));
       const item = st.redo.at(-1);
       if (!item) { notify(ctx, t("redo.nothing")); return; }
       if (item.originLeaf !== semanticLeaf(ctx)) throw new Error(t("safe.redoOrigin"));
-      const turn = st.turns.find((entry) => entry.id === item.turnId);
-      if (!turn || turn.anchorVersion !== 2 || item.mode !== "files") throw new Error(t("safe.previewFilesOnly"));
+      const turn = redoTurn(st, item);
+      if (!turn || turn.anchorVersion !== 2 || !turnHasChanges(turn) || item.mode !== "files") throw new Error(t("safe.previewFilesOnly"));
       const steps = stepsForTurn(turn, "redo", st.scope);
       const preview = await previewSteps(steps, st.scope, st.store);
       notify(ctx, t("undo.preview", {
         digest: preview.digest,
-        lines: preview.lines.join("\n"),
+        lines: [...preview.lines, this.unknownPaths(steps)].filter(Boolean).join("\n"),
         untracked: turn.projects.find((project) => project.files.length)?.untrackedFiles ?? "unknown",
       }));
     } catch (error) {
@@ -734,21 +824,26 @@ export class Runtime {
 
   private cmdRedo = (args: string, ctx: ExtensionCommandContext): Promise<void> =>
     parseFlags(args).dryRun ? this.previewRedo(args, ctx) : this.mutate(ctx, async (st) => {
+    const flags = parseFlags(args);
+    if (!flags.valid || flags.git || flags.path || flags.project || (flags.apply && st.settings.mode !== "review")) throw new Error(t("safe.flags"));
     const item = st.redo.at(-1);
     if (!item) { notify(ctx, t("redo.nothing")); return; }
+    if (flags.request && flags.request !== item.mode) throw new Error(t("safe.flags"));
+    if (item.mode.includes("files") && !st.settings.fileRestore) throw new Error(t("safe.filesOff"));
     if (item.originLeaf !== semanticLeaf(ctx)) { this.warn(ctx, t("safe.redoOrigin")); return; }
-    const turn = st.turns.find((tp) => tp.id === item.turnId);
-    if (!turn || turn.anchorVersion !== 2) { this.warn(ctx, t("redo.turnMissing")); return; }
+    const turn = redoTurn(st, item);
+    if (!turn || turn.anchorVersion !== 2 || (item.mode.includes("files") && !turnHasChanges(turn))) { this.warn(ctx, t("redo.turnMissing")); return; }
     const withConv = item.mode.includes("conv");
     if (withConv && !this.singleTreeWriter(st)) { this.warn(ctx, t("safe.owner")); return; }
     const steps = item.mode.includes("files") ? stepsForTurn(turn, "redo", st.scope!) : [];
+    if (!await this.approvePaths(st, ctx, steps)) return;
     if (st.settings.mode === "review") {
-      const flags = parseFlags(args);
-      if (!flags.valid || item.mode !== "files" || !flags.filesOnly || !flags.apply) throw new Error(t("safe.applyRequired"));
+      if (item.mode !== "files" || !flags.filesOnly || !flags.apply) throw new Error(t("safe.applyRequired"));
       const preview = await previewSteps(steps, st.scope!, st.store!);
       if (preview.digest !== flags.apply) throw new Error(t("safe.planChanged"));
     }
     if (steps.length) await preflightSteps(steps, st.scope!, st.store!);
+    await this.recheckPolicy(st, ctx);
     let moved = false, completed = false;
     try {
       if (withConv) {
@@ -756,12 +851,19 @@ export class Runtime {
         moved = await this.navigate(st, ctx, turn.finalLeafId);
         if (!moved) { this.warn(ctx, t("safe.navCancelled")); return; }
       }
+      const commit = async () => {
+        if (item.mode === "files") markFiles(st, turn, false);
+        st.redo.pop();
+        await this.persistRedo(st);
+      };
       if (steps.length) {
-        const summary = await applySteps(steps, st.scope!, st.store!, { compensateOnFailure: st.settings.mode === "review" && item.mode === "files" });
+        const summary = await applySteps(steps, st.scope!, st.store!, {
+          compensateOnFailure: st.settings.mode === "review" && item.mode === "files",
+          commitFiles: item.mode === "files" ? commit : undefined,
+        });
         notify(ctx, t("redo.files", { summary: describeSummary(summary) }));
       }
-      st.redo.pop();
-      await this.persistRedo(st);
+      if (item.mode !== "files") await commit();
       completed = true;
       this.updateStatus(ctx);
     } finally { if (moved && !completed) this.warn(ctx, t("safe.partial")); }
@@ -776,18 +878,27 @@ export class Runtime {
       return;
     }
     const raw = args.trim();
-    const n = raw === "" ? 1 : Number(raw);
-    if (!Number.isInteger(n) || n < 1) {
-      notify(ctx, t("diff.usage"), "warning");
-      return;
-    }
     const ids = branchIds(ctx.sessionManager.getBranch());
-    const turns = appliedTurns(st.turns, ids).filter((tp) => tp.projects.some((p) => p.files.length > 0));
-    const turn = turns[turns.length - n];
-    if (!turn) {
-      notify(ctx, turns.length === 0 ? t("diff.none") : t("diff.only", { n: turns.length }));
-      return;
-    }
+    let turn: TurnRecord | undefined;
+    try {
+      if (raw === "--undo") {
+        turn = undoTarget(st, ids, true, parseFlags(""));
+        if (!turn) { notify(ctx, t("undo.nothing")); return; }
+        turn = { ...turn, projects: turn.projects.map((p) => ({ ...p, files: p.files.map((f) => ({
+          ...f, before: f.after, after: f.before, beforeType: f.afterType, afterType: f.beforeType, modeBefore: f.modeAfter, modeAfter: f.modeBefore,
+        })) })) };
+      } else if (raw === "--redo") {
+        const item = st.redo.at(-1);
+        if (item && item.originLeaf === semanticLeaf(ctx) && item.mode.includes("files")) turn = redoTurn(st, item);
+        if (!turn?.projects.some((p) => p.files.length)) { notify(ctx, t("diff.none")); return; }
+      } else {
+        const n = raw === "" ? 1 : Number(raw);
+        if (!Number.isSafeInteger(n) || n < 1) { notify(ctx, t("diff.usage"), "warning"); return; }
+        const turns = appliedTurns(st.turns, ids).filter((tp) => tp.projects.some((p) => p.files.length > 0));
+        turn = turns[turns.length - n];
+        if (!turn) { notify(ctx, turns.length === 0 ? t("diff.none") : t("diff.only", { n: turns.length })); return; }
+      }
+    } catch (error) { this.warn(ctx, (error as Error).message); return; }
     const diff = await summarizeTurn(st.store, st.git, turn);
     const header = t("diff.title", { seq: turn.seq, prompt: truncateText(turn.prompt, 60) });
     notify(ctx, [header, ...diff.files.map((e, i) => fileLabel(e, i))].join("\n"));
@@ -803,9 +914,20 @@ export class Runtime {
   };
 
   private cmdRecover = (ctx: ExtensionCommandContext): Promise<void> => this.mutate(ctx, async (st) => {
-    const summary = await recoverJournal(st.store!, st.scope!);
-    if (summary) {
-      // Recovery cannot reconstruct the user's original redo intent safely; invalidate it explicitly.
+    let committed = false;
+    const summary = await recoverJournal(st.store!, st.scope!, async (journal) => {
+      const effect = journal.fileTurn!;
+      const turn = st.turns.find((tp) => tp.id === effect.id);
+      if (turn) {
+        const names = new Set(journal.ops.map((op) => fileName(op.project, op.path)));
+        markFiles(st, subset(turn, (path) => names.has(path)), effect.kind === "undo");
+      }
+      st.redo = [];
+      await this.persistRedo(st);
+      committed = true;
+    });
+    if (summary && !committed) {
+      // A compensated or older transaction cannot safely reconstruct redo intent.
       st.redo = [];
       await this.persistRedo(st);
     }
@@ -846,7 +968,7 @@ export class Runtime {
       t("status.storage", { dir: st.storage.stateDir }),
       t("status.quota", { used: stateBytes < 0 ? "unknown" : formatBytes(stateBytes), max: formatBytes(st.settings.maxStateBytes) }),
       t("status.language", { lang: langName(getLang()) }),
-      t("safe.scope", { tree: this.singleTreeWriter(st) ? "on" : "off", files: st.scope?.rootFiles?.join(", ") || "—" }),
+      t("safe.scope", { tree: this.singleTreeWriter(st, true) ? "on" : "off", files: st.scope?.rootFiles?.join(", ") || "—" }),
       t("status.branch", { n: turns.length, last: last ? t("status.last", { n: last.projects.reduce((acc, p) => acc + p.files.length, 0), git: last.projects.some(projectTurnHasGitChanges) ? t("status.lastGit") : "" }) : "" }),
     ];
     if (st.lastWarning) lines.push(t("safe.lastWarning", { msg: truncateText(st.lastWarning, 300) }));
@@ -885,38 +1007,44 @@ export class Runtime {
     this.updateStatus(ctx);
   }
 
-  /** What the settings page shows: the three runtime switches with their source, plus file-only settings. */
+  private async projectSettings(st: SessionState): Promise<Settings> {
+    const current = await resolveStorage(st.scope!.workspaceRoot, this.configDirName, { trusted: true });
+    if (current.stateDir !== st.store!.stateDir) throw new Error(t("safe.scopeChanged"));
+    return { ...current.settings, ...this.policyOverrides };
+  }
+
+  private async changeOption(st: SessionState, ctx: ExtensionCommandContext, name: string, input: string | undefined): Promise<void> {
+    if (st.closing || st.mutations.size || st.capture?.active) throw new Error(t("safe.policyBusy"));
+    const { key, value } = parseOption(name, input);
+    await st.store!.withWorkspaceWrite(async () => {
+      if (!ctx.isProjectTrusted()) throw new Error(t("safe.untrusted"));
+      const base = await this.projectSettings(st);
+      const pending = { ...base, ...await readOptions(st.storage!.configPath), [key]: value ?? base[key] };
+      if (key === "rootFiles" || key === "projects") {
+        const scope = await resolveScope(ctx.cwd, st.git!);
+        if (scope.workspaceRoot !== st.scope!.workspaceRoot) throw new Error(t("safe.scopeChanged"));
+        if (scope.kind !== "repo" && (pending.rootFiles.length || pending.projects.length)) throw new Error(t("safe.scopeChanged"));
+        await configureRootFiles(scope, scope.workspaceRoot, pending.rootFiles);
+        await configureProjects(scope, pending.projects);
+      }
+      await setOption(st.storage!, key, value);
+    });
+  }
+
   private async settingsView(st: SessionState): Promise<SettingsView> {
-    const s = st.settings;
-    const bytes = (n: number) => formatBytes(n);
-    const flag = (value: boolean) => (value ? "true" : "false");
+    const flags = await readOptions(st.storage!.configPath);
     return {
       configPath: st.storage!.configPath,
       enabled: st.enabled, enabledFromFlag: (await readEnabledFlag(st.storage!.configPath)) !== undefined,
       language: getLang(), languageFromFlag: (await readLanguageFlag(st.storage!.configPath)) !== undefined,
-      mode: s.mode, modeFromFlag: (await readModeFlag(st.storage!.configPath)) !== undefined,
-      file: [
-        { key: "treeRestore", value: flag(s.treeRestore), gloss: t("settings.file.treeRestore") },
-        { key: "gitActions", value: flag(s.gitActions), gloss: t("settings.file.gitActions") },
-        { key: "untrackedFiles", value: s.untrackedFiles, gloss: t("settings.file.untrackedFiles") },
-        { key: "log", value: flag(s.log), gloss: t("settings.file.log") },
-        { key: "rootFiles", value: s.rootFiles.length ? s.rootFiles.join(", ") : t("settings.file.none"), gloss: t("settings.file.rootFiles") },
-        { key: "retainSessions", value: String(s.retainSessions), gloss: t("settings.file.retainSessions") },
-        { key: "maxConcurrency", value: String(s.maxConcurrency), gloss: t("settings.file.maxConcurrency") },
-        { key: "maxFileBytes", value: bytes(s.maxFileBytes), gloss: t("settings.file.maxFileBytes") },
-        { key: "maxTurnBytes", value: bytes(s.maxTurnBytes), gloss: t("settings.file.maxTurnBytes") },
-        { key: "maxPathsPerTurn", value: String(s.maxPathsPerTurn), gloss: t("settings.file.maxPathsPerTurn") },
-        { key: "turnTimeoutMs", value: String(s.turnTimeoutMs), gloss: t("settings.file.turnTimeoutMs") },
-        { key: "gitTimeoutMs", value: String(s.gitTimeoutMs), gloss: t("settings.file.gitTimeoutMs") },
-        { key: "maxGitOutputBytes", value: bytes(s.maxGitOutputBytes), gloss: t("settings.file.maxGitOutputBytes") },
-        { key: "maxStoreBytes", value: bytes(s.maxStoreBytes), gloss: t("settings.file.maxStoreBytes") },
-        { key: "maxStateBytes", value: bytes(s.maxStateBytes), gloss: t("settings.file.maxStateBytes") },
-      ],
+      mode: st.settings.mode, modeFromFlag: (await readModeFlag(st.storage!.configPath)) !== undefined,
+      file: optionRows(await this.projectSettings(st), flags),
     };
   }
 
   private async cmdSettings(ctx: ExtensionCommandContext): Promise<void> {
     const st = this.state(ctx);
+    if (!ctx.isProjectTrusted()) { this.warn(ctx, t("safe.untrusted")); return; }
     if (!st.ready || !st.storage || !st.store || !st.scope) {
       notify(ctx, t("status.unavailable", { reason: st.reason ?? t("common.notInitialized") }), "warning");
       return;
@@ -926,6 +1054,7 @@ export class Runtime {
       setEnabled: (value) => this.changeEnabled(st, ctx, value),
       setLanguage: (value) => this.changeLanguage(st, ctx, value),
       setMode: (value) => this.changeMode(st, ctx, value),
+      setFile: (key, value) => this.changeOption(st, ctx, key, value),
     };
     await openSettings(ctx, model);
   }
@@ -939,10 +1068,14 @@ export class Runtime {
     this.pi.registerCommand("undo", {
       description: t("cmd.undo"),
       handler: this.cmdUndo,
-      getArgumentCompletions: (prefix) => ["--files-only", "--conv-only", "--with-conversation", "--git", "--dry-run", "--apply="].filter((f) => f.startsWith(prefix)).map((value) => ({ value, label: value })),
+      getArgumentCompletions: (prefix) => ["--files-only", "--conv-only", "--with-conversation", "--git", "--dry-run", "--apply=", "--path=", "--project="].filter((f) => f.startsWith(prefix)).map((value) => ({ value, label: value })),
     });
-    this.pi.registerCommand("redo", { description: t("cmd.redo"), handler: this.cmdRedo });
-    this.pi.registerCommand("diff", { description: t("cmd.diff"), handler: this.cmdDiff });
+    this.pi.registerCommand("redo", { description: t("cmd.redo"), handler: this.cmdRedo,
+      getArgumentCompletions: (prefix) => ["--files-only", "--conv-only", "--with-conversation", "--dry-run", "--apply="].filter((f) => f.startsWith(prefix)).map((value) => ({ value, label: value })),
+    });
+    this.pi.registerCommand("diff", { description: t("cmd.diff"), handler: this.cmdDiff,
+      getArgumentCompletions: (prefix) => ["--undo", "--redo"].filter((f) => f.startsWith(prefix)).map((value) => ({ value, label: value })),
+    });
     try {
       const all = this.pi.getCommands();
       const mine = all.find((command) => command.name.replace(/:\d+$/, "") === "workspace-history")?.sourceInfo?.path;
@@ -958,6 +1091,11 @@ export class Runtime {
     this.pi.on("before_agent_start", this.onBeforeAgentStart);
     this.pi.on("message_start", (event, ctx) => { if (event.message.role === "assistant") this.bindTrigger(this.state(ctx), ctx); });
     this.pi.on("tool_call", this.onToolCall);
+    this.pi.on("tool_result", (event, ctx) => {
+      if (event.isError || (event.toolName !== "write" && event.toolName !== "edit") || typeof event.input?.path !== "string") return;
+      const st = this.state(ctx);
+      if (st.capture?.active) st.toolPaths.set(path.resolve(ctx.cwd, event.input.path), event.toolName);
+    });
     this.pi.on("agent_settled", this.onAgentSettled);
     this.pi.on("session_before_tree", this.onSessionBeforeTree);
     this.pi.on("session_tree", this.onSessionTree);
@@ -978,20 +1116,6 @@ function modeName(mode: OperationMode): string {
   return t(`mode.name.${mode}`);
 }
 
-function parseFlags(args: string) {
-  const toks = args.trim().split(/\s+/).filter(Boolean);
-  const filesOnly = toks.includes("--files-only"), convOnly = toks.includes("--conv-only"), withConversation = toks.includes("--with-conversation"), git = toks.includes("--git");
-  const dryRun = toks.includes("--dry-run");
-  const applyFlags = toks.filter((token) => token.startsWith("--apply="));
-  const apply = applyFlags.length === 1 && /^--apply=[0-9a-f]{64}$/.test(applyFlags[0]) ? applyFlags[0].slice(8) : undefined;
-  return {
-    filesOnly, convOnly, withConversation, git, dryRun, apply,
-    valid: [filesOnly, convOnly, withConversation || git].filter(Boolean).length <= 1 &&
-      applyFlags.length <= 1 && (!applyFlags.length || apply !== undefined) &&
-      (!dryRun || (!convOnly && !withConversation && !git && !applyFlags.length)) &&
-      toks.every((s) => ["--files-only", "--conv-only", "--with-conversation", "--git", "--dry-run"].includes(s) || s.startsWith("--apply=")),
-  };
-}
 
 export function createExtension(pi: ExtensionAPI, configDirName: string): Runtime {
   const rt = new Runtime(pi, configDirName);

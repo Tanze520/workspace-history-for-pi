@@ -60,11 +60,12 @@ test("记录：修改/新建/删除被记录，忽略文件不记录，before �
   await fs.rm(path.dirname(core), { recursive: true, force: true });
 });
 
-test("无变化的轮次不记录", async () => {
+test("无变化的轮次只保存对话边界，不写文件历史", async () => {
   const { h } = await setup();
   await h.runTurn("noop");
   assert.equal(h.state()!.turns.length, 0);
-  assert.equal(h.anchors.length, 0);
+  assert.deepEqual(h.anchors.map((a) => a.type), ["wsfp:coverage"]);
+  assert.partialDeepStrictEqual(h.anchors[0].data, { status: "empty", conversation: true });
 });
 
 test("同一文件连续两轮：第二轮的 before 等于第一轮的 after", async () => {

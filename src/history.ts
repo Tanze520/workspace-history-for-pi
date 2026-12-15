@@ -1,0 +1,143 @@
+import { t } from "./i18n.ts";
+import { appliedTurns } from "./restore.ts";
+import { turnHasChanges, type RedoItem, type TurnRecord, type UndoMode } from "./types.ts";
+
+export const COVERAGE = "wsfp:coverage";
+/** No file blobs for a conversation-only turn. Failed observations are undo barriers, not empty changes. */
+export interface Observation {
+  id: string;
+  seq: number;
+  status: "failed" | "empty";
+  userEntryId: string;
+  finalLeafId: string;
+  prompt: string;
+  conversation: boolean;
+}
+
+export function isObservation(data: unknown): data is Observation {
+  const o = data as Partial<Observation> | undefined;
+  return !!o && typeof o.id === "string" && Number.isSafeInteger(o.seq) && (o.status === "failed" || o.status === "empty") &&
+    typeof o.userEntryId === "string" && typeof o.finalLeafId === "string" && typeof o.prompt === "string" && typeof o.conversation === "boolean";
+}
+
+export function conversationRecord(o: Observation, sessionId: string): TurnRecord {
+  return { ...o, sessionId, projects: [], anchorVersion: 2, canUndoConversation: o.conversation, beforeLeafId: "", startedAt: "", settledAt: "" };
+}
+
+export function fileName(project: string, name: string): string {
+  return !project || project === "." ? name : `${project}/${name}`;
+}
+
+export function pathsOf(turn: TurnRecord): string[] {
+  return turn.projects.flatMap((p) => p.files.map((f) => fileName(p.project, f.path)));
+}
+
+/** Only files-only undo leaves the originating turn on the current conversation branch. */
+export type Undone = Map<string, Set<string>>;
+interface History {
+  turns: TurnRecord[];
+  observations: Observation[];
+  undone: Undone;
+  redo: RedoItem[];
+}
+
+const modes: UndoMode[] = ["files", "conv", "files+conv", "files+conv+git"];
+const strings = (a: unknown): a is string[] => Array.isArray(a) && a.every((v) => typeof v === "string");
+
+/** Old sessions used an array. A v2 marker additionally remembers undone paths even when redo expires. */
+export function loadHistory(data: unknown, turns: TurnRecord[]): Pick<History, "undone" | "redo"> {
+  const undone: Undone = new Map();
+  const saved = data as { version?: unknown; redo?: unknown; undone?: unknown } | undefined;
+  const list = saved?.version === 2 ? saved.redo : data;
+  const redo: RedoItem[] = [];
+  if (Array.isArray(list)) for (const entry of list) {
+    if (!entry || typeof entry.turnId !== "string" || !modes.includes(entry.mode) ||
+        !(entry.originLeaf === null || typeof entry.originLeaf === "string") ||
+        (entry.paths !== undefined && (entry.mode !== "files" || !strings(entry.paths) || !entry.paths.length))) continue;
+    redo.push({ ...entry });
+  }
+  if (saved?.version === 2) {
+    if (!Array.isArray(saved.undone)) throw new Error(t("safe.selection"));
+    for (const row of saved.undone) {
+      if (!Array.isArray(row) || typeof row[0] !== "string" || !strings(row[1])) throw new Error(t("safe.selection"));
+      undone.set(row[0], new Set(row[1]));
+    }
+  } else {
+    for (const item of redo) {
+      const turn = turns.find((tp) => tp.id === item.turnId);
+      if (turn && item.mode === "files") undone.set(turn.id, new Set(pathsOf(turn)));
+    }
+  }
+  return { redo, undone };
+}
+
+export function saveHistory(st: History) {
+  const redo = st.redo.map((item) => ({ ...item }));
+  if (!st.undone.size) return redo;
+  return { version: 2, redo, undone: Array.from(st.undone, ([id, paths]) => [id, [...paths]]) };
+}
+
+export function markFiles(st: History, turn: TurnRecord, undone: boolean): void {
+  const paths = st.undone.get(turn.id) ?? new Set<string>();
+  for (const name of pathsOf(turn)) {
+    if (undone) paths.add(name);
+    else paths.delete(name);
+  }
+  if (paths.size) st.undone.set(turn.id, paths);
+  else st.undone.delete(turn.id);
+}
+
+export function subset(turn: TurnRecord, keep: (path: string, project: string) => boolean): TurnRecord {
+  const projects = turn.projects.map((p) => ({ ...p, files: p.files.filter((f) => keep(fileName(p.project, f.path), p.project)) }))
+    .filter((p) => p.files.length);
+  return { ...turn, projects };
+}
+
+export function redoTurn(st: History & { sessionId: string }, item: RedoItem): TurnRecord | undefined {
+  const turn = st.turns.find((tp) => tp.id === item.turnId);
+  if (!turn && item.mode === "conv") {
+    const o = st.observations.find((entry) => entry.id === item.turnId && entry.conversation);
+    return o && conversationRecord(o, st.sessionId);
+  }
+  if (!turn || !item.paths) return turn;
+  const paths = new Set(item.paths);
+  const part = subset(turn, (name) => paths.has(name));
+  if (!paths.size || pathsOf(part).length !== item.paths.length) throw new Error(t("safe.selection"));
+  return part;
+}
+
+/** Never search older turns for a matching selector: a typo must not change the target turn. */
+export function undoTarget(st: History, ids: Set<string>, filesOnly: boolean, flags: ReturnType<typeof parseFlags>): TurnRecord | undefined {
+  const gap = st.observations.filter((o) => o.status === "failed" && ids.has(o.finalLeafId)).reduce((n, o) => Math.max(n, o.seq), -1);
+  for (const turn of appliedTurns(st.turns, ids).reverse()) {
+    if (turn.seq <= gap) break;
+    if (turn.anchorVersion !== 2 || !turnHasChanges(turn)) throw new Error(t("safe.gap", { seq: turn.seq }));
+    const omitted = st.undone.get(turn.id);
+    if (!filesOnly && !omitted?.size) return turn;
+    const remaining = subset(turn, (path) => !omitted?.has(path));
+    if (!remaining.projects.length) continue;
+    if (!flags.path && !flags.project) return remaining;
+    const selected = subset(remaining, (name, project) => flags.path ? name === flags.path : project === flags.project);
+    if (!selected.projects.length) throw new Error(t("safe.selection"));
+    return selected;
+  }
+  if (gap >= 0) throw new Error(t("safe.gap", { seq: gap }));
+  return undefined;
+}
+
+export function parseFlags(args: string) {
+  const toks = args.trim().split(/\s+/).filter(Boolean);
+  const filesOnly = toks.includes("--files-only"), convOnly = toks.includes("--conv-only"), withConversation = toks.includes("--with-conversation"), git = toks.includes("--git");
+  const dryRun = toks.includes("--dry-run");
+  const apply = toks.find((s) => s.startsWith("--apply="))?.slice(8);
+  const path = toks.find((s) => s.startsWith("--path="))?.slice(7);
+  const project = toks.find((s) => s.startsWith("--project="))?.slice(10);
+  const request: UndoMode | undefined = git ? "files+conv+git" : withConversation ? "files+conv" : filesOnly ? "files" : convOnly ? "conv" : undefined;
+  const valid = new Set(toks.map((s) => s.split("=", 1)[0])).size === toks.length &&
+    [filesOnly, convOnly, withConversation || git].filter(Boolean).length <= 1 &&
+    (apply === undefined || /^[0-9a-f]{64}$/.test(apply)) &&
+    (path === undefined && project === undefined || filesOnly && !!(path || project) && !(path !== undefined && project !== undefined)) &&
+    (!dryRun || (!convOnly && !withConversation && !git && apply === undefined)) &&
+    toks.every((s) => ["--files-only", "--conv-only", "--with-conversation", "--git", "--dry-run"].includes(s) || /^--(?:apply|path|project)=/.test(s));
+  return { filesOnly, convOnly, withConversation, git, dryRun, apply, valid, path, project, request };
+}

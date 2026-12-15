@@ -140,12 +140,20 @@ const STATUS_KEY = {
   added: "diff.status.added", deleted: "diff.status.deleted", modified: "diff.status.modified", binary: "diff.status.binary",
 } as const;
 
+function modeChange(f: FileChange): string[] {
+  if (f.modeBefore === undefined || f.modeAfter === undefined || f.modeBefore === f.modeAfter) return [];
+  return [`old mode ${(0o100000 | f.modeBefore).toString(8)}`, `new mode ${(0o100000 | f.modeAfter).toString(8)}`];
+}
+
 export function fileLabel(entry: Entry, index: number): string {
   const s = entry.summary;
   const where = entry.project && entry.project !== "." ? `${previewText(entry.project, 512)}/` : "";
   const stat = s.limited ? ` (${limitNote()})` : s.status === "binary" || s.added === null ? "" : ` (+${s.added} -${s.removed})`;
   const more = s.moreFiles ? (getLang() === "en" ? " … (more files omitted)" : " …（更多文件已省略）") : "";
-  return `${index + 1}. ${where}${previewText(entry.file.path, 512)}  [${t(STATUS_KEY[s.status])}]${stat}${more}`;
+  const modes = modeChange(entry.file).map((line) => line.split(" ").at(-1));
+  const mode = modes.length ? ` (${modes.join(" → ")})` : "";
+  const tool = entry.file.tool === "write" || entry.file.tool === "edit" ? ` [Pi ${entry.file.tool}]` : "";
+  return `${index + 1}. ${where}${previewText(entry.file.path, 512)}  [${t(STATUS_KEY[s.status])}]${stat}${mode}${tool}${more}`;
 }
 
 /** Rewrite only Git's metadata, never hunk content that happens to look like a header. */
@@ -186,7 +194,10 @@ export async function renderFilePatch(store: Store, git: GitRunner, entry: Entry
       const target = (data: Buffer | null) => data ? previewText(data.toString("utf8", 0, 4097), 1024) : t("diff.absent");
       return [t("diff.symlink", { path: previewText(f.path, 512) }), t("diff.linkBefore", { target: target(sides.before) }), t("diff.linkAfter", { target: target(sides.after) })];
     }
-    return await withTempDir(async (dir) => patchLines(await diffSides(git, dir, sides, false), f));
+    const lines = await withTempDir(async (dir) => patchLines(await diffSides(git, dir, sides, false), f));
+    const modes = modeChange(f);
+    if (modes.length) lines.splice(lines[0]?.startsWith("diff --git ") ? 1 : 0, 0, ...modes);
+    return lines;
   } catch (error) {
     return [t("diff.failed", { msg: previewText(error instanceof Error ? error.message : String(error), 256) })];
   }

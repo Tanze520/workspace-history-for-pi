@@ -5,7 +5,10 @@
 ### Added
 
 - Traditional Chinese (`zh-Hant`) is a third UI language. The settings page cycles 简体中文 → 繁體中文 → English; `zh_TW`, `zh_HK`, `zh-MO` and `zh-Hant` locales select it automatically, and locale spellings such as `zh-TW` or `zh_HK` are accepted wherever `language` is configured.
-- `/workspace-history settings` opens a settings page in the interactive terminal, built from the same pi-tui list widget as pi-open-tui's settings. Tabs switch between the runtime switches (recording on/off, mode, language; saved to the state directory's `config.json` and applied to the current session immediately) and a read-only view of the `.pi/settings.json` settings. `default` in the mode menu clears the mode flag written by the page and falls back to `mode` in `.pi/settings.json`. Picking `direct` takes a second `Enter` on its row; other running sessions on a different mode are refused writes until they reload. RPC clients get selection dialogs instead (with a confirmation for `direct`); print mode prints the current settings and how to change them by hand. `@earendil-works/pi-tui` is an optional peer dependency: without it the page falls back to the dialog flow.
+- `/workspace-history settings` now edits all options with local overrides, reset, validation and confirmation. Advanced changes take effect after `/reload`.
+- File-only undo state persists independently of redo. New file journals finalize history before clearing; failed captures block unsafe fallback, and conversation-only turns have a private boundary.
+- Added independent file and conversation restore controls, optional tool-path confirmation, `untrackedFiles: "agent"`, repo project selection, per-file/project undo, `/diff --undo|--redo` and permission diffs.
+- Fixed checkout target verification, incompatible redo arguments and duplicate capture of manifest-listed nested projects.
 
 ### Removed
 

@@ -48,6 +48,9 @@ test("all blobs AND the per-path chain are checked before the journal or any wor
   // Even an exact already-written match may not erase a broken later link.
   await f.write("first", "B");
   await assert.rejects(applySteps(f.steps(change("first", "A", "B"), change("first", "D", "C")), f.scope, f.store, { allowAlreadyWritten: true }), /链式|chain/i);
+  // Pinning a checkout match must not hide corruption of the original source blob.
+  f.blobs.set(sha256("A"), Buffer.from("D"));
+  await assert.rejects(applySteps(f.steps(change("first", "A", "B")), f.scope, f.store, { allowAlreadyWritten: true }), /blob/);
   assert.equal(await f.store.readJournal(), null);
 });
 
@@ -138,14 +141,47 @@ test("file↔symlink replacement leaves the old leaf in place until rename, with
   assert.deepEqual(types, ["file", "symlink"]); assert.equal(await f.read("one"), "B"); assert.equal(await f.read("link"), "D");
 });
 
+test("checkout matches survive a crash before their turn without skipping later writes to the same path", async (t) => {
+  const f = await fixture(t);
+  await f.write("first", "A"); await f.write("landed", "B");
+  const steps = f.steps(change("first", "A", "C"),
+    { ...change("landed", "link", "B"), beforeType: "symlink", modeBefore: 0o777 }, change("landed", "B", "D"));
+  t.mock.method(f.store, "writeJournal", async () => { throw new Error("interrupted"); }, { times: 1 });
+  await assert.rejects(applySteps(steps, f.scope, f.store, { allowAlreadyWritten: true }), /interrupted/);
+  assert.equal((await f.store.readJournal())?.done, 0);
+  const result = await recoverJournal(f.store, f.scope);
+  assert.equal(result?.restored, 1);
+  assert.deepEqual(f.progress, [1, 2, 3]);
+  assert.equal(await f.read("first"), "C"); assert.equal(await f.read("landed"), "D");
+  assert.equal(await f.store.readJournal(), null);
+});
+
+test("compensation reverses file writes but preserves the exact post-checkout state", async (t) => {
+  const f = await fixture(t);
+  await f.write("landed", "B"); await f.write("pending", "C");
+  const persist = f.store.writeJournal.bind(f.store), failure = new Error("interrupted");
+  f.store.writeJournal = async (j) => {
+    if (j.phase === "apply" && j.done === 2) throw failure;
+    await persist(j);
+  };
+  const steps = f.steps(change("landed", "A", "B"), change("pending", "C", "D"));
+  await assert.rejects(applySteps(steps, f.scope, f.store, { allowAlreadyWritten: true, compensateOnFailure: true }), { cause: failure });
+  assert.equal(await f.read("landed"), "B"); assert.equal(await f.read("pending"), "C");
+  assert.equal(await f.store.readJournal(), null);
+});
+
 test("checkout skips match type AND mode; protected-file replay rejects an unconfirmed third state", async (t) => {
   const f = await fixture(t); await f.write("one", "B");
+  await assert.rejects(applySteps(f.steps(change("one", "A", "B")), f.scope, f.store), { name: "RestoreConflictError" });
   if (process.platform !== "win32") {
     await fs.chmod(path.join(f.dir, "one"), 0o755);
     await assert.rejects(applySteps(f.steps(change("one", "A", "B")), f.scope, f.store, { allowAlreadyWritten: true }));
     await fs.chmod(path.join(f.dir, "one"), 0o644);
   }
-  await f.write("one", "D");
+  await f.write("one", "D"); await f.write("landed", "B"); await f.write("pending", "A");
+  const steps = f.steps(change("landed", "A", "B"), change("pending", "A", "C"), change("one", "A", "B"));
+  await assert.rejects(applySteps(steps, f.scope, f.store, { allowAlreadyWritten: true }), { name: "RestoreConflictError" });
+  assert.equal(await f.read("pending"), "A"); assert.equal(await f.store.readJournal(), null);
   await assert.rejects(applyPreTurnDirtySteps(f.steps(change("one", "A", "B")), f.scope, f.store));
   assert.equal(await f.read("one"), "D"); assert.equal(await f.store.readJournal(), null);
 });

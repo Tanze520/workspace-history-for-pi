@@ -49,6 +49,41 @@ test("同一分支的明确确认：reset 之后仍只接受已证实的中间�
   assert.equal(await h.readStateFile("git-intent.json"), null);
 });
 
+test("只切换到已有 feature：确认 /undo --git 后恢复 main 的修改、新建和删除，清除两类事务记录", async (t) => {
+  const { core, h } = await setup(t);
+  await git(core, "branch", "-m", "main");
+  await write(core, "removed.txt", "on main\n");
+  await git(core, "add", "removed.txt");
+  await git(core, "commit", "-qm", "baseline A");
+  const a = await sha(core), index = await git(core, "ls-files", "-s", "-z");
+  await git(core, "checkout", "-qb", "feature");
+  await fs.unlink(path.join(core, "removed.txt"));
+  await commitChange(core);
+  const b = await sha(core);
+  await git(core, "checkout", "-q", "main");
+
+  await h.runTurn("checkout feature", async () => { await git(core, "checkout", "-q", "feature"); });
+  const [project] = h.state()!.turns[0].projects;
+  assert.equal(project.commitsCreated, 0);
+  assert.deepEqual(project.files.map(f => f.path).sort(), ["added.txt", "main.c", "removed.txt"]);
+  const confirm = t.mock.method(h.ctx.ui, "confirm", async () => true);
+  await h.command("undo", "--git");
+
+  assert.ok(confirm.mock.callCount() > 0, logs(h));
+  assert.equal(await head(core), "main", logs(h));
+  assert.equal(await sha(core), a);
+  assert.equal(await sha(core, "refs/heads/feature"), b);
+  assert.equal(await git(core, "ls-files", "-s", "-z"), index);
+  assert.equal(await git(core, "status", "--porcelain"), "");
+  assert.equal(await read(core, "main.c"), "int app_core;\n");
+  assert.equal(await read(core, "removed.txt"), "on main\n");
+  await assert.rejects(read(core, "added.txt"), { code: "ENOENT" });
+  assert.equal(await h.state()!.store!.readJournal(), null, logs(h));
+  assert.equal(await h.readStateFile("git-intent.json"), null, logs(h));
+  assert.equal(h.editorText, "checkout feature");
+  assert.equal(h.state()!.redo.length, 0, "do not replay feature's files on main");
+});
+
 test("五文件示例：回到 main 的 A，保留 feature/x 的 B；不重放文件、索引或 redo", async (t) => {
   const { root, core, h } = await setup(t);
   await git(core, "branch", "-m", "main");

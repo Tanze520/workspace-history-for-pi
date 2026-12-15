@@ -4,6 +4,7 @@ import type { OperationMode, Settings, Storage } from "./types.ts";
 import { canonicalLang, detectLang, type Lang } from "./i18n.ts";
 import { exists, Mutex, readContent } from "./util.ts";
 import { StoreFiles } from "./store-fs.ts";
+import { parseOptions, type OptionKey } from "./settings-options.ts";
 
 export const STATE_DIR_NAME = "workspace-history-for-pi";
 export const SETTINGS_KEY = "workspaceHistoryForPi";
@@ -13,6 +14,10 @@ export const DEFAULT_SETTINGS: Settings = {
   mode: "readonly",
   gitActions: false,
   treeRestore: false,
+  fileRestore: true,
+  undoDefault: "ask",
+  protectUserChanges: false,
+  projects: [],
   rootFiles: [],
   maxFileBytes: 16 * 1024 * 1024,
   maxTurnBytes: 64 * 1024 * 1024,
@@ -46,19 +51,16 @@ function mergeSettings(raw: unknown): Settings {
   if (typeof o.enabled === "boolean") out.enabled = o.enabled;
   const mode = canonicalMode(o.mode);
   if (mode) out.mode = mode;
-  if (typeof o.gitActions === "boolean") out.gitActions = o.gitActions;
-  if (typeof o.treeRestore === "boolean") out.treeRestore = o.treeRestore;
-  if (Array.isArray(o.rootFiles) && o.rootFiles.every((s) => typeof s === "string")) out.rootFiles = [...new Set(o.rootFiles as string[])];
-  const limits = { maxFileBytes: 128 * 2**20, maxTurnBytes: 512 * 2**20, maxPathsPerTurn: 100000, turnTimeoutMs: 300000, maxGitOutputBytes: 64 * 2**20, maxStoreBytes: 32 * 2**30, maxStateBytes: 32 * 2**30 };
-  for (const key of Object.keys(limits) as Array<keyof typeof limits>) {
+  // Accept grouped policy names too. Existing flat settings win when both are present.
+  const group = (key: string) => {
     const value = o[key];
-    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) out[key] = Math.min(value, limits[key]);
-  }
-  if (o.untrackedFiles === "all" || o.untrackedFiles === "normal" || o.untrackedFiles === "no") out.untrackedFiles = o.untrackedFiles;
-  if (typeof o.gitTimeoutMs === "number" && Number.isSafeInteger(o.gitTimeoutMs) && o.gitTimeoutMs > 0) out.gitTimeoutMs = Math.min(o.gitTimeoutMs, 300000);
-  if (typeof o.retainSessions === "number" && o.retainSessions >= 1) out.retainSessions = Math.floor(o.retainSessions);
-  if (typeof o.maxConcurrency === "number" && o.maxConcurrency >= 1) out.maxConcurrency = Math.min(16, Math.floor(o.maxConcurrency));
-  if (typeof o.log === "boolean") out.log = o.log;
+    return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  };
+  const undo = group("undo"), capture = group("capture"), tree = group("tree");
+  const nested = { undoDefault: undo.defaultAction, fileRestore: undo.allowFileRestore,
+    conversationRestore: undo.allowConversationRestore, treeRestore: tree.restoreFiles,
+    projects: capture.projects, protectUserChanges: capture.protectUserChanges, untrackedFiles: capture.untrackedFiles };
+  Object.assign(out, parseOptions({ ...Object.fromEntries(Object.entries(nested).filter(([, v]) => v !== undefined)), ...o }));
   const language = canonicalLang(o.language);
   if (language) out.language = language;
   return out;
@@ -165,7 +167,15 @@ async function writeConfig(storage: Storage, patch: Record<string, unknown>): Pr
     }
     next.updatedAt = new Date().toISOString();
     const files = new StoreFiles(storage.stateDir, undefined, storage.settings.maxStateBytes);
-    await files.replace(storage.configPath, `${JSON.stringify(next, null, 2)}\n`);
+    const json = `${JSON.stringify(next, null, 2)}\n`;
+    const size = Buffer.byteLength(json);
+    if (size > 1024 * 1024) throw new Error("config.json exceeds 1 MiB");
+    // Keep enough headroom for this save and another atomic replacement (including reset).
+    if (typeof patch.maxStateBytes === "number") {
+      const minimum = await files.stateUsage() + 2 * size + 1024;
+      if (patch.maxStateBytes < minimum) throw new Error(`maxStateBytes ≥ ${minimum}`);
+    }
+    await files.replace(storage.configPath, json);
   });
 }
 
@@ -176,6 +186,15 @@ export async function readModeFlag(configPath: string): Promise<OperationMode | 
 
 export async function setModeFlag(storage: Storage, mode: OperationMode | undefined): Promise<void> {
   await writeConfig(storage, { mode });
+}
+
+/** Advanced flags share the same private, workspace-locked file as the three live switches. */
+export async function readOptions(configPath: string): Promise<Partial<Settings>> {
+  return parseOptions(await readConfig(configPath), true);
+}
+
+export async function setOption(storage: Storage, key: OptionKey, value: Settings[OptionKey]): Promise<void> {
+  await writeConfig(storage, { [key]: value });
 }
 
 /** Apply the mode flag written by /workspace-history settings on top of the settings.json value. */

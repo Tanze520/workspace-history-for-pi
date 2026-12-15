@@ -10,7 +10,8 @@ export type Content = Ref | null;
 
 /** Canonical names. The 0.2.0 names observer/restore/legacy remain accepted everywhere via canonicalMode(). */
 export type OperationMode = "readonly" | "review" | "direct";
-export type UntrackedFiles = "all" | "normal" | "no";
+export type UntrackedFiles = "all" | "normal" | "no" | "agent";
+export type UndoDefault = "ask" | "files" | "conversation" | "both";
 
 export type BeforeSource = "snapshot" | "headBefore" | "index" | "absent";
 
@@ -25,6 +26,8 @@ export interface FileChange {
   modeBefore?: number;
   modeAfter?: number;
   binary: boolean;
+  /** A successful Pi edit/write named this path; not proof of exclusive authorship. */
+  tool?: "edit" | "write";
 }
 
 export interface HeadInfo {
@@ -114,6 +117,12 @@ export interface Settings {
   gitActions: boolean;
   /** Explicit operator assertion: no other extension restores files on tree navigation. */
   treeRestore: boolean;
+  /** Missing on older configurations: inherit the old treeRestore opt-in. */
+  conversationRestore?: boolean;
+  fileRestore: boolean;
+  undoDefault: UndoDefault;
+  protectUserChanges: boolean;
+  projects: string[];
   rootFiles: string[];
   maxFileBytes: number;
   maxTurnBytes: number;
@@ -145,6 +154,8 @@ export type UndoMode = "files+conv" | "conv" | "files" | "files+conv+git";
 export interface RedoItem {
   turnId: string;
   mode: UndoMode;
+  /** A selective files-only undo must replay exactly its original subset. */
+  paths?: string[];
   /** Semantic precondition: last non-wsfp entry at undo time, null for root. */
   originLeaf?: string | null;
 }
@@ -194,6 +205,8 @@ export interface RestoreJournal {
   /** v2 仅向前续做；v3 支持带精确状态检查的失败补偿 */
   version?: 2 | 3;
   phase?: "apply" | "compensating";
+  /** File-only commands: identify the application state to finalize after a crash. */
+  fileTurn?: { id: string; kind: "undo" | "redo" };
   ops: FileOp[];
   /** apply 为已完成前缀；compensating 为仍待补偿的前缀 */
   done: number;

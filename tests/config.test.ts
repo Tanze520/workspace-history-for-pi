@@ -3,8 +3,10 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { makePlainGit, makeRepoWorkspace, tmpDir, write } from "./helpers/fixture.ts";
-import { applyModeFlag, canonicalMode, ensureStateDir, isFeatureEnabled, readModeFlag, resolveStorage, setEnabledFlag, setModeFlag, STATE_DIR_NAME } from "../src/config.ts";
+import { applyModeFlag, canonicalMode, DEFAULT_SETTINGS, ensureStateDir, isFeatureEnabled, readModeFlag, readOptions, resolveStorage, setEnabledFlag, setModeFlag, setOption, STATE_DIR_NAME } from "../src/config.ts";
 import { safeJoin } from "../src/util.ts";
+import { optionRows, parseOption } from "../src/settings-options.ts";
+import { createHarness } from "./helpers/harness.ts";
 
 test("默认存储目录：.pi/agent/state/<name>；有 .agents/ 时用 .agents/state/<name>", async () => {
   const { root } = await makePlainGit();
@@ -120,6 +122,94 @@ test("destructive modes need trusted opt-in and budgets are finite", async () =>
     assert.ok(trusted.maxFileBytes<=128*2**20 && trusted.maxConcurrency<=16 && trusted.turnTimeoutMs>0);
     assert.equal(untrusted.treeRestore,false);assert.equal(untrusted.gitActions,false);assert.deepEqual(untrusted.rootFiles,[]);
   } finally { await fs.rm(dir,{recursive:true,force:true}); }
+});
+
+test("advanced settings cover every non-live key, reject invalid values, preserve unrelated config and allow reset", async (t) => {
+  const { root } = await makePlainGit();
+  let h: Awaited<ReturnType<typeof createHarness>> | undefined;
+  t.after(async () => {
+    await h?.fire("session_shutdown", {});
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const settings = JSON.stringify({ anotherExtension: true, workspaceHistoryForPi: {
+    undo: { defaultAction: "conversation", allowFileRestore: false, allowConversationRestore: true },
+    tree: { restoreFiles: false }, capture: { untrackedFiles: "agent", protectUserChanges: true },
+    maxConcurrency: 5,
+  } });
+  await write(root, ".pi/settings.json", settings);
+  const storage = await resolveStorage(root, ".pi", { trusted: true });
+  assert.partialDeepStrictEqual(storage.settings, {
+    conversationRestore: true, fileRestore: false, treeRestore: false, undoDefault: "conversation",
+    protectUserChanges: true, untrackedFiles: "agent",
+  });
+  const rows = optionRows(storage.settings, {});
+  assert.deepEqual(rows.map((r) => r.key).sort(),
+    [...Object.keys(DEFAULT_SETTINGS).filter((k) => !["mode", "enabled", "language"].includes(k)), "conversationRestore"].sort());
+  for (const row of rows) assert.deepEqual(parseOption(row.key, row.raw).value, storage.settings[row.key as keyof typeof storage.settings]);
+  for (const [key, input] of [["__proto__", "true"], ["maxConcurrency", "17"], ["retainSessions", "0"], ["maxFileBytes", "-1"],
+    ["turnTimeoutMs", "5.5"], ["log", "yes"], ["rootFiles", "123"], ["projects", "[null]"], ["undoDefault", "git"]]) {
+    assert.throws(() => parseOption(key, input), key);
+  }
+  await setEnabledFlag(storage, false);
+  await assert.rejects(setOption(storage, "maxStateBytes", 1), /maxStateBytes/);
+  await setOption(storage, "maxConcurrency", 2);
+  await setOption(storage, "fileRestore", true);
+  const flags = await readOptions(storage.configPath);
+  assert.deepEqual(flags, { maxConcurrency: 2, fileRestore: true });
+  assert.equal(optionRows(storage.settings, flags).find((r) => r.key === "fileRestore")!.fromFlag, true);
+  await setOption(storage, "fileRestore", undefined);
+  assert.equal(await isFeatureEnabled(storage), false);
+  h = await createHarness({ cwd: root, useCompatibilityDefaults: false });
+  assert.equal(h.state()!.settings.fileRestore, false);
+  assert.equal(h.state()!.settings.maxConcurrency, 2);
+  assert.equal(await fs.readFile(path.join(root, ".pi/settings.json"), "utf8"), settings);
+});
+
+test("/workspace-history settings RPC: validate scoped paths, confirm, persist, reload and clear overrides", async () => {
+  const { root } = await makeRepoWorkspace();
+  const opts = { cwd: root, mode: "rpc", hasUI: true, useCompatibilityDefaults: false };
+  let h = await createHarness(opts);
+  try {
+    const open = () => h.command("workspace-history", "settings");
+    const inputs = ['["invalid-project"]', '["app/core"]', '["app/core/main.c"]', '["Readme.txt"]', '0', '4'];
+    h.ctx.ui.input = async () => inputs.shift();
+    h.choices.push("projects"); await open();
+    h.choices.push("rootFiles"); await open();
+    h.choices.push("maxConcurrency"); await open();
+    h.choices.push("fileRestore", "false"); await open();
+    assert.deepEqual(inputs, []);
+    assert.equal(h.state()!.settings.fileRestore, true, "advanced settings are not hot-swapped");
+    assert.deepEqual(await readOptions(h.state()!.storage!.configPath), {
+      projects: ["app/core"], rootFiles: ["Readme.txt"], maxConcurrency: 4, fileRestore: false,
+    });
+    await h.fire("session_shutdown", {});
+    h = await createHarness(opts);
+    assert.equal(h.state()!.settings.fileRestore, false);
+    assert.deepEqual(h.state()!.scope!.projects.map((p) => p.rel), ["app/core"]);
+    assert.deepEqual(h.state()!.scope!.rootFiles, ["Readme.txt"]);
+    h.ctx.ui.select = async (_title, choices) => choices.includes("fileRestore") ? "fileRestore" : choices.at(-1);
+    await open();
+    assert.equal((await readOptions(h.state()!.storage!.configPath)).fileRestore, undefined);
+  } finally {
+    await h.fire("session_shutdown", {});
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a setting revoking file writes blocks stale sessions before /reload", async () => {
+  const { root } = await makePlainGit();
+  const h = await createHarness({ cwd: root });
+  try {
+    await h.runTurn("edit", () => write(root, "a.c", "kept"));
+    const storage = await resolveStorage(root, ".pi", { trusted: true });
+    await setOption(storage, "fileRestore", false);
+    await h.command("undo", "--files-only");
+    assert.equal(await fs.readFile(path.join(root, "a.c"), "utf8"), "kept");
+    assert.match(h.log.at(-1)!.message, /重新加载|reload/);
+  } finally {
+    await h.fire("session_shutdown", {});
+    await fs.rm(root, { recursive: true, force: true });
+  }
 });
 
 test("safeJoin 拒绝越界与 .git 路径", () => {

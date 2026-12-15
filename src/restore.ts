@@ -6,7 +6,7 @@ import { ROOT_FILES_REL, type Conflict, type Content, type FileChange, type File
 import { getLang, t } from "./i18n.ts";
 import { safeJoin, sha256 } from "./util.ts";
 import { GitRunner } from "./git.ts";
-import { checkProject, checkRootFile, checkScope } from "./workspace.ts";
+import { checkProject, checkRootFile, checkScope, manifestProjects } from "./workspace.ts";
 
 const scopeGit = new GitRunner(); // read-only topLevel check; an old Project object is not authority to write a former worktree
 
@@ -51,7 +51,7 @@ function resolveOpAbs(op: Address, scope: Scope): string {
   if (!abs || (p.root !== root && !p.root.startsWith(root + path.sep))) throw conflict(op);
   // An enclosing project/whitelist cannot be used to address a nested Git project.
   const overlapsNested = (dir: string) => dir.length >= p.root.length && (abs === dir || abs.startsWith(dir + path.sep) || dir.startsWith(abs + path.sep));
-  if (scope.projects.some((q) => q.rel !== ROOT_FILES_REL && q.rel !== p.rel && overlapsNested(q.root)) ||
+  if (manifestProjects(scope).some((q) => q.rel !== ROOT_FILES_REL && q.rel !== p.rel && overlapsNested(q.root)) ||
       scope.skipped.some((rel) => overlapsNested(path.resolve(root, rel)))) throw conflict(op);
   return abs;
 }
@@ -247,9 +247,11 @@ async function inspect(ops: Op[], scope: Scope, done: number, policy: "strict" |
     const cur = await current(p.op, scope);
     if (same(cur, p.frontier)) continue;
     if (policy === "checkout" && same(cur, target(p.op))) {
-      // Pin the confirmed historical target as the initial state (not an arbitrary disk observation).
-      // This makes later paths that were already correct recoverable even if another path crashes first.
-      ops[p.first] = { ...p.op, expected: target(p.op) };
+      // The confirmed checkout target is the file transaction's starting state, including for compensation.
+      ops[p.first] = {
+        ...p.op, expected: target(p.op),
+        rescue: p.op.write, rescueType: p.op.type, rescueMode: p.op.mode,
+      };
       continue;
     }
     if (policy === "recovery" && done < ops.length && resolveOpAbs(ops[done], scope) === abs && same(cur, target(ops[done]))) continue;
@@ -270,9 +272,11 @@ export function describeConflicts(conflicts: Conflict[], limit = 10, pending = f
 }
 
 async function preflight(ops: Op[], scope: Scope, store: Store, done: number, policy: Parameters<typeof inspect>[3]): Promise<void> {
+  // Checkout inspection can replace a path's first op. Still verify both original blob references.
+  const original = policy === "checkout" ? ops.slice() : ops;
   const conflicts = await inspect(ops, scope, done, policy);
   if (conflicts.length) throw new RestoreConflictError(conflicts);
-  await verifyBlobs(store, ops);
+  await verifyBlobs(store, original);
 }
 
 /** For compound operations: verify all destinations AND required blobs before the first Git write. */
@@ -401,7 +405,9 @@ async function compensate(store: Store, scope: Scope, j: RestoreJournal, ops: Op
   return summary;
 }
 
-async function execute(store: Store, scope: Scope, j: RestoreJournal, ops: Op[], recovering: boolean): Promise<RestoreSummary> {
+type FileCommit = (journal: RestoreJournal) => Promise<void>;
+
+async function execute(store: Store, scope: Scope, j: RestoreJournal, ops: Op[], recovering: boolean, commit?: FileCommit): Promise<RestoreSummary> {
   const summary = emptySummary();
   const start = j.done;
   try {
@@ -427,12 +433,15 @@ async function execute(store: Store, scope: Scope, j: RestoreJournal, ops: Op[],
     }
     throw error;
   }
+  // A bookkeeping failure leaves a completed, verifiable frontier for /recover. Never
+  // compensate after publishing the new file state to the session.
+  if (j.fileTurn) await commit?.(j);
   await store.clearJournal(j.txId);
   if (await store.readJournal()) throw new Error(t("recover.pending"));
   return summary;
 }
 
-export async function applySteps(steps: PlanStep[], scope: Scope, store: Store, options: { allowAlreadyWritten?: boolean; compensateOnFailure?: boolean } = {}): Promise<RestoreSummary> {
+export async function applySteps(steps: PlanStep[], scope: Scope, store: Store, options: { allowAlreadyWritten?: boolean; compensateOnFailure?: boolean; commitFiles?: FileCommit } = {}): Promise<RestoreSummary> {
   return store.withWorkspaceWrite(async () => {
     if (await store.readJournal()) throw new Error(t("recover.pending"));
     const ops = stepOps(steps);
@@ -441,8 +450,13 @@ export async function applySteps(steps: PlanStep[], scope: Scope, store: Store, 
     const journal: RestoreJournal = options.compensateOnFailure
       ? { version: 3, phase: "apply", txId: randomUUID(), ops, done: 0 }
       : { version: 2, txId: randomUUID(), ops, done: 0 };
+    if (options.commitFiles) {
+      const { turnId, kind } = steps[0];
+      if (steps.some((step) => step.turnId !== turnId || step.kind !== kind)) throw new Error(t("safe.selection"));
+      journal.fileTurn = { id: turnId, kind };
+    }
     await store.beginJournal(journal);
-    return execute(store, scope, journal, ops, false);
+    return execute(store, scope, journal, ops, false, options.commitFiles);
   });
 }
 
@@ -451,7 +465,7 @@ export function applyPreTurnDirtySteps(steps: PlanStep[], scope: Scope, store: S
   return applySteps(steps, scope, store, { allowAlreadyWritten: true });
 }
 
-export async function recoverJournal(store: Store, scope: Scope): Promise<RestoreSummary | null> {
+export async function recoverJournal(store: Store, scope: Scope, commit?: FileCommit): Promise<RestoreSummary | null> {
   return store.withWorkspaceWrite(async () => {
     const j = await store.readJournal();
     if (!j) return null;
@@ -465,7 +479,7 @@ export async function recoverJournal(store: Store, scope: Scope): Promise<Restor
     }
     await preflight(ops, scope, store, j.done, "recovery");
     // A v2 journal without txId is safe only while this workspace lease stays held (no release/re-begin gap).
-    return execute(store, scope, { ...j, ops }, ops, true);
+    return execute(store, scope, { ...j, ops }, ops, true, commit);
   });
 }
 

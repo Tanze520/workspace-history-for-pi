@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
 import { test } from "node:test";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { getLang, setLang, t } from "../src/i18n.ts";
+import { openSettings, type SettingsFileRow, type SettingsModel } from "../src/settings-ui.ts";
+import type { CtxLike } from "../src/ui.ts";
 import { makePlainGit, read, write } from "./helpers/fixture.ts";
 import { Harness, createHarness, type Harness as H, type HarnessOptions } from "./helpers/harness.ts";
 
@@ -29,15 +33,16 @@ async function withHarness<T>(opts: Omit<HarnessOptions, "cwd">, fn: (h: H, root
 
 const USAGE = /用法：\/workspace-history settings\|status\|recover（撤销、重做、看差异直接用 \/undo \/redo \/diff/;
 
-test("print 模式：settings 打印当前设置、只读设置和修改方法（含 config.json 路径）", async () => withHarness({ useCompatibilityDefaults: false }, async (h) => {
+test("print 模式：settings 只读输出当前设置、配置预览和修改方法（含 config.json 路径）", async () => withHarness({ useCompatibilityDefaults: false }, async (h) => {
   await h.command("workspace-history", "settings");
   const text = logs(h);
   assert.match(text, /当前设置/);
   assert.match(text, /记录：开启/);
   assert.match(text, /模式：readonly（只读）/);
   assert.match(text, /语言：简体中文/);
-  assert.match(text, /settings\.json（只读）：.*treeRestore=false.*maxStateBytes=/);
-  assert.match(text, new RegExp(`修改：.*\\/workspace-history settings；print 模式下只能手动编辑 ${h.state()!.storage!.configPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}（enabled / language / mode）`));
+  assert.match(text, /配置预览（下次 \/reload 生效）：.*treeRestore=false.*maxStateBytes=/);
+  assert.match(text, /print 模式只读。修改：.*\/workspace-history settings.*立即生效.*本地 config\.json，下次 \/reload 生效/);
+  assert.ok(text.includes(`手动编辑 ${h.state()!.storage!.configPath} 或工作区的 .pi/settings.json`));
 }));
 
 test("RPC 模式：settings 用选择对话框逐项设置；切 direct 需确认；default 回落", async () => withHarness({ hasUI: true, mode: "rpc", useCompatibilityDefaults: false }, async (h) => {
@@ -125,7 +130,7 @@ test("TUI 页面：改记录、改模式立即生效并写入 config.json；Esc 
   assert.equal(page.closed(), 1);
 }));
 
-test("TUI 页面：选 direct 要再按一次 Enter；移开即撤销待确认；Tab 切到只读页签", async () => withHarness({ hasUI: true, useCompatibilityDefaults: false }, async (h) => {
+test("TUI 页面：选 direct 要再按一次 Enter；移开即撤销待确认；Tab 切到可滚动的本地配置", async () => withHarness({ hasUI: true, useCompatibilityDefaults: false }, async (h) => {
   const page = h.mountCustom();
   await h.command("workspace-history", "settings");
   page.input("\x1b[B"); // 模式
@@ -146,11 +151,21 @@ test("TUI 页面：选 direct 要再按一次 Enter；移开即撤销待确认�
   assert.equal(h.state()!.settings.mode, "direct");
   assert.doesNotMatch(page.text(), /选择模式/, "菜单关闭");
 
-  page.input("\x1b[Z"); // Shift+Tab → 只读页签
-  assert.match(page.text(), /\[settings\.json（只读）\]/);
-  assert.match(page.text(), /treeRestore\s+false/);
-  assert.match(page.text(), /maxStateBytes/);
-  assert.match(page.text(), /改工作区根目录的 \.pi\/settings\.json，然后 \/reload/);
+  page.input("\x1b[Z"); // Shift+Tab → 本地配置
+  assert.match(page.text(), /\[本地配置\]/);
+  assert.match(page.text(), /→ treeRestore\s+false.*gitActions.*untrackedFiles.*log/s);
+  assert.match(page.text(), /treeRestore: \/tree 文件联动/);
+  assert.match(page.text(), /写入本地 config\.json.*下次 \/reload 生效/);
+  page.input("\x1b[B"); page.input("\x1b[B");
+  assert.match(page.text(), /untrackedFiles: .*agent/);
+  page.input("\x1b[B"); page.input("\r"); page.input("\x1b[B"); page.input("\r");
+  await shows(page, /已保存到本地 config\.json/);
+  assert.match(page.text(), /→ \* log\s+true/);
+  assert.equal(h.state()!.settings.log, false, "重新读取的是保存预览，当前会话仍用旧值");
+  page.input("r");
+  await shows(page, /→ log\s+false/);
+  for (let i = 0; i < 4; i++) page.input("\x1b[A");
+  assert.match(page.text(), /→ maxStateBytes/);
   page.input("\t");
   assert.match(page.text(), /\[开关\]/);
   page.input("q");
@@ -172,6 +187,162 @@ test("TUI 页面：语言按 简体 → 繁体 → 英文 循环，页面文案�
   assert.match(page.text(), /English/);
   assert.match(page.text(), /Switches/);
 }));
+
+/** The real pi-tui component and RPC flow, with no storage or session needed. */
+function localSettings(mode: "tui" | "rpc", rows: SettingsFileRow[]) {
+  const h = new Harness({ cwd: process.cwd(), mode, hasUI: true });
+  const ctx: CtxLike = h.ctx;
+  const writes: [string, string | undefined][] = [];
+  const flags = new Map<string, string>();
+  let views = 0;
+  const model: SettingsModel = {
+    async view() {
+      views++;
+      return {
+        configPath: "local/config.json", mode: "readonly", modeFromFlag: false,
+        enabled: true, enabledFromFlag: false, language: getLang(), languageFromFlag: false,
+        file: rows.map((row) => {
+          const value = flags.get(row.key);
+          return value === undefined ? row : { ...row, value, raw: value, fromFlag: true };
+        }),
+      };
+    },
+    async setFile(key, value) {
+      writes.push([key, value]);
+      if (value === "bad") throw new Error("invalid value");
+      if (value === undefined) flags.delete(key); else flags.set(key, value);
+    },
+    async setEnabled() { assert.fail(); }, async setMode() { assert.fail(); }, async setLanguage() { assert.fail(); },
+  };
+  return { h, ctx, model, writes, views: () => views, open: () => openSettings(ctx, model) };
+}
+
+const tree: SettingsFileRow = { key: "treeRestore", value: "false", gloss: "/tree", options: ["false", "true"], risky: true };
+const bytes: SettingsFileRow = { key: "maxFileBytes", value: "1 KiB", raw: "1024", gloss: "bytes" };
+const files: SettingsFileRow = { key: "rootFiles", value: "none", raw: "[]", gloss: "paths", risky: true };
+const DOWN = "\x1b[B", UP = "\x1b[A", ENTER = "\r", ESC = "\x1b", CLEAR = "\x15";
+
+test("本地配置 TUI：布尔值、枚举、取消及敏感项写入和重置都在原弹层内确认", async () => {
+  const { h, ctx, open, writes, views } = localSettings("tui", [tree, { key: "untrackedFiles", value: "no", gloss: "files", options: ["no", "agent", "normal", "all"] }]);
+  const page = h.mountCustom();
+  await open();
+  const overlay = page.component();
+  let dialogs = 0;
+  ctx.ui.confirm = async () => { dialogs++; return true; };
+  ctx.ui.select = ctx.ui.input = async () => { dialogs++; return undefined; };
+  page.input("\t"); page.input(ENTER);
+  assert.match(page.text(), /→ false/);
+  page.input(DOWN); page.input(ESC);
+  assert.match(page.text(), /→ treeRestore/);
+  page.input(ENTER); page.input(DOWN); page.input(ENTER);
+  assert.match(page.text(), /警告.*treeRestore → true.*再按 Enter 确认/s);
+  assert.match(page.text(22), /警告.*true.*Esc/s);
+  page.input(ESC);
+  assert.deepEqual(writes, []);
+  page.input(ENTER); page.input(DOWN); page.input(ENTER); page.input(ENTER);
+  await shows(page, /→ \* treeRestore\s+true/);
+  assert.equal(views(), 2);
+  page.input("r");
+  assert.match(page.text(), /treeRestore → 恢复工作区值/);
+  page.input(ESC);
+  assert.equal(writes.length, 1);
+  page.input("r"); page.input(ENTER);
+  await shows(page, /→ treeRestore\s+false/);
+  page.input(DOWN); page.input(ENTER); page.input(DOWN); page.input(ENTER);
+  await shows(page, /→ \* untrackedFiles\s+agent/);
+  assert.deepEqual(writes, [["treeRestore", "true"], ["treeRestore", undefined], ["untrackedFiles", "agent"]]);
+  assert.equal(dialogs, 0);
+  assert.equal(page.component(), overlay);
+  assert.equal(page.closed(), 0);
+});
+
+test("本地配置 TUI：窄屏长列表、数字原值、失败保留草稿、JSON 输入与取消", async () => {
+  const filler = Array.from({ length: 45 }, (_, i) => ({ key: `row${i}`, value: "中文".repeat(100), gloss: "說明" }));
+  const { h, open, writes, views } = localSettings("tui", [...filler, bytes, files]);
+  setLang("zh-Hant");
+  const page = h.mountCustom();
+  await open();
+  page.input("\t");
+  const narrow = page.text(32).split("\n");
+  assert.ok(narrow.length <= 24 && narrow.every((line) => visibleWidth(line) <= 32));
+  assert.match(narrow.join("\n"), /本機設定.*\/reload/s);
+  page.input("\x1b[6~"); // PageDown
+  assert.doesNotMatch(page.text(32), /→ row0\s/);
+  page.input("\x1b[5~"); // PageUp
+  page.input(UP); page.input(UP); page.input(ENTER);
+  assert.match(page.text(32), /1024/);
+  page.input(CLEAR); page.input("bad"); page.input(ENTER);
+  await shows(page, /invalid value/);
+  assert.match(page.text(32), /bad/);
+  page.input(CLEAR); page.input("2048"); page.input(ENTER);
+  await shows(page, /→ \* maxFileBytes\s+2048/);
+  assert.equal(views(), 2, "失败不覆盖预览，成功后重读");
+  page.input(DOWN); page.input(ENTER);
+  assert.match(page.text(), /\[\]/);
+  page.input("q"); page.input(ESC);
+  assert.equal(page.closed(), 0);
+  assert.equal(writes.length, 2);
+  page.input(ENTER); page.input(CLEAR);
+  page.input('\x1b[200~["目錄 a"]\x1b[201~');
+  page.input("\x1b[D"); page.input("\x1b[D"); page.input("q"); page.input(ENTER);
+  assert.match(page.text(), /警告.*rootFiles → \["目錄 aq"\].*再按 Enter 確認/s);
+  page.input(ENTER);
+  await shows(page, /已儲存到本機 config\.json/);
+  assert.deepEqual(writes, [["maxFileBytes", "bad"], ["maxFileBytes", "2048"], ["rootFiles", '["目錄 aq"]']]);
+});
+
+test("本地配置 RPC：选择和确认可取消；敏感项确认后重读，显式重置才清除标记", async () => {
+  const { h, ctx, open, writes, views } = localSettings("rpc", [tree]);
+  setLang("en");
+  const prompts: string[] = [];
+  ctx.ui.confirm = async (title, message) => { prompts.push(`${title}: ${message}`); return h.confirms.shift() ?? false; };
+  h.choices.push(tree.key);
+  await open();
+  h.choices.push(tree.key, "unknown");
+  await open();
+  h.choices.push(tree.key, "true"); h.confirms.push(false);
+  await open();
+  assert.deepEqual(writes, []);
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /Warning.*treeRestore → true.*config\.json.*\/reload/s);
+  h.choices.push(tree.key, "true"); h.confirms.push(true);
+  await open();
+  assert.equal(views(), 5);
+  assert.match(logs(h), /treeRestore = true.*Saved to local config\.json.*\/reload/);
+  h.choices.push(tree.key, t("settings.file.reset")); h.confirms.push(false);
+  await open();
+  assert.equal(writes.length, 1);
+  h.choices.push(tree.key, t("settings.file.reset")); h.confirms.push(true);
+  await open();
+  assert.deepEqual(writes, [[tree.key, "true"], [tree.key, undefined]]);
+  assert.match(logs(h), /treeRestore = false/);
+});
+
+test("本地配置 RPC：数字和 JSON 从输入框提交，支持取消、失败重试和无输入接口的客户端", async () => {
+  const { h, ctx, open, writes } = localSettings("rpc", [bytes, files]);
+  const placeholders: (string | undefined)[] = [];
+  const input = [undefined, "bad", "4096", undefined, '["a b"]'];
+  ctx.ui.input = async (_title, placeholder) => { placeholders.push(placeholder); return input.shift(); };
+  h.choices.push(bytes.key);
+  await open();
+  assert.deepEqual(writes, []);
+  h.choices.push(bytes.key);
+  await open();
+  assert.match(logs(h), /invalid value.*maxFileBytes = 4096/s);
+  h.choices.push(bytes.key, t("settings.file.edit"));
+  await open();
+  assert.equal(writes.length, 2, "取消输入不能清除已有标记");
+  h.choices.push(bytes.key, t("settings.file.reset"));
+  await open();
+  h.choices.push(files.key); h.confirms.push(true);
+  await open();
+  assert.deepEqual(placeholders, ["1024", "1024", "1024", "4096", "[]"]);
+  ctx.ui.input = undefined;
+  h.choices.push(bytes.key);
+  await open();
+  assert.match(logs(h), /客户端不支持输入/);
+  assert.deepEqual(writes, [[bytes.key, "bad"], [bytes.key, "4096"], [bytes.key, undefined], [files.key, '["a b"]']]);
+});
 
 test("设置页关闭记录：停止记录、/undo 禁用、/diff 仍可看；重新开启后恢复", async () => withHarness({ hasUI: true }, async (h, root) => {
   await h.runTurn("edit", () => write(root, "a.c", "changed\n"));

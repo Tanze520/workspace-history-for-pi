@@ -58,6 +58,8 @@ export function journalRefs(j: RestoreJournal): Ref[] {
   if (!j || !Array.isArray(j.ops) || !Number.isSafeInteger(j.done) || j.done < 0 || j.done > j.ops.length ||
     (j.txId !== undefined && (typeof j.txId !== "string" || !j.txId || j.txId.length > 256))) throw new Error("Invalid restore journal");
   const out: Ref[] = [];
+  if (j.fileTurn !== undefined && (!j.fileTurn || typeof j.fileTurn.id !== "string" || !j.fileTurn.id ||
+    (j.fileTurn.kind !== "undo" && j.fileTurn.kind !== "redo"))) throw new Error("Invalid file history effect");
   for (const op of j.ops) {
     if (!op || typeof op.project !== "string" || typeof op.path !== "string" || !["file", "symlink"].includes(op.type)) throw new Error("Invalid restore journal operation");
     const m = (n?: number) => n === undefined || (Number.isSafeInteger(n) && n >= 0 && n <= 0o7777);

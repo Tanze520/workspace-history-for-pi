@@ -24,7 +24,13 @@ export function projectKey(rel: string): string {
   return `${safe}-${sha256(rel).slice(0, 8)}`;
 }
 
-const manifests = new WeakMap<Scope, string>();
+// Selection narrows authority, not the boundaries of other worktrees.
+const manifests = new WeakMap<Scope, { digest: string; projects: Project[]; inside?: Project }>();
+
+export function manifestProjects(scope: Scope): readonly Project[] {
+  return manifests.get(scope)?.projects ?? scope.projects;
+}
+
 async function projectList(root: string): Promise<Buffer> {
   const abs = await checkedPath(root, ".repo/project.list");
   return readRegular(abs, await fs.lstat(abs), (n) => {
@@ -36,7 +42,7 @@ async function projectList(root: string): Promise<Buffer> {
 export async function checkScope(scope: Scope): Promise<void> {
   if (scope.kind === "none" || await fs.realpath(scope.workspaceRoot) !== scope.workspaceRoot) throw new Error(`Workspace unavailable: ${scope.workspaceRoot}`);
   const expected = manifests.get(scope);
-  if (expected && sha256(await projectList(scope.workspaceRoot)) !== expected) throw new Error(".repo/project.list changed; reload the workspace scope");
+  if (expected && sha256(await projectList(scope.workspaceRoot)) !== expected.digest) throw new Error(".repo/project.list changed; reload the workspace scope");
 }
 
 export async function checkProject(scope: Scope, project: Project, git: GitRunner): Promise<void> {
@@ -59,7 +65,7 @@ export async function checkRootFile(scope: Scope, name: string): Promise<string>
     throw new Error(`Unsafe rootFiles path: ${JSON.stringify(name)}`);
   }
   const abs = await checkedPath(scope.workspaceRoot, name);
-  for (const p of scope.projects) {
+  for (const p of manifestProjects(scope)) {
     if (p.rel !== ROOT_FILES_REL && (isWithin(p.root, abs) || isWithin(abs, p.root))) throw new Error(`rootFiles overlaps manifest project ${p.rel}: ${name}`);
   }
   // A missing/skipped listed worktree must not turn into extra-file coverage either.
@@ -91,37 +97,68 @@ export async function configureRootFiles(scope: Scope, cwd: string, names: strin
   scope.rootFiles = unique;
 }
 
+/** Intersect with the current selection, including the cwd restriction. Never re-expand it. */
+export async function configureProjects(scope: Scope, names: string[]): Promise<void> {
+  if (!names.length) return;
+  if (scope.kind !== "repo" || !manifests.has(scope)) throw new Error("projects requires a resolved repo workspace");
+  await checkScope(scope);
+  const requested = new Set(names);
+  // A workspace-wide allowlist can contain siblings when launched inside a selected
+  // project. Validate those names, but never expand the cwd-restricted selection.
+  const manifest = manifests.get(scope)!;
+  const available = new Set((manifest.inside ? manifest.projects : scope.projects).map((p) => p.rel));
+  if (manifest.inside && !requested.has(manifest.inside.rel)) throw new Error(`Out-of-scope repo project: ${manifest.inside.rel}`);
+  for (const name of requested) {
+    if (!available.has(name)) throw new Error(`Unknown or out-of-scope repo project: ${JSON.stringify(name)}`);
+  }
+  scope.projects = scope.projects.filter((p) => requested.has(p.rel));
+}
+
 export async function resolveScope(cwd: string, git: GitRunner): Promise<Scope> {
   const cwdReal = await fs.realpath(cwd);
   const repoRoot = await findRepoRoot(cwdReal);
   if (repoRoot) {
     const scope: Scope = { kind: "repo", workspaceRoot: repoRoot, projects: [], skipped: [] };
-    let lines: string[];
+    let lines: string[], digest: string;
     try {
       const bytes = await projectList(repoRoot);
-      manifests.set(scope, sha256(bytes));
+      digest = sha256(bytes);
       lines = exactText(bytes).split("\n").map((s) => s.trim()).filter((s) => s && !s.startsWith("#"));
     } catch (error) {
       return { ...scope, kind: "none", reason: `.repo/project.list: ${(error as Error).message}` };
     }
     const seen = new Set<string>();
-    const problems: string[] = [];
+    const candidates: { rel: string; project?: Project; error?: string }[] = [];
     for (const rel of lines) {
       if (rel.includes("\x00") || rel.includes("\\") || path.isAbsolute(rel) || /^[A-Za-z]:/.test(rel) || rel.split("/").includes("..") || metadata(rel)) {
-        scope.skipped.push(rel);
-        problems.push(`Unsafe manifest entry: ${JSON.stringify(rel)}`);
+        candidates.push({ rel, error: `Unsafe manifest entry: ${JSON.stringify(rel)}` });
         continue;
       }
       const root = path.resolve(repoRoot, rel);
       if (seen.has(root)) continue;
       seen.add(root);
       const normalized = toPosix(path.relative(repoRoot, root)) || ".";
-      const project = { root, rel: normalized, key: projectKey(normalized) };
-      try { await checkProject(scope, project, git); }
-      catch (e) { scope.skipped.push(rel); problems.push(`${rel}: ${(e as Error).message}`); continue; }
-      scope.projects.push(project);
+      candidates.push({ rel, project: { root, rel: normalized, key: projectKey(normalized) } });
     }
-    const inside = scope.projects.filter((p) => isWithin(p.root, cwdReal)).sort((a, b) => b.root.length - a.root.length)[0];
+    // Bound filesystem work as well as Git processes; publish results in manifest order.
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(8, candidates.length) }, async () => {
+      while (next < candidates.length) {
+        const item = candidates[next++];
+        if (!item.project) continue;
+        try { await checkProject(scope, item.project, git); }
+        catch (e) { item.error = `${item.rel}: ${(e as Error).message}`; }
+      }
+    }));
+    const problems: string[] = [];
+    let inside: Project | undefined;
+    for (const { rel, project, error } of candidates) {
+      if (error) { scope.skipped.push(rel); problems.push(error); continue; }
+      if (!project) continue;
+      scope.projects.push(project);
+      if (isWithin(project.root, cwdReal) && (!inside || project.root.length > inside.root.length)) inside = project;
+    }
+    manifests.set(scope, { digest, projects: [...scope.projects], inside: cwdReal === repoRoot ? undefined : inside });
     if (inside && cwdReal !== repoRoot) scope.projects = [inside];
     if (problems.length) scope.reason = problems.slice(0, 8).join("; ");
     if (!scope.projects.length) { scope.kind = "none"; scope.reason = `${t("scope.noProjects")}${scope.reason ? `: ${scope.reason}` : ""}`; }
