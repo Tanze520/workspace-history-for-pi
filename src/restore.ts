@@ -540,7 +540,12 @@ async function execute(store: Store, scope: Scope, j: RestoreJournal, ops: Op[],
   return summary;
 }
 
-export async function applySteps(steps: PlanStep[], scope: Scope, store: Store, options: { allowAlreadyWritten?: boolean; compensateOnFailure?: boolean; commitFiles?: FileCommit } = {}): Promise<RestoreSummary> {
+export async function applySteps(steps: PlanStep[], scope: Scope, store: Store, options: {
+  allowAlreadyWritten?: boolean;
+  compensateOnFailure?: boolean;
+  commitFiles?: FileCommit;
+  beforeJournal?: () => void;
+} = {}): Promise<RestoreSummary> {
   return store.withWorkspaceWrite(async () => {
     if (await store.readJournal()) throw new Error(t("recover.pending"));
     const ops = stepOps(steps);
@@ -554,6 +559,7 @@ export async function applySteps(steps: PlanStep[], scope: Scope, store: Store, 
       if (steps.some((step) => step.turnId !== turnId || step.kind !== kind)) throw new Error(t("safe.selection"));
       journal.fileTurn = { id: turnId, kind };
     }
+    options.beforeJournal?.();
     await store.beginJournal(journal);
     return execute(store, scope, journal, ops, false, options.commitFiles);
   });

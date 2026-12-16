@@ -93,6 +93,8 @@ export interface TurnRecord {
   startedAt: string;
   settledAt: string;
   projects: ProjectTurn[];
+  /** Missing on older records or when the host did not report a settlement. */
+  aborted?: boolean;
   /** A partial record can restore only the known subset; it is never safe to skip over. */
   coverage?: "complete" | "partial";
   /** Conversation undo requires a verified user trigger and turn boundary; custom triggers are file-only. */

@@ -184,7 +184,9 @@ Suppose T1 changed the port in a tracked `server.conf` from `8080` to `9090`, th
 | `/undo --git` | Files + conversation + separately confirmed [Git rollback](#git-rollback) | Cannot be the default |
 
 - Conversation undo requires effective `conversationRestore` permission, a conversation positioned at the end of the target turn and no known competing restore extension. Turns triggered by extension API custom messages cannot undo the conversation.
-- If T1 changed files and T2 was pure Q&A, `/undo --conv-only` goes back before T2. `/undo --files-only` skips the verified empty T2 and undoes T1. A failed capture is not an empty turn.
+- Suppose T1 changed files and T2 was a question or was interrupted with Esc. If Pi recorded T2 and capture verified no file changes, `/undo --conv-only` backs out of T2 only. With conversation undo enabled, the default TUI `ask` menu offers only conversation undo and cancel. If a tool wrote files before interruption, the extension still settles T2 and uses the recorded changes.
+- **Undoing files from an earlier turn needs separate approval.** If the conversation is at T2 but the file target is T1 (including after a files-only undo of T2), check both turn numbers. Cancel is first. Viewing the diff writes nothing. Only “Confirm undo of files from turn 1” followed by successful safety checks can restore those files. The conversation stays at T2.
+- Neither `undoDefault: "files"`, `--files-only`, file filters nor a `review` digest replaces this approval. Non-interactive clients cannot write across turns. Use `/diff --undo` or `/undo --files-only --dry-run` to inspect the target. Cross-turn digests are bound to the current conversation tip; preview again after changing turns.
 - A partially undone or incompletely captured turn cannot undo files and conversation together. `direct` rejects `--apply`.
 
 **Inspect and approve (review).** Enter the two commands separately. Read the plan, then replace `<digest>` (including the brackets) with all 64 hexadecimal characters from this preview:
@@ -471,7 +473,7 @@ Regardless of this switch, conflicts in content, file type or permissions **afte
 
 ### Capture failures and coverage gaps
 
-- **No changes:** files-only undo can skip a turn verified to have no file changes.
+- **No changes:** a verified empty turn may be skipped to find an earlier file target, but [writing across turns requires separate approval](#undo). Interruption and capture completeness are recorded independently. Unverified intervening turns block the write.
 - **Partial record:** some changes were not covered. In `review`, inspect and approve the recorded files. In `direct`, explicitly select a path, project or tool-matched subset, or confirm interactively. Tree sync and Git rollback cannot cross that turn.
 - **Failed capture or missing history:** when a complete snapshot cannot be trusted, the extension records a failure or gap marker where possible to block file undo across that boundary. Restarting does not remove a saved gap.
 

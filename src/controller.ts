@@ -1,5 +1,5 @@
 import path from "node:path";
-import { COVERAGE, conversationRecord, fileName, isObservation, markFiles, matchedSubset, parseFlags, pathsOf, redoTurn, restoreApplicationState, saveHistory, subset, undoTarget, type Observation, type Undone } from "./history.ts";
+import { COVERAGE, conversationRecord, earlierUndoSource, fileName, isObservation, markFiles, matchedSubset, parseFlags, pathsOf, redoTurn, restoreApplicationState, saveHistory, subset, undoTarget, type Observation, type Undone } from "./history.ts";
 import { optionRows, parseOption } from "./settings-options.ts";
 import type { AgentSettledEvent, BeforeAgentStartEvent, ExtensionAPI, ExtensionCommandContext, ExtensionContext, SessionBeforeTreeEvent, SessionShutdownEvent, SessionStartEvent, SessionTreeEvent, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import { Capture } from "./capture.ts";
@@ -62,6 +62,7 @@ function anchorOf(turn: TurnRecord): Record<string, unknown> {
     beforeLeafId: turn.beforeLeafId,
     finalLeafId: turn.finalLeafId,
     prompt: turn.prompt,
+    aborted: turn.aborted,
     canUndoConversation: turn.canUndoConversation !== false,
     anchorVersion: turn.anchorVersion,
     coverage: turn.coverage,
@@ -98,6 +99,19 @@ function treeTarget(ctx: ExtensionContext, id: string): { leaf: string | null } 
   return { leaf: e.type === "custom_message" || (e.type === "message" && e.message.role === "user") ? e.parentId : e.id };
 }
 
+function turnPrompt(turn: TurnRecord, limit = 50): string {
+  return (turn.aborted ? t("undo.aborted") + " " : "") + truncateText(turn.prompt, limit);
+}
+
+function earlierNotice(source: TurnRecord | Observation, target: TurnRecord): string {
+  return t("undo.earlier", { current: source.seq, status: source.aborted ? " " + t("undo.aborted") : "", target: target.seq });
+}
+
+// A review of the same file operations from a different conversation tip is stale.
+function undoDigest(plan: string, source: TurnRecord | Observation | undefined): string {
+  return source ? sha256(JSON.stringify(["wsfp:undo-from", source.id, source.finalLeafId, plan])) : plan;
+}
+
 function describeTurn(turn: TurnRecord): string {
   const lines: string[] = [];
   for (const pt of turn.projects) {
@@ -116,7 +130,7 @@ function describeTurn(turn: TurnRecord): string {
     if (pt.stashChanged) lines.push(`  ${t("turn.stash")}`);
     if (pt.inProgressAfter.length) lines.push(`  ${t("turn.inProgress", { list: pt.inProgressAfter.join(", ") })}`);
   }
-  return lines.join("\n");
+  return lines.join(" · ");
 }
 
 function headLabel(h: { ref: string; sha: string | null }): string {
@@ -329,7 +343,7 @@ export class Runtime {
     }
   }
 
-  private finishTurn(ctx: ExtensionContext, finalLeafId: string): Promise<void> {
+  private finishTurn(ctx: ExtensionContext, finalLeafId: string, aborted?: boolean): Promise<void> {
     const st = this.state(ctx);
     if (!st.capture || !st.store || !st.capture.active) return Promise.resolve();
     this.bindTrigger(st, ctx);
@@ -339,7 +353,7 @@ export class Runtime {
     const prompt = st.capture.currentPrompt, seq = ++st.seq;
     const observation = (status: Observation["status"]) => {
       if (!finalLeafId || generation !== st.generation || !st.enabled) return;
-      const o: Observation = { seq, status, id: `o-${seq}-${finalLeafId}`, finalLeafId, prompt,
+      const o: Observation = { seq, status, id: `o-${seq}-${finalLeafId}`, finalLeafId, prompt, aborted,
         userEntryId: trigger?.bound?.id ?? "", conversation: !!trigger?.bound && !trigger.custom && !trigger.ambiguous };
       st.observations.push(o);
       if (semanticLeaf(ctx) === finalLeafId) this.pi.appendEntry("wsfp:coverage", o);
@@ -363,6 +377,7 @@ export class Runtime {
           return;
         }
         if (turn.coverage === "partial") this.warn(ctx, t("safe.coverage", { seq }));
+        turn.aborted = aborted;
         turn.userEntryId = trigger.bound.id;
         turn.beforeLeafId = trigger.bound.parent ?? ""; // old on-disk field; navigation uses userEntryId, never this sentinel
         turn.canUndoConversation = !trigger.custom && treeTarget(ctx, finalLeafId)?.leaf === finalLeafId;
@@ -460,10 +475,10 @@ export class Runtime {
     }
   };
 
-  onAgentSettled = (_event: AgentSettledEvent, ctx: ExtensionContext): Promise<void> | undefined => {
+  onAgentSettled = (event: AgentSettledEvent, ctx: ExtensionContext): Promise<void> | undefined => {
     const st = this.state(ctx);
     if (!st.ready || !st.capture?.active || !st.enabled) return undefined;
-    return this.finishTurn(ctx, semanticLeaf(ctx) ?? "");
+    return this.finishTurn(ctx, semanticLeaf(ctx) ?? "", event.aborted);
   };
 
   private singleTreeWriter(st: SessionState, tree = false): boolean {
@@ -733,17 +748,18 @@ export class Runtime {
       const flags = parseFlags(args);
       if (!flags.valid || !flags.dryRun) throw new Error(t("safe.flags"));
       if (!ctx.isProjectTrusted()) throw new Error(t("safe.untrusted"));
-      const ids = branchIds(ctx.sessionManager.getBranch());
-      const turn = undoTarget(st, ids, true, flags);
+      const branch = ctx.sessionManager.getBranch();
+      const turn = undoTarget(st, branchIds(branch), true, flags);
       if (!turn) {
         notify(ctx, t("undo.nothing"));
         return;
       }
+      const source = earlierUndoSource(st, turn, branch, semanticLeaf(ctx));
       const steps = stepsForTurn(turn, "undo", st.scope);
       const preview = await previewSteps(steps, st.scope, st.store);
       notify(ctx, t("undo.preview", {
-        digest: preview.digest,
-        lines: [...preview.lines, this.risks(steps, st.settings.protectUserChanges).note].filter(Boolean).join("\n"),
+        digest: undoDigest(preview.digest, source),
+        lines: [source && earlierNotice(source, turn), ...preview.lines, this.risks(steps, st.settings.protectUserChanges).note].filter(Boolean).join("\n"),
         untracked: turn.projects.find((project) => project.files.length)?.untrackedFiles ?? "unknown",
       }));
     } catch (error) {
@@ -751,9 +767,26 @@ export class Runtime {
     }
   };
 
+  private async approveEarlierUndo(st: SessionState, ctx: ExtensionCommandContext, source: TurnRecord | Observation,
+    target: TurnRecord): Promise<boolean> {
+    const notice = earlierNotice(source, target);
+    if (!hasUI(ctx) || ctx.mode === "print") {
+      this.warn(ctx, notice + "\n" + t("undo.needChoice"));
+      return false;
+    }
+    const view = t("undo.viewEarlier", { seq: target.seq });
+    const approve = t("undo.approveEarlier", { seq: target.seq });
+    const title = [notice, turnPrompt(target), describeTurn(target)].filter(Boolean).join(" · ");
+    const choice = await selectChoice(ctx, title, [undoLabels().cancel, view, approve]);
+    if (choice === view) await this.showTurnDiff(ctx, st, target);
+    return choice === approve;
+  }
+
   private cmdUndo = (args: string, ctx: ExtensionCommandContext): Promise<void> =>
     parseFlags(args).dryRun ? this.previewUndo(args, ctx) : this.mutate(ctx, async (st) => {
-    const ids = branchIds(ctx.sessionManager.getBranch());
+    const branch = ctx.sessionManager.getBranch();
+    const ids = branchIds(branch);
+    const { generation, navEpoch } = st;
     const flags = parseFlags(args);
     if (!flags.valid || (flags.apply && st.settings.mode !== "review")) throw new Error(t("safe.flags"));
     if (st.settings.mode === "review" && (!flags.filesOnly || !flags.apply)) throw new Error(t("safe.applyRequired"));
@@ -770,12 +803,13 @@ export class Runtime {
       ? conversation : undoTarget(st, ids, requested === "files", flags);
     if (!candidate) { notify(ctx, t("undo.nothing")); return; }
     let turn: TurnRecord = candidate;
+    const source = requested?.includes("conv") ? undefined : earlierUndoSource(st, turn, branch, leaf);
     const canConv = owner && turn.canUndoConversation === true && leaf === turn.finalLeafId;
     const hasGit = canConv && s.gitActions && turn.projects.some(projectTurnHasGitChanges);
     const partial = st.undone.has(turn.id) || turn.coverage === "partial";
     let selected = !!(flags.safeOnly || flags.path || flags.project);
     let mode: UndoMode;
-    if (!requested) {
+    if (!requested && !source) {
       const L = undoLabels(), safe = t("undo.matched"), view = t("undo.showDiff");
       const files = turn.projects.flatMap((p) => p.files);
       const matched = files.filter((f) => changeOrigin(f) === "tool-matched").length;
@@ -789,14 +823,16 @@ export class Runtime {
         ...(hasGit && canRestore && !partial ? [L.filesConvGit] : [])];
       if (!options.length && !files.length) { this.warn(ctx, t("safe.owner")); return; }
       if (files.length) options.push(view);
-      const desc = [describeTurn(turn), t("undo.origins", { matched, mixed, unknown }),
-        turn.coverage === "partial" && t("safe.coverage", { seq: turn.seq })].filter(Boolean).join("\n");
-      const choice = await selectChoice(ctx, t("undo.title", { seq: turn.seq, prompt: truncateText(turn.prompt, 50), desc }), [...options, L.cancel]);
+      const desc = observation
+        ? observation.status === "empty" ? t("undo.empty") : t("safe.gap", { seq: observation.seq })
+        : [describeTurn(turn), t("undo.origins", { matched, mixed, unknown }),
+          turn.coverage === "partial" && t("safe.coverage", { seq: turn.seq })].filter(Boolean).join(" · ");
+      const choice = await selectChoice(ctx, t("undo.title", { seq: turn.seq, prompt: turnPrompt(turn), desc }), [...options, L.cancel]);
       if (!choice || !options.includes(choice)) return;
       if (choice === view) return this.showTurnDiff(ctx, st, turn);
       if (choice === safe) { turn = matchedSubset(turn); selected = true; mode = "files"; }
       else mode = choice === L.conv ? "conv" : choice === L.files ? "files" : choice === L.filesConvGit ? "files+conv+git" : "files+conv";
-    } else mode = requested;
+    } else mode = requested ?? "files";
     if (mode.includes("files") && !s.fileRestore) throw new Error(t("safe.filesOff"));
     if (partial && mode.includes("files+conv")) throw new Error(t("safe.selection"));
     if (mode.includes("conv") && !canConv) { this.warn(ctx, t("safe.owner")); return; }
@@ -805,17 +841,24 @@ export class Runtime {
     const preserveSourceTip = mode === "files+conv+git" && turn.projects.length === 1 && onlyProject.project !== ROOT_FILES_REL &&
       onlyProject.headBefore.ref !== onlyProject.headAfter.ref && onlyProject.commitsCreated > 0;
     const steps = mode.includes("files") ? stepsForTurn(turn, "undo", st.scope!) : [];
-    if (!await this.approvePaths(st, ctx, steps, { selected, allowMixed: flags.allowMixed })) return;
     const protectedSteps = mode === "files+conv+git" ? preTurnDirtySteps(turn, st.scope!) : [];
     if (st.settings.mode === "review") {
       const preview = await previewSteps(steps, st.scope!, st.store!);
-      if (preview.digest !== flags.apply) throw new Error(t("safe.planChanged"));
+      if (undoDigest(preview.digest, source) !== flags.apply) throw new Error(t("safe.planChanged"));
     }
+    if (source && !await this.approveEarlierUndo(st, ctx, source, turn)) return;
+    if (!await this.approvePaths(st, ctx, steps, { selected, allowMixed: flags.allowMixed })) return;
     if (mode.includes("files")) await preflightSteps([...steps, ...protectedSteps], st.scope!, st.store!);
+    const checkTip = () => {
+      if (st.closing || st.generation !== generation || st.navEpoch !== navEpoch || st.capture?.active || semanticLeaf(ctx) !== leaf) {
+        throw new Error(t("undo.unverified"));
+      }
+    };
     let moved = false, completed = false;
     const move = async () => {
       // A confirmation dialog may have been open while permissions or scope changed.
       await this.recheckPolicy(st, ctx);
+      checkTip();
       if (!mode.includes("conv")) return true;
       if (semanticLeaf(ctx) !== turn.finalLeafId) return false;
       // Selecting the verified user entry moves to its actual parent (including null).
@@ -844,6 +887,7 @@ export class Runtime {
         const summary = await applySteps(steps, st.scope!, st.store!, {
           allowAlreadyWritten: mode === "files+conv+git", compensateOnFailure: st.settings.mode === "review" && mode === "files",
           commitFiles: mode === "files" ? commit : undefined,
+          beforeJournal: mode === "files" ? checkTip : undefined,
         });
         notify(ctx, t("undo.filesRestored", { summary: describeSummary(summary) }));
       }
@@ -987,7 +1031,7 @@ export class Runtime {
   private async showTurnDiff(ctx: ExtensionCommandContext, st: SessionState, turn: TurnRecord): Promise<void> {
     if (!st.store || !st.git) return;
     const diff = await summarizeTurn(st.store, st.git, turn);
-    const header = [t("diff.title", { seq: turn.seq, prompt: truncateText(turn.prompt, 60) }),
+    const header = [t("diff.title", { seq: turn.seq, prompt: turnPrompt(turn, 60) }),
       turn.coverage === "partial" && t("safe.coverage", { seq: turn.seq })].filter(Boolean).join("\n");
     notify(ctx, [header, ...diff.files.map((e, i) => fileLabel(e, i))].join("\n"));
     if (!hasUI(ctx)) return;

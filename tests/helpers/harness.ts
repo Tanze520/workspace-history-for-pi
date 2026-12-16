@@ -1,13 +1,9 @@
 import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { Runtime, type PiCtx, type PiLike } from "../../src/controller.ts";
+import { Runtime, type PiCtx, type PiLike, type SessionState } from "../../src/controller.ts";
 import { DEFAULT_SETTINGS, readLanguageFlag } from "../../src/config.ts";
 import { setLang } from "../../src/i18n.ts";
-import type { RedoItem, Scope, TurnRecord } from "../../src/types.ts";
-import type { Store } from "../../src/store.ts";
-import type { GitRunner } from "../../src/git.ts";
-import type { Capture } from "../../src/capture.ts";
 
 export interface HarnessEntry {
   id: string;
@@ -215,10 +211,9 @@ export class Harness {
     };
   }
 
-  state() {
-    return (this.runtime as unknown as { states: Map<string, unknown> }).states.get(this.opts.sessionId ?? "test-session") as
-      | { turns: TurnRecord[]; redo: RedoItem[]; enabled: boolean; ready: boolean; reason?: string; settings: typeof DEFAULT_SETTINGS; storage?: { stateDir: string; configPath: string }; store?: Store; scope?: Scope; git?: GitRunner | null; capture?: Capture | null }
-      | undefined;
+  state(): SessionState | undefined {
+    const { states } = this.runtime as unknown as { states: Map<string, SessionState> };
+    return states.get(this.opts.sessionId ?? "test-session");
   }
 
   async readStateFile(rel: string): Promise<string | null> {

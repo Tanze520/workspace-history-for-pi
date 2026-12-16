@@ -14,9 +14,9 @@ async function setup(t: TestContext, settings: Partial<Settings> = {}, multi = f
     await h.fire("session_shutdown", {});
     await fs.rm(root, { recursive: true, force: true });
   });
-  const resume = async () => {
+  const resume = async (hasUI = false) => {
     await h.fire("session_shutdown", {});
-    const next = new Harness(opts);
+    const next = new Harness({ ...opts, hasUI });
     next.entries.push(...h.entries);
     next.leafId = h.leafId;
     h = next;
@@ -35,6 +35,184 @@ async function reviewed(h: Harness, command: string, selector = "") {
   await h.command(command, `${args} --apply=${digest}`);
 }
 
+async function interrupt(h: Harness, change?: () => Promise<void>) {
+  await h.fire("before_agent_start", { messageType: "user", prompt: "interrupted" });
+  h.addUser("interrupted");
+  if (change) {
+    await h.fire("tool_call", { toolName: "bash" });
+    await change();
+  }
+  h.addAssistant("aborted");
+  await h.fire("agent_settled", { aborted: true });
+}
+
+test("an aborted empty turn survives restart and only offers conversation undo at the tip", async (t) => {
+  const { h, root, change, resume } = await setup(t, { conversationRestore: true, treeRestore: false });
+  await change("A");
+  await interrupt(h);
+  const fresh = await resume(true);
+  assert.equal(fresh.state()!.turns.length, 1);
+  assert.equal(fresh.state()!.observations[0].status, "empty");
+  assert.equal(fresh.state()!.observations[0].aborted, true);
+  fresh.choices.push("仅对话");
+  const select = t.mock.method(fresh.ctx.ui, "select");
+  await fresh.command("undo");
+  const [title, choices] = select.mock.calls[0].arguments;
+  assert.match(title, /第 2 轮.*已中断/);
+  assert.deepEqual(choices, ["仅对话", "取消"]);
+  assert.equal(await read(root, "a.c"), "A");
+  assert.equal(fresh.state()!.redo.at(-1)?.mode, "conv");
+  await fresh.command("undo", "--files-only");
+  assert.equal(await read(root, "a.c"), "int a;\n");
+});
+
+test("aborting after a write keeps that turn selectable instead of falling back to the previous write", async (t) => {
+  const { h, root, change, resume } = await setup(t);
+  await change("A");
+  await interrupt(h, () => write(root, "a.c", "B"));
+  const fresh = await resume(true);
+  fresh.choices.push("仅文件");
+  const select = t.mock.method(fresh.ctx.ui, "select");
+  await fresh.command("undo");
+  assert.match(select.mock.calls[0].arguments[0], /第 2 轮.*已中断/);
+  assert.equal(fresh.state()!.turns[1].aborted, true);
+  assert.equal(await read(root, "a.c"), "A");
+});
+
+test("file defaults, explicit selectors and non-interactive clients cannot silently skip empty turns", async (t) => {
+  const { h, root, change, resume } = await setup(t, { undoDefault: "files", conversationRestore: false });
+  await change("A");
+  await h.runTurn("explain");
+  await interrupt(h);
+  for (const args of ["", "--files-only", "--files-only --path=a.c", "--files-only --project=."]) {
+    await h.command("undo", args);
+    assert.equal(await read(root, "a.c"), "A", args);
+    assert.match(h.log.at(-1)!.message, /第 3 轮.*第 1 轮/);
+    assert.equal(h.state()!.redo.length, 0);
+    assert.equal(h.state()!.undone.size, 0);
+  }
+  await h.command("undo", "--files-only --dry-run");
+  assert.match(h.log.at(-1)!.message, /第 3 轮.*第 1 轮/);
+  const fresh = await resume(true);
+  const select = t.mock.method(fresh.ctx.ui, "select");
+  for (const choice of [undefined, "仅文件", "取消", "确认撤销第 2 轮文件", "查看第 1 轮差异"]) {
+    if (choice) fresh.choices.push(choice);
+    await fresh.command("undo");
+    assert.equal(await read(root, "a.c"), "A");
+    assert.equal(fresh.state()!.redo.length, 0);
+  }
+  const [title, choices] = select.mock.calls[0].arguments;
+  assert.match(title, /第 3 轮.*已中断.*第 1 轮/);
+  assert.deepEqual(choices, ["取消", "查看第 1 轮差异", "确认撤销第 1 轮文件"]);
+  assert.match(fresh.log.at(-1)!.message, /第 1 轮/);
+  fresh.choices.push("确认撤销第 1 轮文件");
+  await fresh.command("undo", "--files-only --path=a.c");
+  assert.equal(await read(root, "a.c"), "int a;\n");
+  await fresh.command("redo");
+  assert.equal(await read(root, "a.c"), "A");
+});
+
+test("a plain question needs a cancel-first, numbered file choice even with conversation restore disabled", async (t) => {
+  const { h, root, change, resume } = await setup(t, { treeRestore: false });
+  await change("A");
+  await h.runTurn("question");
+  const marker = h.state()!.observations[0];
+  assert.equal(marker.aborted, false);
+  delete marker.aborted; // Older observations did not distinguish interruptions.
+  const fresh = await resume(true);
+  fresh.choices.push("仅文件");
+  await fresh.command("undo");
+  assert.equal(await read(root, "a.c"), "A");
+  fresh.choices.push("确认撤销第 1 轮文件");
+  await fresh.command("undo");
+  assert.equal(await read(root, "a.c"), "int a;\n");
+});
+
+test("safe-only is not cross-turn consent; a new prompt before journal publication invalidates even explicit consent", async (t) => {
+  const { h, root, resume } = await setup(t, { protectUserChanges: true });
+  await h.runTurn("write", async () => {
+    const input = { path: "a.c", content: "A" };
+    await h.fire("tool_call", { toolName: "write", input });
+    await write(root, input.path, input.content);
+    await h.fire("tool_result", { toolName: "write", input, isError: false });
+  });
+  await interrupt(h);
+  const args = "--files-only --safe-only";
+  await h.command("undo", args);
+  assert.match(h.log.at(-1)!.message, /第 2 轮.*第 1 轮/);
+  assert.equal(await read(root, "a.c"), "A");
+  const fresh = await resume(true);
+  const store = fresh.state()!.store!;
+  const readJournal = store.readJournal.bind(store);
+  const publish = t.mock.method(store, "beginJournal");
+  t.mock.method(fresh.ctx.ui, "select", async () => {
+    t.mock.method(store, "readJournal", async () => {
+      fresh.addUser("new prompt during final preflight");
+      return readJournal();
+    }, { times: 1 });
+    return "确认撤销第 1 轮文件";
+  });
+  await fresh.command("undo", args);
+  assert.match(fresh.log.at(-1)!.message, /对话位置已变化/);
+  assert.equal(publish.mock.callCount(), 0);
+  assert.equal(await read(root, "a.c"), "A");
+});
+
+test("review binds the digest to the current turn and still needs a separate cross-turn choice", async (t) => {
+  const { h, root, change, resume } = await setup(t, { mode: "review" });
+  await change("A");
+  const preview = async () => {
+    await h.command("undo", "--files-only --dry-run");
+    const digest = h.log.at(-1)!.message.match(/[0-9a-f]{64}/)?.[0];
+    assert.ok(digest);
+    return digest;
+  };
+  const before = await preview();
+  await interrupt(h);
+  const interrupted = await preview();
+  assert.notEqual(interrupted, before);
+  await h.runTurn("another question");
+  const latest = await preview();
+  assert.notEqual(latest, interrupted);
+  await h.command("undo", "--files-only --apply=" + latest);
+  assert.equal(await read(root, "a.c"), "A");
+  const fresh = await resume(true);
+  fresh.choices.push("确认撤销第 1 轮文件");
+  await fresh.command("undo", "--files-only --apply=" + interrupted);
+  assert.equal(await read(root, "a.c"), "A");
+  assert.equal(fresh.choices.length, 1);
+  await fresh.command("undo", "--files-only --apply=" + latest);
+  assert.equal(await read(root, "a.c"), "int a;\n");
+});
+
+test("unrecorded intervening prompts cannot be authorized as empty turns", async (t) => {
+  const { h, root, change, resume } = await setup(t);
+  await change("A");
+  h.addUser("outside capture");
+  h.addAssistant();
+  await h.runTurn("recorded question");
+  const fresh = await resume(true);
+  fresh.choices.push("确认撤销第 1 轮文件");
+  await fresh.command("undo", "--files-only");
+  assert.equal(await read(root, "a.c"), "A");
+  assert.equal(fresh.choices.length, 1);
+});
+
+test("a changed branch during the cross-turn dialog invalidates approval", async (t) => {
+  const { h, root, change, resume } = await setup(t);
+  await change("A");
+  await interrupt(h);
+  const fresh = await resume(true);
+  t.mock.method(fresh.ctx.ui, "select", async () => {
+    fresh.addUser("new prompt");
+    return "确认撤销第 1 轮文件";
+  });
+  await fresh.command("undo", "--files-only");
+  assert.equal(await read(root, "a.c"), "A");
+  assert.equal(fresh.state()!.redo.length, 0);
+  assert.equal(await fresh.state()!.store!.readJournal(), null);
+});
+
 for (const mode of ["review", "direct"] as const) {
   test(`${mode}: a new prompt clears redo eligibility, not the file application state (including restart)`, async (t) => {
     const { h, root, change, resume } = await setup(t, { mode });
@@ -43,10 +221,11 @@ for (const mode of ["review", "direct"] as const) {
     await undo(h);
     assert.equal(await read(root, "a.c"), "A");
     await h.runTurn("explain only");
-    const fresh = await resume();
+    const fresh = await resume(true);
     assert.equal(fresh.state()!.redo.length, 0);
     await fresh.command("diff", "--undo");
     assert.match(fresh.log.at(-1)!.message, /第 1 轮/);
+    fresh.choices.push("确认撤销第 1 轮文件");
     await undo(fresh);
     assert.equal(await read(root, "a.c"), "int a;\n");
     await fresh.command("diff", "--redo");
@@ -65,8 +244,9 @@ for (const treeRestore of [false, true]) {
     assert.equal(h.leafId, leaf);
     await h.command("diff", "--undo");
     assert.match(h.log.at(-1)!.message, /第 1 轮/);
-    const fresh = await resume();
+    const fresh = await resume(true);
     assert.equal(fresh.state()!.redo.length, 0);
+    fresh.choices.push("确认撤销第 1 轮文件");
     await fresh.command("undo", "--files-only");
     assert.equal(await read(root, "a.c"), "int a;\n");
   });
@@ -79,10 +259,11 @@ test("independent navigation retires redo durably even when revisiting the same 
   const marker = h.leafId!;
   await h.ctx.navigateTree(h.state()!.turns[0].finalLeafId);
   await h.ctx.navigateTree(marker);
-  const fresh = await resume();
+  const fresh = await resume(true);
   assert.equal(fresh.state()!.redo.length, 0);
   await fresh.command("redo");
   assert.equal(await read(root, "a.c"), "A");
+  fresh.choices.push("确认撤销第 1 轮文件");
   await fresh.command("undo", "--files-only");
   assert.equal(await read(root, "a.c"), "int a;\n");
   const newer = await resume();
@@ -169,10 +350,11 @@ test("file recovery advances the undo frontier even after a crash before recordi
   await h.command("undo", "--files-only");
   assert.equal((await store.readJournal())?.fileTurn?.kind, "undo");
   assert.equal(await read(root, "a.c"), "one");
-  const fresh = await resume();
+  const fresh = await resume(true);
   await fresh.command("workspace-history", "recover");
   assert.equal(await fresh.state()!.store!.readJournal(), null);
   assert.equal(fresh.state()!.redo.length, 0);
+  fresh.choices.push("确认撤销第 1 轮文件");
   await fresh.command("undo", "--files-only");
   assert.equal(await read(root, "a.c"), "int a;\n");
 });

@@ -10,6 +10,7 @@
 
 - Scripts and key bindings that call `/workspace-history undo`, `/workspace-history redo` or `/workspace-history diff` must switch to the standalone commands. Check for command name collisions after upgrading.
 - The settings page replaces the old recording and language commands. Non-interactive clients cannot use the old commands to change settings.
+- File undo no longer silently skips to an earlier turn after an interruption, Q&A or prior file undo. Confirm the numbered target interactively, even in `review`. Non-interactive cross-turn writes are blocked; previews remain available.
 
 ### Added
 
@@ -30,6 +31,8 @@
 - File-only undo state is tracked separately from redo eligibility. File-only operations record their history before clearing the journal. A failed or incomplete capture can block undo across the affected turn.
 
 ### Fixed
+
+- Record interruption separately from capture coverage. Revalidate the conversation tip after approval and reject stale cross-turn review digests.
 
 - Check the expected result of each supported Pi `edit` before classifying it as tool-matched. Unverifiable results, including older edit matches without this evidence, are unknown.
 - Do not save ignored or otherwise excluded replacements at paths reported as staged deletions.

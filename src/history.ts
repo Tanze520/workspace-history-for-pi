@@ -1,13 +1,15 @@
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { t } from "./i18n.ts";
 import { appliedTurns } from "./restore.ts";
 import { changeOrigin, turnHasChanges, type FileChange, type RedoItem, type TurnRecord, type UndoMode } from "./types.ts";
 
 export const COVERAGE = "wsfp:coverage";
-/** Empty and incomplete turns without file records get session markers. Only empty turns may be skipped. */
+/** Capture completeness and agent interruption are independent. */
 export interface Observation {
   id: string;
   seq: number;
   status: "failed" | "partial" | "empty";
+  aborted?: boolean;
   userEntryId: string;
   finalLeafId: string;
   prompt: string;
@@ -17,6 +19,7 @@ export interface Observation {
 export function isObservation(data: unknown): data is Observation {
   const o = data as Partial<Observation> | undefined;
   return !!o && typeof o.id === "string" && Number.isSafeInteger(o.seq) && (o.status === "failed" || o.status === "partial" || o.status === "empty") &&
+    (o.aborted === undefined || typeof o.aborted === "boolean") &&
     typeof o.userEntryId === "string" && typeof o.finalLeafId === "string" && typeof o.prompt === "string" && typeof o.conversation === "boolean";
 }
 
@@ -115,6 +118,42 @@ export function redoTurn(st: History & { sessionId: string }, item: RedoItem): T
 
 export function matchedSubset(turn: TurnRecord): TurnRecord {
   return subset(turn, (_path, _project, file) => changeOrigin(file) === "tool-matched");
+}
+
+/**
+ * File selection is not permission to skip conversation turns. Every later
+ * trigger must have a unique, complete boundary on this branch, including
+ * turns whose files were already undone. Never infer absence from a gap.
+ */
+export function earlierUndoSource(st: History, target: TurnRecord, branch: SessionEntry[], leaf: string | null): TurnRecord | Observation | undefined {
+  if (target.finalLeafId === leaf) return undefined;
+  const positions = new Map(branch.map((entry, i) => [entry.id, i]));
+  const start = positions.get(target.finalLeafId);
+  if (start === undefined) throw new Error(t("undo.unverified"));
+  const records = new Map<string, TurnRecord | Observation>();
+  for (const record of [...st.turns, ...st.observations]) {
+    if ((positions.get(record.finalLeafId) ?? -1) <= start) continue;
+    if (records.has(record.userEntryId)) throw new Error(t("undo.unverified"));
+    records.set(record.userEntryId, record);
+  }
+
+  let current: TurnRecord | Observation = target;
+  let end = start;
+  for (let i = start + 1; i < branch.length; i++) {
+    const entry = branch[i];
+    if (entry.type !== "custom_message" && !(entry.type === "message" && entry.message.role === "user")) continue;
+    const record = records.get(entry.id);
+    if (!record || i <= end || record.seq <= current.seq) throw new Error(t("undo.unverified"));
+    if ("status" in record ? record.status !== "empty" :
+      record.anchorVersion !== 2 || record.coverage === "partial" || !turnHasChanges(record)) {
+      throw new Error(t("safe.gap", { seq: record.seq }));
+    }
+    current = record;
+    end = positions.get(record.finalLeafId)!;
+    if (end < i) throw new Error(t("undo.unverified"));
+  }
+  if (current.finalLeafId !== leaf) throw new Error(t("undo.unverified"));
+  return current;
 }
 
 /** Never search older turns for a matching selector: a typo must not change the target turn. */

@@ -39,6 +39,7 @@ export function verifyGcTurn(t: TurnRecord, session: string): void {
   const mode = (v?: number) => v === undefined || (Number.isSafeInteger(v) && v >= 0 && v <= 0o7777);
   const fail = () => { throw new Error(`Unrecognised or damaged turn metadata: ${session}/${t.id}`); };
   if (t.sessionId !== session || !count(t.seq) || [t.prompt, t.userEntryId, t.beforeLeafId, t.finalLeafId, t.startedAt, t.settledAt].some(s => typeof s !== "string") ||
+      (t.aborted !== undefined && typeof t.aborted !== "boolean") ||
       (t.anchorVersion !== undefined && t.anchorVersion !== 2) || (t.canUndoConversation !== undefined && typeof t.canUndoConversation !== "boolean")) fail();
   for (const p of t.projects) {
     if ([p.headMoved, p.commitsPushed, p.stagingChanged, p.stashChanged].some(b => typeof b !== "boolean") ||

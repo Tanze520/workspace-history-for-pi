@@ -179,6 +179,18 @@ export async function runGate(manifest: string): Promise<void> {
     assert.deepEqual(await records(session), turns);
     // A real conversation-only turn moved the semantic leaf. A combined undo of the prior write is now unsafe.
     await command(session, "/undo --with-conversation", 2, manager.getLeafId());
+    await command(session, "/undo", 2, manager.getLeafId());
+    // Abort through the same session entry point as Escape, before any tool can run.
+    faux.appendResponses([() => {
+      void session.abort();
+      return fauxAssistantMessage("interrupted");
+    }]);
+    await session.prompt("Stop before answering.");
+    assert.equal(settled.at(-1), true);
+    const marker = manager.getBranch().findLast(e => e.type === "custom" && e.customType === "wsfp:coverage");
+    assert.ok(marker?.type === "custom");
+    assert.equal((marker.data as { aborted?: boolean }).aborted, true);
+    await command(session, "/undo --files-only", 2, manager.getLeafId());
     assert.equal((await session.navigateTree(one.finalLeafId, { summarize: false })).cancelled, false);
     assert.equal(manager.getLeafId(), one.finalLeafId);
     await assertBytes(1); // native tree hook, not a slash command
@@ -214,7 +226,7 @@ export async function runGate(manifest: string): Promise<void> {
     assert.equal(rootManager.getLeafId(), before, "Escape must not move the branch");
     await assertBytes(1);
   } finally { await cancel.dispose(); }
-  assert.equal(faux.state.callCount, 5);
+  assert.equal(faux.state.callCount, 6);
   assert.equal(faux.getPendingResponseCount(), 0);
   assert.equal((await git("rev-parse", "HEAD")).stdout, head);
   await git("diff", "--cached", "--exit-code");
