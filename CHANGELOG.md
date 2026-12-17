@@ -12,12 +12,14 @@
 - The settings page replaces the old recording and language commands. Non-interactive clients cannot use the old commands to change settings.
 - File undo no longer silently skips to an earlier turn after an interruption, Q&A or prior file undo. Confirm the numbered target interactively, even in `review`. Non-interactive cross-turn writes are blocked; previews remain available.
 - Refuse restores overlapping known active peer edits. Close older sessions before upgrading; do not mix versions without activity tracking.
+- Overlapping peer paths are no longer ordinary restore targets. Earlier records cannot retroactively prove authorship and need confirmation for direct writes. Keep the workspace activity ledger and avoid mixed-version writers.
 
 ### Added
 
 - `/workspace-history settings` edits all 23 settings with local overrides, validation and confirmation. Recording, mode and language take effect immediately; advanced settings require `/reload`.
 - In-memory session modes and a persistent workspace default. Revision checks prevent inherited writes from silently resuming after a mode cycle.
 - Added `/workspace-history check`, post-navigation file verification, actual baseline warnings and cross-session tool activity safeguards.
+- Added bounded peer-write evidence, separate source counts and concurrent multi-process Pi SDK regression tests.
 - Traditional Chinese (`zh-Hant`) joins Simplified Chinese (`zh`) and English (`en`). The settings page cycles through those languages in the order Simplified → Traditional → English.
 - `fileRestore`, `conversationRestore` and `undoDefault` separate file permission, conversation navigation and the default action of `/undo`. Pure Q&A can be undone as conversation only.
 - `projects` narrows the Android `repo` scope. `/undo --files-only` accepts `--path` or `--project` for one turn. Redo replays only the selected subset.
@@ -43,6 +45,8 @@
 - Require confirmation when clearing a mode override would activate `direct`, and recheck the inherited mode before saving.
 - Preserve which files have been undone across independent `/tree` navigation and session reloads without reviving stale redo entries.
 - Recheck recording permission across sessions. Switching off and back on in settings invalidates in-flight captures, including those in another process.
+- Do not undo another session’s files when it finishes first. Pure questions and read-only turns no longer import external changes as their own.
+- Keep temporary mode changes and interactive waits outside the restore lock. Revalidate authority and plans at execution. Defer busy startup pruning instead of failing session initialization.
 - Recover verified temporary links left by interrupted file creation. Unrelated hard links and changed file identities still block recovery.
 - Stage, sync and verify the first restore journal before publishing without overwriting an existing transaction. A short write no longer publishes a truncated journal.
 - Verify Git checkout targets before rollback.

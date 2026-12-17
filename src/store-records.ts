@@ -40,6 +40,8 @@ export function verifyGcTurn(t: TurnRecord, session: string): void {
   const fail = () => { throw new Error(`Unrecognised or damaged turn metadata: ${session}/${t.id}`); };
   if (t.sessionId !== session || !count(t.seq) || [t.prompt, t.userEntryId, t.beforeLeafId, t.finalLeafId, t.startedAt, t.settledAt].some(s => typeof s !== "string") ||
       (t.aborted !== undefined && typeof t.aborted !== "boolean") ||
+      (t.excluded !== undefined && !count(t.excluded)) ||
+      (t.activity !== undefined && (!t.activity || typeof t.activity.epoch !== "string" || !/^[a-f0-9]{32}$/.test(t.activity.epoch) || !count(t.activity.seq))) ||
       (t.anchorVersion !== undefined && t.anchorVersion !== 2) || (t.canUndoConversation !== undefined && typeof t.canUndoConversation !== "boolean")) fail();
   for (const p of t.projects) {
     if ([p.headMoved, p.commitsPushed, p.stagingChanged, p.stashChanged].some(b => typeof b !== "boolean") ||
@@ -51,6 +53,7 @@ export function verifyGcTurn(t: TurnRecord, session: string): void {
     for (const files of [p.files, p.preTurnDirtyFiles ?? []]) {
       for (const f of files) if (!["snapshot", "absent", "headBefore", "index"].includes(f.beforeSource) ||
           (f.divergentBase !== undefined && f.divergentBase !== true) ||
+          (f.attribution !== undefined && !["self", "shared", "unverified"].includes(f.attribution)) ||
           ![f.beforeType, f.afterType].every(s => s === "file" || s === "symlink") || !mode(f.modeBefore) || !mode(f.modeAfter) || typeof f.binary !== "boolean") fail();
     }
   }

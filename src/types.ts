@@ -31,6 +31,8 @@ export interface FileChange {
   /** Older records can name a tool without proving that its writes were continuous. */
   tool?: "edit" | "write";
   origin?: ChangeOrigin;
+  /** Session attribution is independent of tool-result verification. */
+  attribution?: "self" | "shared" | "unverified";
   /** Version 2 verifies the expected bytes of every write and edit in the chain. */
   proofVersion?: 2;
   /** The preimage differs from the selected conversation branch after navigation. */
@@ -95,6 +97,10 @@ export interface TurnRecord {
   startedAt: string;
   settledAt: string;
   projects: ProjectTurn[];
+  /** Start cursor for later peer-write checks. Missing on pre-ledger records. */
+  activity?: { epoch: string; seq: number };
+  /** Dropped external preimages are not file restore targets. */
+  excluded?: number;
   /** Missing on older records or when the host did not report a settlement. */
   aborted?: boolean;
   /** A partial record can restore only the known subset; it is never safe to skip over. */

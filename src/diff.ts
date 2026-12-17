@@ -154,7 +154,8 @@ export function fileLabel(entry: Entry, index: number): string {
   const mode = modes.length ? ` (${modes.join(" → ")})` : "";
   const origin = changeOrigin(entry.file);
   const tool = ` [${t(`origin.${origin}`)}${origin === "tool-matched" ? ` · Pi ${entry.file.tool}` : ""}]`;
-  return `${index + 1}. ${where}${previewText(entry.file.path, 512)}  [${t(STATUS_KEY[s.status])}]${stat}${mode}${tool}${more}`;
+  const ownership = entry.file.attribution === "shared" ? ` [${t("ownership.shared")}]` : "";
+  return `${index + 1}. ${where}${previewText(entry.file.path, 512)}  [${t(STATUS_KEY[s.status])}]${stat}${mode}${tool}${ownership}${more}`;
 }
 
 /** Rewrite only Git's metadata, never hunk content that happens to look like a header. */

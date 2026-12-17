@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { activityPoint, ensureActivityLedger, peerEvidence, publishActivity } from "./activity-ledger.ts";
 import { checkedPath, isWithin, statOrAbsent } from "./capture-io.ts";
 import { DEFAULT_SETTINGS } from "./config.ts";
 import type { GitActionResult, Ref, RestoreJournal, TurnRecord } from "./types.ts";
@@ -107,6 +108,7 @@ export class Store {
     return this.run(() => metadata(this.files, async () => {
       if (this.lease.isOpen) return this.lease.assert(this.files, this.sessionDir);
       await this.base();
+      await ensureActivityLedger(this.files);
       await this.files.directory(this.sessionDir, true);
       await this.lease.open(this.files, this.sessionDir);
       try { await this.files.replace(path.join(this.sessionDir, "started-at"), nowIso()); }
@@ -189,28 +191,63 @@ export class Store {
     await this.owned(() => this.lease.clearActivity(this.files, this.sessionDir));
   }
 
-  async fileActivity(absolutes: readonly string[]): Promise<{ sessions: number; conflicts: string[] }> {
-    const paths = new Set(absolutes);
+  private async peerActivity(wanted?: ReadonlySet<string>): Promise<{ sessions: number; active: Set<string> }> {
+    let sessions = 0;
+    const active = new Set<string>();
+    for await (const dir of this.foreignSessions()) {
+      const lease = await inspectLease(this.files, dir);
+      if (!lease) continue;
+      if (lease.status === "closed") { assertIdleGuard(dir); continue; }
+      sessions++;
+      if (wanted?.size === 0) continue;
+      for (const hash of lease.activity ?? []) if (!wanted || wanted.has(hash)) active.add(hash);
+    }
+    return { sessions, active };
+  }
+
+  private withActivityPaths<T>(absolutes: readonly string[], fn: (paths: Map<string, string>) => Promise<T>): Promise<T> {
+    const names = new Set(absolutes);
     return this.run(async () => {
-      const wanted = new Map<string, string>();
-      for (const absolute of paths) wanted.set(await this.activityDigest(absolute), absolute);
-      return this.owned(async () => {
-        let sessions = 0;
-        const matches = new Set<string>();
-        for await (const dir of this.foreignSessions()) {
-          const lease = await inspectLease(this.files, dir);
-          if (!lease) continue;
-          if (lease.status === "closed") { assertIdleGuard(dir); continue; }
-          sessions++;
-          if (!wanted.size) continue;
-          for (const hash of lease.activity ?? []) {
-            const absolute = wanted.get(hash);
-            if (absolute !== undefined) matches.add(absolute);
-          }
-        }
-        return { sessions, conflicts: [...paths].filter(p => matches.has(p)) };
-      });
+      const paths = new Map<string, string>();
+      for (const name of names) paths.set(name, await this.activityDigest(name));
+      return this.owned(() => fn(paths));
     });
+  }
+
+  async fileActivity(absolutes: readonly string[]): Promise<{ sessions: number; conflicts: string[] }> {
+    return this.withActivityPaths(absolutes, async paths => {
+      const { sessions, active } = await this.peerActivity(new Set(paths.values()));
+      return { sessions, conflicts: [...paths].filter(([, hash]) => active.has(hash)).map(([name]) => name) };
+    });
+  }
+
+  beginActivityWindow(): Promise<{ epoch: string; seq: number; sessions: number; active: ReadonlySet<string> }> {
+    return this.owned(async () => {
+      const point = await activityPoint(this.files);
+      const { sessions, active } = await this.peerActivity();
+      return { ...point, sessions, active };
+    });
+  }
+
+  /** Committed-only queries ignore attempts, including live leases. Restore still needs assertFilesIdle. */
+  peerChangesSince(
+    window: { epoch: string; seq: number; active?: ReadonlySet<string> }, absolutes: readonly string[], committedOnly = false,
+  ): Promise<{ conflicts: string[]; incomplete: boolean }> {
+    return this.withActivityPaths(absolutes, async paths => {
+      // A persisted cursor may omit the initial snapshot. Still-open leases and
+      // durable completion stamps cover both sides of the transition.
+      const live = committedOnly ? undefined : await this.peerActivity(new Set(paths.values()));
+      const { hashes, incomplete } = await peerEvidence(this.files, this.sessionId, window, committedOnly);
+      const conflicts: string[] = [];
+      for (const [name, hash] of paths) {
+        if (hashes.has(hash) || (live && (window.active?.has(hash) || live.active.has(hash)))) conflicts.push(name);
+      }
+      return { conflicts, incomplete };
+    });
+  }
+
+  recordFileActivity(absolutes: readonly string[]): Promise<void> {
+    return this.withActivityPaths(absolutes, paths => publishActivity(this.files, this.sessionId, [...new Set(paths.values())], "commit"));
   }
 
   /** Hold withWorkspaceWrite across this check and the restore to exclude new registrations. */
@@ -470,6 +507,13 @@ export class Store {
 
   cleanupOldSessions(retain: number): Promise<string[]> {
     return this.run(() => workspaceWrite(this.files, () => this.owned(() => prune(this.files, this.sessionId, retain))));
+  }
+
+  tryCleanupOldSessions(retain: number): Promise<boolean> {
+    return this.run(() => workspaceWrite(this.files, async () => {
+      await this.owned(() => prune(this.files, this.sessionId, retain));
+      return true;
+    }, () => false));
   }
 
   private maintenance<T>(fn: () => Promise<T>): Promise<T> {

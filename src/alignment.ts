@@ -95,7 +95,7 @@ export class Alignment {
       }
       for (const p of turn.projects) for (const f of p.files) this.watched.add(fileName(p.project, f.path));
     }
-    for (const o of st.observations) if (o.status !== "empty" && crossed(o.finalLeafId)) {
+    for (const o of st.observations) if ((o.status === "partial" || o.status === "failed") && crossed(o.finalLeafId)) {
       if (!to.has(o.finalLeafId)) this.gaps.add(o.id);
       else this.gaps.delete(o.id);
     }
@@ -116,7 +116,7 @@ export class Alignment {
     const report: AlignmentReport = { matched: 0, checkedPaths: [], changed: [], unknown: [], incomplete: this.gaps.size > 0 };
     if (!all && !this.pending) return report;
     if (all && (st.turns.some(t => t.anchorVersion !== 2 || t.coverage === "partial" || !t.projects.length) ||
-      st.observations.some(o => o.status !== "empty"))) report.incomplete = true;
+      st.observations.some(o => o.status === "partial" || o.status === "failed"))) report.incomplete = true;
     const expected = expectedFiles(st, ids, all ? undefined : this.watched);
     const paths = all ? new Set([...this.watched, ...expected.keys()]) : this.watched;
     const checked = new Set<string>();

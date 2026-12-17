@@ -8,7 +8,8 @@ export const COVERAGE = "wsfp:coverage";
 export interface Observation {
   id: string;
   seq: number;
-  status: "failed" | "partial" | "empty";
+  status: "failed" | "partial" | "empty" | "external";
+  excluded?: number;
   aborted?: boolean;
   userEntryId: string;
   finalLeafId: string;
@@ -18,7 +19,8 @@ export interface Observation {
 
 export function isObservation(data: unknown): data is Observation {
   const o = data as Partial<Observation> | undefined;
-  return !!o && typeof o.id === "string" && Number.isSafeInteger(o.seq) && (o.status === "failed" || o.status === "partial" || o.status === "empty") &&
+  return !!o && typeof o.id === "string" && Number.isSafeInteger(o.seq) && (o.status === "failed" || o.status === "partial" || o.status === "empty" || o.status === "external") &&
+    (o.excluded === undefined || (Number.isSafeInteger(o.excluded) && o.excluded >= 0)) &&
     (o.aborted === undefined || typeof o.aborted === "boolean") &&
     typeof o.userEntryId === "string" && typeof o.finalLeafId === "string" && typeof o.prompt === "string" && typeof o.conversation === "boolean";
 }
@@ -163,9 +165,12 @@ export function undoTarget(st: History, ids: Set<string>, filesOnly: boolean, fl
     if (turn.seq <= gap) break;
     if (turn.anchorVersion !== 2 || !turnHasChanges(turn)) throw new Error(t("safe.gap", { seq: turn.seq }));
     const omitted = st.undone.get(turn.id);
-    if (!filesOnly && !omitted?.size) return turn;
-    const remaining = subset(turn, (path) => !omitted?.has(path));
+    const shared = turn.projects.some(p => p.files.some(f => f.attribution === "shared"));
+    if (!filesOnly && !omitted?.size && !shared) return turn;
+    const remaining = subset(turn, (path, _project, file) => !omitted?.has(path) && file.attribution !== "shared");
     if (!remaining.projects.length) {
+      if (shared && !filesOnly) return remaining; // Conversation-only navigation remains possible.
+      if (shared || turn.excluded) throw new Error(t("ownership.blocked"));
       if (turn.coverage === "partial") throw new Error(t("safe.gap", { seq: turn.seq }));
       continue;
     }
@@ -176,7 +181,10 @@ export function undoTarget(st: History, ids: Set<string>, filesOnly: boolean, fl
     if (!selected.projects.length) throw new Error(t("safe.selection"));
     return selected;
   }
-  if (gap >= 0) throw new Error(t("safe.gap", { seq: gap }));
+  if (gap >= 0) {
+    const external = st.observations.some(o => o.seq === gap && o.status === "external" && ids.has(o.finalLeafId));
+    throw new Error(t(external ? "ownership.external" : "safe.gap", { seq: gap }));
+  }
   return undefined;
 }
 

@@ -31,6 +31,7 @@ async function fixture(t: TestContext, beforeCleanup?: () => Promise<void>) {
   const store = {
     async withWorkspaceWrite<T>(fn: () => Promise<T>) { return fn(); },
     async assertFilesIdle() {},
+    async recordFileActivity() {},
     async readJournal() { return structuredClone(journal); },
     async beginJournal(j: RestoreJournal) { assert.equal(journal, null); journal = structuredClone(j); },
     async writeJournal(j: RestoreJournal) { assert.equal(j.txId, journal?.txId); journal = structuredClone(j); progress.push(j.done); },

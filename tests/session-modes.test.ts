@@ -4,7 +4,7 @@ import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { readModePolicy, setModeFlag } from "../src/config.ts";
 import { createHarness, Harness } from "./helpers/harness.ts";
-import { makePlainGit, read, write } from "./helpers/fixture.ts";
+import { makePlainGit, makeRepoWorkspace, read, write } from "./helpers/fixture.ts";
 
 async function pair(t: TestContext) {
   const { root } = await makePlainGit();
@@ -199,4 +199,184 @@ test("a new default blocks stale tree sync; an explicit session grant still chec
   assert.equal(await read(root, "a.c"), "two");
   assert.match(a.log.at(-1)!.message, /其他会话正在使用/);
   await settle(b);
+});
+
+async function written(h: Harness, root: string, input: { path: string; content: string }) {
+  await write(root, input.path, input.content);
+  await h.fire("tool_result", { toolName: "write", toolCallId: "call", input, isError: false });
+  await settle(h, false);
+}
+
+test("temporary mode grants and startup do not depend on an unrelated workspace writer", async t => {
+  const { a, b, root, storage } = await pair(t);
+  await a.state()!.store!.withWorkspaceWrite(async () => {
+    await choose(b, "readonly");
+    assert.equal(b.state()!.settings.mode, "readonly");
+    await choose(b, "review");
+    assert.equal(b.state()!.settings.mode, "review");
+    await choose(b, "direct");
+    assert.equal(b.state()!.settings.mode, "direct");
+    const c = await createHarness({ cwd: root, sessionId: "third" });
+    try { assert.equal(c.state()!.ready, true, c.state()!.reason); }
+    finally { await c.fire("session_shutdown", {}); }
+  });
+  await assert.rejects(fs.stat(storage.configPath), { code: "ENOENT" });
+});
+
+test("undo dialog leaves other tools free; an in-session direct/readonly/direct cycle invalidates approval", async t => {
+  const { a, b, root } = await pair(t);
+  await a.runTurn("one", () => write(root, "a.c", "one"));
+  await a.runTurn("question");
+  let finished = false;
+  t.mock.method(a.ctx.ui, "select", async () => {
+    const input = await startWrite(b, "b.c");
+    await written(b, root, input);
+    await choose(a, "readonly");
+    await choose(a, "direct");
+    finished = true;
+    return "确认撤销第 1 轮文件";
+  }, { times: 1 });
+  await a.command("undo", "--files-only");
+  assert.equal(finished, true);
+  assert.equal(await read(root, "a.c"), "one");
+  assert.equal(await read(root, "b.c"), "peer");
+  assert.equal(a.state()!.redo.length, 0);
+});
+
+for (const mode of ["direct", "review"] as const) {
+  test(`completed peer writes stay excluded from ${mode} undo, selectors, tree sync and redo`, async t => {
+    const { a, b, root } = await pair(t);
+    await choose(a, mode);
+    const mine = await startWrite(a, "a.c", "mine");
+    await written(b, root, await startWrite(b, "b.c"));
+    await written(a, root, mine);
+    await a.command("workspace-history", "check");
+    assert.match(a.log.at(-1)!.message, /工具匹配 1 · 已排除外部变化 1/);
+    await a.command("undo", "--files-only --path=b.c --dry-run");
+    assert.doesNotMatch(a.log.at(-1)!.message, /[0-9a-f]{64}/);
+    for (const action of ["undo", "redo"]) {
+      await a.command(action, "--files-only --dry-run");
+      const plan = a.log.at(-1)!.message;
+      assert.match(plan, /a\.c/);
+      assert.doesNotMatch(plan, /(?:delete|create|replace) b\.c/);
+      const digest = plan.match(/[0-9a-f]{64}/)?.[0];
+      assert.ok(digest, plan);
+      await a.command(action, mode === "direct" ? "--files-only" : "--files-only --apply=" + digest);
+      assert.equal(await read(root, "a.c"), action === "undo" ? "int a;\n" : "mine");
+      assert.equal(await read(root, "b.c"), "peer");
+    }
+    if (mode === "direct") {
+      await a.ctx.navigateTree(a.state()!.turns[0].userEntryId);
+      assert.equal(await read(root, "b.c"), "peer");
+    }
+  });
+}
+
+test("a read-only observation of a completed peer edit is neither writable nor an empty gap to skip", async t => {
+  const { a, b, root } = await pair(t);
+  await a.runTurn("older", () => write(root, "a.c", "older"));
+  await a.fire("before_agent_start", { messageType: "user", prompt: "explain" });
+  a.addUser("explain");
+  await a.fire("tool_call", { toolName: "read", input: { path: "a.c" } });
+  await written(b, root, await startWrite(b, "b.c"));
+  await settle(a, false);
+  a.choices.push("确认撤销第 1 轮文件");
+  await a.command("undo", "--files-only");
+  assert.equal(await read(root, "b.c"), "peer");
+  assert.equal(await read(root, "a.c"), "older");
+  assert.equal(a.state()!.turns.length, 1);
+  assert.equal(a.state()!.observations[0].status, "external");
+  assert.equal(a.state()!.redo.length, 0);
+  await a.command("undo", "--conv-only");
+  assert.equal(a.state()!.redo.at(-1)?.mode, "conv");
+});
+
+test("a peer's successful write of identical bytes after undo still invalidates the old redo", async t => {
+  const { a, b, root } = await pair(t);
+  await written(a, root, await startWrite(a, "a.c", "mine"));
+  await a.command("undo", "--files-only");
+  await written(b, root, await startWrite(b, "a.c", "int a;\n"));
+  await a.command("redo");
+  assert.equal(await read(root, "a.c"), "int a;\n");
+  assert.equal(a.state()!.redo.length, 1);
+});
+
+test("completion after a real restore is visible to a concurrent shell turn", async t => {
+  const { root, a, b } = await pair(t);
+  await written(b, root, await startWrite(b, "a.c", "beta"));
+  await a.runTurn("run script", async () => {
+    await b.command("undo", "--files-only");
+    assert.equal(await read(root, "a.c"), "int a;\n");
+    await write(root, "own.c", "local");
+  });
+  await a.command("undo", "--files-only");
+  assert.equal(await read(root, "a.c"), "int a;\n");
+  await assert.rejects(read(root, "own.c"), { code: "ENOENT" });
+});
+
+test("a reviewed digest does not survive a local mode cycle", async t => {
+  const { root, a } = await pair(t);
+  await choose(a, "review");
+  await written(a, root, await startWrite(a, "a.c", "alpha"));
+  await a.command("undo", "--files-only --dry-run");
+  const digest = a.log.at(-1)!.message.match(/[a-f0-9]{64}/)?.[0];
+  assert.ok(digest);
+  await choose(a, "direct");
+  await choose(a, "review");
+  await a.command("undo", "--files-only --apply=" + digest);
+  assert.equal(await read(root, "a.c"), "alpha");
+  assert.equal(a.state()!.redo.length, 0);
+});
+
+test("a shared path is never authorized by --path, --allow-mixed or tree sync", async t => {
+  const { root, a, b } = await pair(t);
+  const mine = await startWrite(a, "a.c", "alpha");
+  await written(b, root, await startWrite(b, "a.c", "beta"));
+  await written(a, root, mine);
+  const turn = a.state()!.turns[0];
+  assert.equal(turn.projects[0].files[0].attribution, "shared");
+  await a.command("undo", "--files-only --path=a.c");
+  assert.equal(await read(root, "a.c"), "alpha");
+  await choose(a, "review");
+  await a.command("undo", "--files-only --dry-run");
+  assert.doesNotMatch(a.log.at(-1)!.message, /[a-f0-9]{64}/);
+  await a.command("undo", "--files-only --allow-mixed --apply=" + "0".repeat(64));
+  assert.equal(await read(root, "a.c"), "alpha");
+  await choose(a, "direct");
+  await a.ctx.navigateTree(turn.userEntryId);
+  assert.equal(await read(root, "a.c"), "alpha");
+  assert.equal(a.state()!.redo.length, 0);
+});
+
+test("a pure read observes an editor save without inventing a tool write", async t => {
+  const { root, a } = await pair(t);
+  await a.fire("before_agent_start", { messageType: "user", prompt: "read" });
+  a.addUser("read");
+  await a.fire("tool_call", { toolName: "read", input: { path: "a.c" } });
+  await write(root, "a.c", "editor");
+  await settle(a, false);
+  await a.command("undo", "--files-only");
+  assert.equal(a.state()!.turns.length, 0);
+  assert.equal(await read(root, "a.c"), "editor");
+});
+
+test("two repo-root sessions keep identically named files in different projects separate", async t => {
+  const { root } = await makeRepoWorkspace(["kernel", "frameworks/base"]);
+  const open = (id: string) => createHarness({ cwd: root, sessionId: id });
+  const a = await open("kernel"), b = await open("framework");
+  t.after(async () => {
+    await a.fire("session_shutdown", {});
+    await b.fire("session_shutdown", {});
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const original = await read(root, "kernel/main.c");
+  const mine = await startWrite(a, "kernel/main.c", "kernel change");
+  await written(b, root, await startWrite(b, "frameworks/base/main.c", "framework change"));
+  await written(a, root, mine);
+  await a.command("undo", "--files-only");
+  assert.equal(await read(root, "kernel/main.c"), original);
+  assert.equal(await read(root, "frameworks/base/main.c"), "framework change");
+  await a.command("redo");
+  assert.equal(await read(root, "kernel/main.c"), "kernel change");
+  assert.equal(await read(root, "frameworks/base/main.c"), "framework change");
 });

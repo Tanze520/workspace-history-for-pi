@@ -149,6 +149,7 @@ In `/workspace-history settings`, **Session mode** applies only to the current s
 
 - Example: keep `review` as the workspace default, choose `direct` in terminal A and `readonly` in B. Neither temporary choice overwrites the other. New sessions still inherit `review`. The default is not a permission ceiling. Recording, project trust and restore permissions remain independent checks.
 - TUI and RPC require confirmation for `direct`, including by inheritance when clearing an override. Inheriting sessions recheck an external change on new turns, status, navigation and restore. They switch to read-only or pause writes rather than silently gain permissions. Even if the default cycles back, reselect session mode or run `/reload` to resume paused writes.
+- Temporary mode changes use a session-local mutex. Switching away and back invalidates the pending approval; preview again. Undo, redo and Git dialogs do not hold the workspace restore lock while waiting for input. The extension locks and rechecks the plan before executing.
 
 ## 5. Commands
 
@@ -191,6 +192,7 @@ Suppose T1 changed the port in a tracked `server.conf` from `8080` to `9090`, th
 - **Undoing files from an earlier turn needs separate approval.** If the conversation is at T2 but the file target is T1 (including after a files-only undo of T2), check both turn numbers. Cancel is first. Viewing the diff writes nothing. Only “Confirm undo of files from turn 1” followed by successful safety checks can restore those files. The conversation stays at T2.
 - Neither `undoDefault: "files"`, `--files-only`, file filters nor a `review` digest replaces this approval. Non-interactive clients cannot write across turns. Use `/diff --undo` or `/undo --files-only --dry-run` to inspect the target. Cross-turn digests are bound to the current conversation tip; preview again after changing turns.
 - A partially undone or incompletely captured turn cannot undo files and conversation together. `direct` rejects `--apply`.
+- **Concurrent terminals:** A writes only `a.c`. B finishes editing `b.c` during A’s turn. Ordinary file undo in A excludes identified peer changes even after B finishes. Redo replays only the actual undo subset. Changes observed during pure Q&A or known read-only tools are not file targets for that session, nor are they treated as an empty turn to skip.
 
 **Inspect and approve (review).** Enter the two commands separately. Read the plan, then replace `<digest>` (including the brackets) with all 64 hexadecimal characters from this preview:
 
@@ -281,6 +283,8 @@ Example: `⟲ wh:direct* · 3 ↷1`. The star marks a temporary override. The co
 ### `/workspace-history check`
 
 Inspect retained file paths in this session without writing them. The report counts matches, changes and unverified paths, and reports activity conflicts and a pending journal. It accounts for the current branch and undone files, rebuilding candidates on reopen. Checks are limited by file, path, byte and time budgets. This is not a whole-workspace guarantee. It does not repair files or move the conversation.
+
+Matching content is not permission to undo. Check the separate source counts on the current branch: tool matches, excluded external changes, shared paths and unverified changes. Counts are per turn, not unique paths. A later recorded peer write can invalidate a plan even if the bytes match.
 
 ### `/workspace-history recover`
 
@@ -468,6 +472,11 @@ Ignored untracked content is excluded. A staged deletion does not authorize read
 
 ### Edit origin and user changes
 
+These safeguards do not depend on `protectUserChanges`:
+
+- Identifiable peer changes are excluded from ordinary restore targets. Paths touched by multiple sessions are marked as shared and cannot be automatically restored. `--path`, `--project` and `--allow-mixed` cannot bypass this. For turns with exclusions or overlaps, use a files-only restore of the eligible subset; Git rollback and tree file sync are unavailable for that turn.
+- Shell, script and extension tool changes can still be captured. In multi-session work, unverified files require extra review in `direct` or a reviewed plan in `review`. Direct writes from older records without peer evidence also require confirmation. Prefer `--safe-only` where practical, but a tool match is not proof of sole authorship.
+
 `protectUserChanges` is off by default. Enabling it adds checks for the origin of changes **during the turn**:
 
 | Origin | Evidence | With protection enabled |
@@ -501,6 +510,7 @@ History lives under the **workspace root**, not Pi's global configuration direct
 ```text
 workspace-history-for-pi/
 ├── config.json
+├── activity-ledger.bin
 ├── objects/
 ├── logs/
 └── sessions/<session-id>/
@@ -515,7 +525,8 @@ These are the main paths. Logs, configuration and journals appear as needed. `tu
 
 **Multiple terminals** share files, not session histories. With recording enabled, Pi `write` and `edit` targets in the workspace are registered by path digest in the existing `lease.json`, without activity filenames or content. There is no `session-config.json`. Claims last until settlement. Never remove an interrupted lease based on age; see offline maintenance below.
 
-- Restores refuse targets in use by another session. Disjoint files can be restored separately. Git rollback can affect other paths and is blocked by any registered peer edit. Observed overlapping tool writes are classified as mixed.
+- One workspace-wide `activity-ledger.bin` stores hashed paths and session identifiers, sequence numbers, an epoch and integrity metadata, not raw paths, prompts or code. Activity and completed-write histories each retain at most 4,096 path slots (under 1 MiB combined). Evidence can veto a restore, never authorize one. Missing, corrupted or expired evidence blocks affected plans. Do not delete or replace the ledger by hand.
+- Restores still check live leases. Git rollback can affect other paths and is blocked by any registered peer edit. Startup defers optional pruning on restore lock contention. Actual restore transactions and shared configuration writes still need coordination; retry if busy.
 - A busy restore lock, unsafe path, exhausted quota or damaged lease can prevent registration. Check the warning before retrying. Only cooperating sessions on compatible versions can detect each other. This cannot identify every shell, editor or external write and is not filesystem isolation.
 
 > [!WARNING]
@@ -608,6 +619,6 @@ Real-host tests require Pi SDK 1.8.x. They use `PI_TEST_HOST_ROOT` first, otherw
 PI_TEST_HOST_ROOT=/path/to/pi-coding-agent npm run verify:release
 ```
 
-`verify:release` runs the type checker and tests with a temporary home, isolated Pi configuration and `LC_ALL=zh_CN.UTF-8`. Required checks cover real SDK navigation and file contents, terminal rendering, cross-process exclusion and recovery from disk errors. An empty suite, skipped tests, missing required cases or failed checks fail the release.
+`verify:release` runs the type checker and tests with a temporary home, isolated Pi configuration and `LC_ALL=zh_CN.UTF-8`. Required checks cover real SDK navigation and file contents, terminal rendering, cross-process exclusion and recovery from disk errors. An empty suite, skipped tests, missing required cases or failed checks fail the release. Multi-process SDK tests use IPC barriers for session modes, read-only and writing turns, and peer startup and writes during menu waits.
 
 For performance diagnostics run `node scripts/probe.ts /path/to/workspace`. It measures scope discovery, one parallel status pass and samples up to five projects, not a complete turn capture. Use disposable repositories for recovery drills.

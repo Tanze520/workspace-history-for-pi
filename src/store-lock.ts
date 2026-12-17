@@ -4,6 +4,7 @@ import { closeSync, constants as F, lstatSync, openSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
+import { publishActivity } from "./activity-ledger.ts";
 import { errno, optional, StoreFiles } from "./store-fs.ts";
 import { reserveSpace } from "./store-limits.ts";
 import { decode, SHA } from "./store-records.ts";
@@ -80,7 +81,7 @@ async function inFrame<T>(ctx: WriteContext, fn: () => Promise<T>): Promise<T> {
   }
 }
 
-export async function workspaceWrite<T>(files: StoreFiles, fn: () => Promise<T>): Promise<T> {
+export async function workspaceWrite<T>(files: StoreFiles, fn: () => Promise<T>, onContention?: () => T): Promise<T> {
   const parent = writeContext(files);
   if (parent) {
     // A child may re-enter, but concurrent siblings are not one sequential transaction.
@@ -91,7 +92,13 @@ export async function workspaceWrite<T>(files: StoreFiles, fn: () => Promise<T>)
     try { return await task; } finally { delete parent.child; }
   }
   await files.directory(files.root);
-  const guard = acquire(path.join(files.root, "workspace.lock"), true); // contention is an immediate refusal
+  let guard: Guard;
+  try { guard = acquire(path.join(files.root, "workspace.lock"), true); }
+  catch (error) {
+    // Never translate a busy lease, metadata lock or nested operation into a skip.
+    if (error instanceof Busy && onContention) return onContention();
+    throw error;
+  }
   try { return await inFrame({ files, active: true, legacy: new Map() }, fn); }
   finally { guard.release(); }
 }
@@ -124,6 +131,11 @@ export async function inspectLease(files: StoreFiles, dir: string): Promise<Leas
   return lease;
 }
 
+// Publish before removing any open marker, including on close and crash recovery.
+async function finishActivity(files: StoreFiles, dir: string, hashes?: string[]): Promise<void> {
+  if (hashes?.length) await publishActivity(files, path.basename(dir), hashes, "finish");
+}
+
 /** Call only under metadata(), which excludes lease admission, cleanup, publishing and GC. */
 export class SessionLease {
   // Keep the original marker free of activity so close and clear always drop the entire list.
@@ -143,8 +155,11 @@ export class SessionLease {
     const held = this.held;
     if (!held || typeof digest !== "string" || !SHA.test(digest)) throw new Error(`Invalid session lease activity: ${dir}`);
     const hashes = held.activity ?? [];
-    if (hashes.includes(digest)) return;
-    if (hashes.length >= MAX_ACTIVITY) throw new Error(`Session file activity limit exceeded (${MAX_ACTIVITY})`);
+    const tracked = hashes.includes(digest);
+    if (!tracked && hashes.length >= MAX_ACTIVITY) throw new Error(`Session file activity limit exceeded (${MAX_ACTIVITY})`);
+    // Publish first: a failed lease write may leave a conservative veto, never an untracked grant.
+    await publishActivity(files, path.basename(dir), [digest], "track");
+    if (tracked) return;
     const activity = [...hashes, digest];
     const data = JSON.stringify({ ...held.lease, activity });
     await reserveSpace(files.root, Buffer.byteLength(data));
@@ -155,6 +170,7 @@ export class SessionLease {
   async clearActivity(files: StoreFiles, dir: string): Promise<void> {
     const held = this.held;
     if (!held?.activity?.length) return;
+    await finishActivity(files, dir, held.activity);
     await files.replaceManagement(leaseFile(dir), JSON.stringify(held.lease));
     delete held.activity;
   }
@@ -173,6 +189,7 @@ export class SessionLease {
     if (!this.held) return;
     try {
       await this.assert(files, dir);
+      await finishActivity(files, dir, this.held.activity);
       await files.replaceManagement(leaseFile(dir), JSON.stringify({ ...this.held.lease, status: "closed", at: Date.now() }));
     } finally { this.held.guard.release(); this.held = undefined; }
   }
@@ -187,6 +204,7 @@ export async function recoverLease(files: StoreFiles, dir: string): Promise<void
   const guard = acquire(guardFile(dir), false);
   try {
     if (previous?.status === "closed") return;
+    await finishActivity(files, dir, previous?.activity);
     const lease: Lease = { version: 1, status: "closed", token: randomUUID(), guard: guard.id, at: Date.now() };
     await files.replaceManagement(leaseFile(dir), JSON.stringify(lease));
   } finally { guard.release(); }

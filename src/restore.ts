@@ -62,6 +62,7 @@ function turnSteps(turn: TurnRecord, kind: PlanStep["kind"], scope: Scope, prote
   for (const pt of turn.projects) {
     const project = projectByRel(scope, pt.project);
     const files = protectedOnly ? pt.preTurnDirtyFiles ?? [] : pt.files;
+    if (files.some(file => file.attribution === "shared")) throw new Error(t("ownership.blocked"));
     if (!project) throw conflict({ project: pt.project, path: files[0]?.path ?? "" });
     if (pt.unavailablePaths.length) throw new Error(`${t("restore.blobCorrupt")}: ${pt.unavailablePaths[0]}`);
     for (const f of files) resolveOpAbs({ project: pt.project, path: f.path }, scope);
@@ -384,6 +385,7 @@ export async function previewSteps(steps: PlanStep[], scope: Scope, store: Store
     project: step.project.rel,
     coverage: step.coverage ?? "legacy",
     origins: step.files.map(changeOrigin),
+    attribution: step.files.map(f => f.attribution ?? null),
   }));
   const digest = sha256(JSON.stringify({ version: 2, workspaceRoot: scope.workspaceRoot, turns, operations }));
   const lines: string[] = [];
@@ -526,6 +528,8 @@ async function compensate(store: Store, scope: Scope, j: RestoreJournal, ops: Op
     j = { ...j, pendingLink: undefined, done: i };
     await store.writeJournal(j);
   }
+  // Rolling back a partial write also changes the workspace observed by other captures.
+  await store.recordFileActivity(ops.map(op => resolveOpAbs(op, scope)));
   await store.clearJournal(j.txId);
   return summary;
 }
@@ -561,6 +565,7 @@ async function execute(store: Store, scope: Scope, j: RestoreJournal, ops: Op[],
   }
   // If session bookkeeping fails, leave the completed journal for /workspace-history recover.
   // Do not compensate after the session may have recorded the new file state.
+  await store.recordFileActivity(ops.map(op => resolveOpAbs(op, scope)));
   if (j.fileTurn) await commit?.(j);
   await store.clearJournal(j.txId);
   if (await store.readJournal()) throw new Error(t("recover.pending"));
