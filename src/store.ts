@@ -3,17 +3,27 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { checkedPath, isWithin, statOrAbsent } from "./capture-io.ts";
 import { DEFAULT_SETTINGS } from "./config.ts";
 import type { GitActionResult, Ref, RestoreJournal, TurnRecord } from "./types.ts";
-import { deflate, inflate, nowIso, sha256 } from "./util.ts";
+import { deflate, inflate, nowIso, sha256, toPosix } from "./util.ts";
 import { optional, sessionName, StoreFiles } from "./store-fs.ts";
-import { metadata, recoverLease, SessionLease, workspaceWrite, writeContext } from "./store-lock.ts";
+import { assertIdleGuard, inspectLease, metadata, recoverLease, SessionLease, workspaceWrite, writeContext } from "./store-lock.ts";
 import { garbage, prune, reserveLog, reserveObject, resumePrune } from "./store-maintenance.ts";
 import { reserveSpace, STORE_LIMITS, within } from "./store-limits.ts";
 import { decode, journalRefs, parseJournal, parseTurns, SHA, turnRefs, type TurnHistory } from "./store-records.ts";
 
 export type { TurnHistory } from "./store-records.ts";
 export { STORE_LIMITS } from "./store-limits.ts";
+export class FileActivityConflict extends Error {
+  readonly count: number;
+  constructor(count: number) {
+    super(`Files active in another session: ${count}`);
+    this.name = "FileActivityConflict";
+    this.count = count;
+  }
+}
+
 export interface StoreOptions {
   workspaceRoot?: string;
   maxStoreBytes?: number;
@@ -35,6 +45,7 @@ export class Store {
   private readonly files: StoreFiles;
   private readonly guardCapture: StoreOptions["guardCapture"];
   private readonly lease = new SessionLease();
+  private tracking = 0;
   private readonly limit: number;
   readonly maxStateBytes: number;
   private readonly activity = new AsyncLocalStorage<{ active: boolean }>();
@@ -115,13 +126,17 @@ export class Store {
     return this.closing;
   }
 
-  private async assertNoForeignFileTransaction(): Promise<void> {
+  private async *foreignSessions(): AsyncGenerator<string> {
     const sessions = path.dirname(this.sessionDir);
     await this.files.directory(sessions);
     for (const id of await fs.readdir(sessions)) {
       sessionName(id);
-      if (id === this.sessionId) continue;
-      const dir = path.join(sessions, id);
+      if (id !== this.sessionId) yield path.join(sessions, id);
+    }
+  }
+
+  private async assertNoForeignFileTransaction(): Promise<void> {
+    for await (const dir of this.foreignSessions()) {
       await this.files.directory(dir);
       const journal = path.join(dir, "restore-journal.json");
       if (await this.files.journalExists(journal)) throw new Error(`Another session has a pending restore: ${journal}`);
@@ -136,6 +151,81 @@ export class Store {
       });
       return fn();
     }));
+  }
+
+  private async activityDigest(absolute: string): Promise<string> {
+    const root = this.files.workspace ?? path.dirname(this.stateDir);
+    const rel = toPosix(path.relative(root, absolute));
+    if (!path.isAbsolute(absolute) || path.resolve(absolute) !== absolute || isWithin(this.stateDir, absolute) ||
+      rel.toLowerCase().split("/").includes(".repo") || /(?:^|\/)(?:\.agents|\.pi|agent)\/state(?:\/|$)/i.test(rel) ||
+      await checkedPath(root, rel) !== absolute) {
+      throw new Error("Unsafe file activity path");
+    }
+    return sha256(process.platform === "win32" ? absolute.toLowerCase() : absolute);
+  }
+
+  async trackFileActivity(absolute: string): Promise<void> {
+    this.tracking++;
+    try {
+      // Queue registrations under metadata first. The workspace lock is try-only, never
+      // waits on another writer, and is released before the tool starts.
+      await this.owned(async () => {
+        await this.guardCapture?.();
+        await workspaceWrite(this.files, async () => {
+          const digest = await this.activityDigest(absolute);
+          // An ordinary write through an alias could touch a different, unregistered name.
+          const st = await statOrAbsent(absolute);
+          if (st && (!st.isFile() || st.nlink !== 1)) throw new Error("Unsafe file activity target");
+          await this.assertNoForeignFileTransaction();
+          await this.lease.track(this.files, this.sessionDir, digest);
+        });
+      });
+    } finally { this.tracking--; }
+  }
+
+  async clearFileActivity(): Promise<void> {
+    // Queue behind admitted registrations even if none has reached disk yet.
+    if (!this.tracking && !this.lease.hasActivity) return;
+    await this.owned(() => this.lease.clearActivity(this.files, this.sessionDir));
+  }
+
+  async fileActivity(absolutes: readonly string[]): Promise<{ sessions: number; conflicts: string[] }> {
+    const paths = new Set(absolutes);
+    return this.run(async () => {
+      const wanted = new Map<string, string>();
+      for (const absolute of paths) wanted.set(await this.activityDigest(absolute), absolute);
+      return this.owned(async () => {
+        let sessions = 0;
+        const matches = new Set<string>();
+        for await (const dir of this.foreignSessions()) {
+          const lease = await inspectLease(this.files, dir);
+          if (!lease) continue;
+          if (lease.status === "closed") { assertIdleGuard(dir); continue; }
+          sessions++;
+          if (!wanted.size) continue;
+          for (const hash of lease.activity ?? []) {
+            const absolute = wanted.get(hash);
+            if (absolute !== undefined) matches.add(absolute);
+          }
+        }
+        return { sessions, conflicts: [...paths].filter(p => matches.has(p)) };
+      });
+    });
+  }
+
+  /** Hold withWorkspaceWrite across this check and the restore to exclude new registrations. */
+  async assertFilesIdle(absolutes: readonly string[], workspaceWide = false): Promise<void> {
+    if (workspaceWide) {
+      // A checkout can replace paths not present in the selected file snapshots.
+      return this.owned(async () => {
+        for await (const dir of this.foreignSessions()) {
+          const lease = await inspectLease(this.files, dir);
+          if (lease?.activity?.length) throw new FileActivityConflict(lease.activity.length);
+        }
+      });
+    }
+    const { conflicts } = await this.fileActivity(absolutes);
+    if (conflicts.length) throw new FileActivityConflict(conflicts.length);
   }
 
   /** A navigation retires redo without appending a marker that would change the destination leaf. */

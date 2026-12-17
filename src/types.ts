@@ -33,6 +33,8 @@ export interface FileChange {
   origin?: ChangeOrigin;
   /** Version 2 verifies the expected bytes of every write and edit in the chain. */
   proofVersion?: 2;
+  /** The preimage differs from the selected conversation branch after navigation. */
+  divergentBase?: true;
 }
 
 export function changeOrigin(file: FileChange): ChangeOrigin {

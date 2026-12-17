@@ -11,10 +11,13 @@
 - 调用 `/workspace-history undo`、`/workspace-history redo`、`/workspace-history diff` 的脚本和快捷键必须改用独立命令。升级后请检查是否有命令重名。
 - 设置页取代了旧的记录开关和语言命令。非交互客户端不能再通过旧命令修改设置。
 - 中断、纯问答或仅文件撤销后，不再自动撤销更早轮次的文件。即使在 `review` 下也必须交互确认目标轮次。非交互环境禁止跨轮写入，仍可预检。
+- 写入目标与其他会话的活动文件重叠时拒绝恢复。升级前请退出旧会话；不要混用不支持活动登记的版本。
 
 ### 新增
 
 - `/workspace-history settings` 支持编辑全部 23 项设置，提供本地覆盖、校验和确认。记录开关、模式和语言立即生效；高级设置需 `/reload`。
+- 会话模式仅驻留内存，工作区默认模式持久化。继承授权按版本重新核对，避免共享模式切回原值后旧会话静默恢复写入。
+- 新增 `/workspace-history check`、非联动导航后的文件核验、实际基线提示和跨会话工具活动保护。
 - 在简体中文（`zh`）和英文（`en`）之外增加繁体中文（`zh-Hant`）。设置页按简体 → 繁体 → 英文循环切换。
 - `fileRestore`、`conversationRestore` 和 `undoDefault` 分别控制文件恢复权限、对话导航权限和 `/undo` 的默认操作。纯问答也可仅撤销对话。
 - `projects` 可缩小 Android `repo` 采集范围。`/undo --files-only` 可用 `--path` 或 `--project` 选择本轮内的文件或子仓，重做只重放已撤销的部分。
@@ -49,12 +52,12 @@
 ### 移除
 
 - 移除 `shortCommands` 和撤销、重做、差异查看的长命令。扩展始终注册 `/undo`、`/redo`、`/diff`。
-- 移除 `on`、`off`、`lang`、`language` 子命令。`/workspace-history` 现仅接受 `settings`、`status`、`recover`。
+- 移除 `on`、`off`、`lang`、`language` 子命令。`/workspace-history` 现仅接受 `settings`、`status`、`check`、`recover`。
 
 ### 升级迁移
 
 1. **切换版本前**，在原会话中检查未完成的恢复事务。备份工作区和状态目录，关闭旧会话。不要让租约机制不兼容的版本同时写入，也不要在事务日志含 `pendingLink` 时降级。
-2. **更新快捷键和配置**，参见下表。本地覆盖优先于工作区设置。选择 `default` 可清除模式覆盖。
+2. **更新快捷键和配置**，参见下表。本地覆盖优先于工作区设置。临时会话模式可单独选择；两个模式入口的 `default` 分别清除各自的覆盖。
 3. **核对实际设置**：执行 `/workspace-history status`，确认范围和权限，再选择有可恢复文件的轮次，运行 `/diff --undo` 和 `/undo --files-only --dry-run`。
 
 | 旧配置或命令 | 现在的用法 |

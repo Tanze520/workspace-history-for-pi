@@ -9,7 +9,7 @@ Inspect, undo and redo file changes by conversation turn in Pi. Works in plain G
 - **Keep Git independent.** Ordinary file restores leave branches, commits and the index alone. Git rollback is off by default.
 
 > [!IMPORTANT]
-> The default `readonly` mode saves history but blocks restores by this extension. It does not stop the agent from editing files with `edit`, `write` or the shell. Snapshots do not replace backups.
+> The default `readonly` mode records history but blocks restores. It is not an agent sandbox. A failed activity registration can block a `write` or `edit` call; the extension does not intercept shell writes or external editors. Snapshots do not replace backups.
 
 ## Contents
 
@@ -78,7 +78,7 @@ Trust this test repository in the new interactive Pi session, then proceed in or
 | Step | Input | Expected result |
 | --- | --- | --- |
 | 1 | `/workspace-history status` | Recording is on and the trial repository is in scope |
-| 2 | `/workspace-history settings` | Select `direct`, confirm, then leave settings |
+| 2 | `/workspace-history settings` | Set **Session mode** to `direct`, confirm, then leave settings |
 | 3 | Change only the port in `server.conf` from 8080 to 9090. Do not commit. | Wait for the agent to finish the turn |
 | 4 | `/diff` | See `8080 → 9090` |
 | 5 | `/undo --files-only --dry-run` | Preview one replacement without writing |
@@ -143,13 +143,16 @@ For frequent undo and redo, skip the digest step. Permissions, current files and
 
 ### Switching modes
 
-Select a mode in `/workspace-history settings` to apply it to the current session immediately. `default` clears the local override; it is not a fourth mode. Precedence is **local override → workspace setting → `readonly`**. Older names `observer`, `restore` and `legacy` map to `readonly`, `review` and `direct`, respectively.
+In `/workspace-history settings`, **Session mode** applies only to the current session, in memory. Select `default` to inherit the workspace default. Exit, `/new`, a session switch, `/resume` or `/reload` resets the choice. Resuming retained history does not restore an old temporary grant.
 
-Both TUI and RPC ask for confirmation when the effective mode becomes `direct`, including by clearing an override. If the inherited mode changes while the menu is open, select again. If permissions or project scope no longer match the on-disk settings, writes are refused until `/reload`.
+**Workspace default** applies to new and inheriting sessions. Precedence: `config.json` → `.pi/settings.json` → `readonly`. Here `default` clears the persistent local override. Legacy names `observer`, `restore` and `legacy` map to `readonly`, `review` and `direct`.
+
+- Example: keep `review` as the workspace default, choose `direct` in terminal A and `readonly` in B. Neither temporary choice overwrites the other. New sessions still inherit `review`. The default is not a permission ceiling. Recording, project trust and restore permissions remain independent checks.
+- TUI and RPC require confirmation for `direct`, including by inheritance when clearing an override. Inheriting sessions recheck an external change on new turns, status, navigation and restore. They switch to read-only or pause writes rather than silently gain permissions. Even if the default cycles back, reselect session mode or run `/reload` to resume paused writes.
 
 ## 5. Commands
 
-**Jump to:** [`/diff`](#diff) · [`/undo`](#undo) · [`/redo`](#redo) · [`/tree`](#tree) · [Settings](#workspace-history-settings) · [Status](#workspace-history-status) · [Recovery](#workspace-history-recover)
+**Jump to:** [`/diff`](#diff) · [`/undo`](#undo) · [`/redo`](#redo) · [`/tree`](#tree) · [Settings](#workspace-history-settings) · [Status](#workspace-history-status) · [Check](#workspace-history-check) · [Recovery](#workspace-history-recover)
 
 `/undo`, `/redo` and `/diff` are standalone commands. There is no long form such as `/workspace-history undo`. Pi provides `/tree`. Enter the examples below in Pi, not in a shell.
 
@@ -261,15 +264,23 @@ Undo T3 → Undo T2 → Apply T4 → Apply T5
 - RPC and print have no such menu. If navigation occurs with sync enabled, files follow automatically after authorization and checks. Conflicts skip file restore with a warning.
 - Cancelled navigation writes no files. If file restore fails after navigation, the extension reports it; the conversation and worktree may temporarily disagree.
 
+**Navigation is not checkout.** If T1 edits `a.c` and T2 edits `b.c`, moving only the conversation back to T1 leaves `b.c` as edited. Ordinary navigation marks affected paths without an extra dialog. Before restore, the extension checks those paths. A mismatch elsewhere requires an interactive, files-only confirmation; it cannot trigger a combined conversation or Git restore. Target conflicts, unknown paths and capture gaps still block writes.
+
+A new turn on an older branch starts from the actual disk contents. If the known starting point differs from the conversation branch, the diff and preview warn you. Undo restores the actual preimage, not necessarily the parent conversation state.
+
 ### `/workspace-history settings`
 
 In the TUI, use `Tab` to switch pages, ↑↓ to select, `Enter` to edit and `Esc` to go back. In advanced settings, `r` clears an override and `Ctrl+U` clears input. Recording, mode and language apply immediately. Run `/reload` after saving advanced settings. RPC uses dialogs; print only displays settings.
 
 ### `/workspace-history status`
 
-Check recording, effective mode, language, untracked-file policy, tree sync, projects and root files, state directory, logical usage, branch history count, warnings and skipped projects. In particular, verify project scope before restoring.
+Inspect effective mode, workspace default, temporary override, recording, other open sessions, scope, usage and warnings. Switching modes does not clear history or redo. A new agent turn or successful independent navigation still invalidates redo.
 
-Status bar: `⟲ wh:N` counts turns with changes on this branch and `⚠git` marks Git changes in the latest turn. `⟲ wh:readonly` means read-only, `⟲ wh:off` means recording is off, and `⟲ wh` means no recorded changes yet.
+Example: `⟲ wh:direct* · 3 ↷1`. The star marks a temporary override. The counts are changed turns on this branch and pending redos. `⚠` marks paused inherited writes, `⚠git` a Git change in the latest turn, `⚠nav` paths pending verification. `⟲ wh:off` means recording is off.
+
+### `/workspace-history check`
+
+Inspect retained file paths in this session without writing them. The report counts matches, changes and unverified paths, and reports activity conflicts and a pending journal. It accounts for the current branch and undone files, rebuilding candidates on reopen. Checks are limited by file, path, byte and time budgets. This is not a whole-workspace guarantee. It does not repair files or move the conversation.
 
 ### `/workspace-history recover`
 
@@ -279,7 +290,7 @@ Inspect the workspace first, then resume the file journal in the **original sess
 
 ### Where settings come from
 
-1. **Local overrides:** the settings page saves to `config.json` in the workspace state directory. It takes precedence and does not edit the shared `.pi/settings.json`.
+1. **Local overrides:** except for session mode, the settings page saves to `config.json` in the workspace state directory. It takes precedence and does not edit the shared `.pi/settings.json`.
 2. **Workspace settings:** edit `workspaceHistoryForPi` in the Git or `repo` root's `.pi/settings.json`, even when starting in a subdirectory. Run `/reload` after manual edits.
 3. **Built-in defaults:** unset options use the tables below. Merge examples into the existing JSON rather than overwriting unrelated Pi settings.
 
@@ -296,7 +307,7 @@ Use positive integers for numeric settings. `Bytes` means bytes (1 MiB = 1048576
 | Key | Type | Default | Values or maximum | Purpose |
 | --- | --- | --- | --- | --- |
 | `enabled` | boolean | `true` | `true`, `false` | Record new turns; disabling this also blocks restores |
-| `mode` | string | `readonly` | `readonly`, `review`, `direct` | Restore permissions; see [modes](#4-modes) |
+| `mode` | string | `readonly` | `readonly`, `review`, `direct` | Workspace default; see [modes](#4-modes) |
 | `language` | string | Auto | `zh`, `zh-Hant`, `en` | Extension UI language |
 | `log` | boolean | `false` | `true`, `false` | Write `logs/workspace-history.log` (up to 1 MiB) |
 
@@ -502,6 +513,11 @@ These are the main paths. Logs, configuration and journals appear as needed. `tu
 
 `/new` starts a separate session. Use `/resume` to access retained history in an older session. Startup cleanup follows `retainSessions` and skips directories still in use.
 
+**Multiple terminals** share files, not session histories. With recording enabled, Pi `write` and `edit` targets in the workspace are registered by path digest in the existing `lease.json`, without activity filenames or content. There is no `session-config.json`. Claims last until settlement. Never remove an interrupted lease based on age; see offline maintenance below.
+
+- Restores refuse targets in use by another session. Disjoint files can be restored separately. Git rollback can affect other paths and is blocked by any registered peer edit. Observed overlapping tool writes are classified as mixed.
+- A busy restore lock, unsafe path, exhausted quota or damaged lease can prevent registration. Check the warning before retrying. Only cooperating sessions on compatible versions can detect each other. This cannot identify every shell, editor or external write and is not filesystem isolation.
+
 > [!WARNING]
 > The state directory may contain uncommitted source and sensitive content. Do not share it, commit it or let untrusted users write to it or its ancestors. Its `.gitignore` ignores everything inside, so cleaning ignored files can also delete history.
 
@@ -562,7 +578,7 @@ Offline `gc` can reconcile usage and reclaim verified unpublished journal stages
 
 | Question | What to check first |
 | --- | --- |
-| Why does `/undo` report read-only mode? | Check the effective mode with `/workspace-history status`. Local settings override the project file. |
+| Why does `/undo` report read-only mode? | Check the effective mode with `/workspace-history status`. Check session mode, the workspace default and any pause warning. |
 | Why is the conversation still there after undo? | Files-only undo leaves it in place. To move both next time, use `/undo --with-conversation` in `direct`. |
 | Why do `/diff` and `/diff --undo` show different turns? | The first follows conversation history; the second skips undone files. See the [port example](#diff). |
 | Why did files not follow `/tree`? | Check `direct`, `fileRestore`, `treeRestore` and history coverage. Enabling `conversationRestore` alone is not enough. |

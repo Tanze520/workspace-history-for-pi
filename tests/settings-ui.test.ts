@@ -32,13 +32,16 @@ async function withHarness<T>(opts: Omit<HarnessOptions, "cwd">, fn: (h: H, root
 }
 
 const USAGE = /用法：\/workspace-history settings\|status\|recover（撤销、重做、看差异直接用 \/undo \/redo \/diff/;
+const DOWN = "\x1b[B", UP = "\x1b[A", ENTER = "\r", ESC = "\x1b", CLEAR = "\x15";
 
 test("print 模式：settings 只读输出当前设置、配置预览和修改方法（含 config.json 路径）", async () => withHarness({ useCompatibilityDefaults: false }, async (h) => {
   await h.command("workspace-history", "settings");
   const text = logs(h);
   assert.match(text, /当前设置/);
   assert.match(text, /记录：开启/);
-  assert.match(text, /模式：readonly（只读）/);
+  assert.match(text, /当前生效模式：readonly（只读）/);
+  assert.match(text, /当前会话模式：readonly（只读）（继承工作区默认）/);
+  assert.match(text, /工作区默认模式：readonly（只读）（settings\.json 或默认值）/);
   assert.match(text, /语言：简体中文/);
   assert.match(text, /配置预览（下次 \/reload 生效）：.*treeRestore=false.*maxStateBytes=/);
   assert.match(text, /print 模式只读。修改：.*\/workspace-history settings.*立即生效.*本地 config\.json，下次 \/reload 生效/);
@@ -46,25 +49,25 @@ test("print 模式：settings 只读输出当前设置、配置预览和修改�
 }));
 
 test("RPC 模式：settings 用选择对话框逐项设置；切 direct 需确认；default 回落", async () => withHarness({ hasUI: true, mode: "rpc", useCompatibilityDefaults: false }, async (h) => {
-  h.choices.push("模式", "review（审查后写入）");
+  h.choices.push("工作区默认模式", "review（审查后写入）");
   await h.command("workspace-history", "settings");
   assert.equal(h.state()!.settings.mode, "review");
   assert.equal((await config(h)).mode, "review");
-  assert.match(logs(h), /已更新：模式 = review（审查后写入）/);
+  assert.match(logs(h), /已更新：工作区默认模式 = review（审查后写入）/);
 
-  h.choices.push("模式", "direct（直接执行）");
+  h.choices.push("工作区默认模式", "direct（直接执行）");
   h.confirms.push(false);
   await h.command("workspace-history", "settings");
   assert.equal(h.state()!.settings.mode, "review", "拒绝确认时保持原模式");
   assert.match(logs(h), /已取消，模式保持 review/);
 
-  h.choices.push("模式", "direct（直接执行）");
+  h.choices.push("工作区默认模式", "direct（直接执行）");
   h.confirms.push(true);
   await h.command("workspace-history", "settings");
   assert.equal(h.state()!.settings.mode, "direct");
   assert.equal((await config(h)).mode, "direct");
 
-  h.choices.push("模式", "default（按 settings.json）");
+  h.choices.push("工作区默认模式", "default（按 settings.json）");
   await h.command("workspace-history", "settings");
   assert.equal((await config(h)).mode, undefined, "default 清除标记");
   assert.equal(h.state()!.settings.mode, "readonly", "回落到默认");
@@ -90,6 +93,58 @@ test("RPC 模式：settings 用选择对话框逐项设置；切 direct 需确�
   assert.equal((await config(h)).enabled, false, "只选了设置项就取消，不改");
 }));
 
+test("RPC：当前会话只临时覆盖；直接选择和继承 direct 都需确认", async () => withHarness({ hasUI: true, mode: "rpc", useCompatibilityDefaults: false }, async (h) => {
+  const change = async (row: string, ...values: string[]) => {
+    h.choices.push(row, ...values);
+    await h.command("workspace-history", "settings");
+    assert.deepEqual(h.choices, []);
+  };
+  const prompts: string[] = [];
+  h.ctx.ui.confirm = async (title, message) => { prompts.push(title + "\n" + message); return h.confirms.shift() ?? false; };
+  const session = "当前会话模式", workspace = "工作区默认模式";
+  const review = "review（审查后写入）", direct = "direct（直接执行）", inherit = "default（继承工作区默认）";
+  const before = await config(h);
+  await change(session, review);
+  assert.equal(h.state()!.settings.mode, "review");
+  assert.deepEqual(await config(h), before);
+  assert.match(logs(h), /已更新：当前会话模式 = review（审查后写入）\n当前生效模式：review（审查后写入）/);
+  await change(session);
+  assert.equal(h.state()!.settings.mode, "review", "取消对话不清除会话覆盖");
+  assert.equal(prompts.length, 0);
+
+  h.confirms.push(true);
+  await change(workspace, direct);
+  const saved = await config(h);
+  assert.equal(saved.mode, "direct");
+  assert.equal(Object.hasOwn(saved, "sessionMode"), false);
+  assert.equal(h.state()!.settings.mode, "review");
+  assert.match(logs(h), /已更新：工作区默认模式 = direct（直接执行）\n当前生效模式：review（审查后写入）/);
+  assert.match(prompts[0], /工作区默认模式.*direct/);
+
+  for (const value of [direct, inherit]) {
+    h.confirms.push(false, true);
+    await change(session, value);
+    assert.equal(h.state()!.settings.mode, "review");
+    assert.deepEqual(h.confirms, [true]);
+    assert.match(prompts.at(-1)!, /当前会话模式.*direct/);
+    assert.ok(prompts.at(-1)!.includes(value));
+    await change(session, value);
+    assert.deepEqual(h.confirms, []);
+    assert.equal(h.state()!.settings.mode, "direct");
+    assert.equal(h.state()!.sessionMode, value === direct ? "direct" : undefined);
+    await change(session, review);
+    assert.equal(h.state()!.settings.mode, "review");
+    assert.deepEqual(await config(h), saved);
+  }
+  await change(workspace, "default（按 settings.json）");
+  assert.equal((await config(h)).mode, undefined);
+  assert.equal(h.state()!.settings.mode, "review");
+  await change(session, inherit);
+  assert.equal(h.state()!.settings.mode, "readonly");
+  assert.equal(h.state()!.sessionMode, undefined);
+  assert.equal(prompts.length, 5, "非 direct 不弹出确认");
+}));
+
 test("TUI 页面：改记录、改模式立即生效并写入 config.json；Esc 关闭", async () => withHarness({ hasUI: true }, async (h) => {
   // Compatibility defaults inject mode=direct the way settings.json would; the flag written here must outrank it.
   const page = h.mountCustom();
@@ -111,14 +166,14 @@ test("TUI 页面：改记录、改模式立即生效并写入 config.json；Esc 
   await until(async () => (await config(h)).enabled === true, "enabled flag");
   await shows(page, /记录\s+开启/);
 
-  page.input("\x1b[B"); // Select the mode row.
+  page.input(DOWN); page.input(DOWN); // Select the workspace default.
   page.input("\r"); // Without a local override, the menu starts on default.
-  await shows(page, /选择模式/);
+  await shows(page, /选择模式 · 工作区默认模式/);
   await shows(page, /default（按 settings\.json）/);
   page.input("\x1b[A"); page.input("\x1b[A"); // Move up from default through direct to review.
   page.input("\r");
   await until(async () => (await config(h)).mode === "review", "mode flag");
-  await shows(page, /→ 模式\s+review（审查后写入）/);
+  await shows(page, /→ 工作区默认模式\s+review（审查后写入）/);
   assert.equal(h.state()!.settings.mode, "review", "同一会话内按新模式执行，未被「权限范围已变更」拦下");
 
   // Files-only undo in the same session follows the new mode.
@@ -133,7 +188,7 @@ test("TUI 页面：改记录、改模式立即生效并写入 config.json；Esc 
 test("TUI 页面：选 direct 要再按一次 Enter；移开即撤销待确认；Tab 切到可滚动的本地配置", async () => withHarness({ hasUI: true, useCompatibilityDefaults: false }, async (h) => {
   const page = h.mountCustom();
   await h.command("workspace-history", "settings");
-  page.input("\x1b[B"); // Select the mode row.
+  page.input(DOWN); page.input(DOWN); // Select the workspace default.
   page.input("\r"); // No local override: start on default.
   assert.match(page.text(), /→ default（按 settings\.json）/);
   page.input("\x1b[A"); // Move up one row to direct.
@@ -147,7 +202,7 @@ test("TUI 页面：选 direct 要再按一次 Enter；移开即撤销待确认�
   assert.match(page.text(), /再按 Enter 确认/);
   page.input("\r"); // The second Enter saves direct mode.
   await until(async () => (await config(h)).mode === "direct", "mode flag");
-  await shows(page, /→ 模式\s+direct（直接执行）/);
+  await shows(page, /→ 工作区默认模式\s+direct（直接执行）/);
   assert.equal(h.state()!.settings.mode, "direct");
   assert.doesNotMatch(page.text(), /选择模式/, "菜单关闭");
 
@@ -172,10 +227,72 @@ test("TUI 页面：选 direct 要再按一次 Enter；移开即撤销待确认�
   assert.equal(page.closed(), 1);
 }));
 
+test("TUI：会话菜单独立选中和确认，修改工作区默认不覆盖临时模式", async () => withHarness({ hasUI: true, useCompatibilityDefaults: false }, async (h) => {
+  const page = h.mountCustom();
+  const before = await config(h);
+  await h.command("workspace-history", "settings");
+  page.input(DOWN);
+  assert.match(page.text(), /→ 当前会话模式\s+readonly（只读） · 继承工作区默认/);
+  assert.match(page.text(), /来源：继承工作区默认/);
+  page.input(" ");
+  assert.match(page.text(), /选择模式 · 当前会话模式/);
+  assert.match(page.text(), /→ default（继承工作区默认）\s+readonly/);
+  assert.doesNotMatch(page.text(), /default（按 settings\.json）/);
+  page.input(UP); page.input(ENTER);
+  assert.match(page.text(), /再按 Enter 确认/);
+  assert.equal(h.state()!.settings.mode, "readonly");
+  page.input(UP);
+  assert.doesNotMatch(page.text(), /再按 Enter 确认/);
+  page.input(DOWN); page.input(ENTER); page.input(ENTER);
+  page.input(DOWN); page.input(ESC); // Ignore input while the model saves and refreshes.
+  assert.equal(page.closed(), 0);
+  await shows(page, /→ 当前会话模式\s+direct（直接执行） · 仅本会话/);
+  assert.equal(h.state()!.settings.mode, "direct");
+  assert.match(page.text(), /工作区默认模式\s+readonly（只读）/);
+  assert.deepEqual(await config(h), before);
+
+  page.input(ENTER);
+  assert.match(page.text(), /→ direct（直接执行）/);
+  page.input(UP); page.input(ENTER);
+  await shows(page, /→ 当前会话模式\s+review（审查后写入） · 仅本会话/);
+  page.input(DOWN); page.input(ENTER);
+  assert.match(page.text(), /→ default（按 settings\.json）/);
+  page.input(UP); page.input(ENTER);
+  assert.match(page.text(), /再按 Enter 确认/);
+  assert.deepEqual(await config(h), before);
+  page.input(ENTER);
+  await shows(page, /→ 工作区默认模式\s+direct（直接执行）/);
+  const saved = await config(h);
+  assert.equal(saved.mode, "direct");
+  assert.equal(Object.hasOwn(saved, "sessionMode"), false);
+  assert.match(page.text(), /当前生效模式：review（审查后写入）/);
+  assert.match(page.text(), /当前会话模式\s+review（审查后写入） · 仅本会话/);
+  page.input(ENTER);
+  assert.match(page.text(), /→ direct（直接执行）/);
+  page.input(ESC); page.input(UP);
+
+  for (const answer of [ESC, ENTER]) {
+    page.input(ENTER);
+    assert.match(page.text(), /→ review（审查后写入）/);
+    page.input(DOWN); page.input(DOWN);
+    assert.match(page.text(), /→ default（继承工作区默认）\s+direct/);
+    page.input(ENTER);
+    assert.match(page.text(), /再按 Enter 确认/);
+    assert.equal(h.state()!.settings.mode, "review");
+    page.input(answer);
+  }
+  await shows(page, /→ 当前会话模式\s+direct（直接执行） · 继承工作区默认/);
+  assert.equal(h.state()!.settings.mode, "direct");
+  assert.equal(h.state()!.sessionMode, undefined);
+  assert.deepEqual(await config(h), saved);
+  page.input("q");
+  assert.equal(page.closed(), 1);
+}));
+
 test("TUI 页面：语言按 简体 → 繁体 → 英文 循环，页面文案随之切换；记录仍在", async () => withHarness({ hasUI: true, useCompatibilityDefaults: false }, async (h) => {
   const page = h.mountCustom();
   await h.command("workspace-history", "settings");
-  page.input("\x1b[B"); page.input("\x1b[B"); // Select the language row.
+  page.input(DOWN); page.input(DOWN); page.input(DOWN); // Select the language row.
   page.input(" "); // Space also advances from Simplified to Traditional Chinese.
   await shows(page, /Workspace history 設定/);
   assert.equal((await config(h)).language, "zh-Hant");
@@ -186,6 +303,8 @@ test("TUI 页面：语言按 简体 → 繁体 → 英文 循环，页面文案�
   assert.equal((await config(h)).language, "en");
   assert.match(page.text(), /English/);
   assert.match(page.text(), /Switches/);
+  assert.match(page.text(), /Session mode\s+readonly \(view only\)/);
+  assert.match(page.text(), /Workspace default\s+readonly \(view only\)/);
 }));
 
 /** The real pi-tui component and RPC flow, with no storage or session needed. */
@@ -220,7 +339,50 @@ function localSettings(mode: "tui" | "rpc", rows: SettingsFileRow[]) {
 const tree: SettingsFileRow = { key: "treeRestore", value: "false", gloss: "/tree", options: ["false", "true"], risky: true };
 const bytes: SettingsFileRow = { key: "maxFileBytes", value: "1 KiB", raw: "1024", gloss: "bytes" };
 const files: SettingsFileRow = { key: "rootFiles", value: "none", raw: "[]", gloss: "paths", risky: true };
-const DOWN = "\x1b[B", UP = "\x1b[A", ENTER = "\r", ESC = "\x1b", CLEAR = "\x15";
+
+test("RPC：兼容旧模型，按弹出时的继承值提交；print 分列生效、临时和共享模式", async () => {
+  const { h, ctx, model, open, writes } = localSettings("rpc", []);
+  const view = await model.view();
+  view.mode = "review";
+  view.modeFromFlag = true;
+  view.workspaceMode = "readonly";
+  model.view = async () => view;
+  const menus: string[][] = [];
+  ctx.ui.select = async (_title, options) => {
+    menus.push(options);
+    if (options.includes("default（继承工作区默认）")) view.defaultMode = "direct";
+    if (options.includes("default（按 settings.json）")) view.workspaceMode = "direct";
+    return h.choices.shift();
+  };
+  await open();
+  assert.deepEqual(menus[0], ["记录", "工作区默认模式", "语言"]);
+
+  const calls: [string, ...Parameters<SettingsModel["setMode"]>][] = [];
+  model.setSessionMode = async (...args) => { calls.push(["session", ...args]); };
+  model.setMode = async (...args) => { calls.push(["workspace", ...args]); };
+  h.choices.push("当前会话模式", "default（继承工作区默认）");
+  await open();
+  assert.deepEqual(menus[1], ["记录", "当前会话模式", "工作区默认模式", "语言"]);
+  assert.deepEqual(menus[2], ["readonly（只读）", "review（审查后写入）", "direct（直接执行）", "default（继承工作区默认）"]);
+  h.choices.push("工作区默认模式", "default（按 settings.json）");
+  await open();
+  h.choices.push("当前会话模式", "default（继承工作区默认）");
+  h.confirms.push(true);
+  await open();
+  assert.deepEqual(calls, [
+    ["session", undefined, false, "review"],
+    ["workspace", undefined, false, "readonly"],
+    ["session", undefined, true, "direct"],
+  ]);
+  assert.deepEqual(writes, []);
+
+  view.sessionMode = "review";
+  await openSettings({ ...ctx, mode: "print" }, model);
+  const summary = h.log.at(-1)!.message;
+  assert.match(summary, /当前生效模式：review（审查后写入）/);
+  assert.match(summary, /当前会话模式：review（审查后写入）（仅本会话）/);
+  assert.match(summary, /工作区默认模式：direct（直接执行）（config\.json/);
+});
 
 test("本地配置 TUI：布尔值、枚举、取消及敏感项写入和重置都在原弹层内确认", async () => {
   const { h, ctx, open, writes, views } = localSettings("tui", [tree, { key: "untrackedFiles", value: "no", gloss: "files", options: ["no", "agent", "normal", "all"] }]);
@@ -383,10 +545,10 @@ test("标记优先级与多会话：切到 review 后未重载的旧会话被拒
     assert.equal(h.state()!.settings.mode, "review", "初始来自 settings.json");
     const page = h.mountCustom();
     await h.command("workspace-history", "settings");
-    page.input("\x1b[B"); page.input("\r"); // No override: the menu opens on default.
+    page.input(DOWN); page.input(DOWN); page.input(ENTER); // No override: the menu opens on default.
     page.input("\x1b[A"); page.input("\x1b[A"); page.input("\x1b[A"); page.input("\r"); // Move up to readonly.
     await until(async () => (await config(h)).mode === "readonly", "mode flag");
-    await shows(page, /→ 模式\s+readonly（只读）/);
+    await shows(page, /→ 工作区默认模式\s+readonly（只读）/);
     assert.equal(h.state()!.settings.mode, "readonly");
 
     // A session that started on another mode is refused writes until it reloads.
@@ -400,10 +562,10 @@ test("标记优先级与多会话：切到 review 后未重载的旧会话被拒
 
     // default clears the flag and falls back to settings.json.
     await h.command("workspace-history", "settings");
-    page.input("\x1b[B"); page.input("\r"); // The saved override selects readonly on entry.
+    page.input(DOWN); page.input(DOWN); page.input(ENTER); // The saved override selects readonly on entry.
     page.input("\x1b[B"); page.input("\x1b[B"); page.input("\x1b[B"); page.input("\r"); // Clear the override.
     await until(async () => (await config(h)).mode === undefined, "flag cleared");
-    await shows(page, /→ 模式\s+review（审查后写入）/);
+    await shows(page, /→ 工作区默认模式\s+review（审查后写入）/);
     assert.equal(h.state()!.settings.mode, "review", "回落到 settings.json");
   } finally {
     await stale.fire("session_shutdown", {});
@@ -417,7 +579,7 @@ test("TUI: default resolving to direct requires confirmation; cancellation leave
     await write(root, ".pi/settings.json", JSON.stringify({ workspaceHistoryForPi: { mode: "direct" } }));
     const page = h.mountCustom();
     await h.command("workspace-history", "settings");
-    page.input(DOWN); page.input(ENTER); page.input(ENTER);
+    page.input(DOWN); page.input(DOWN); page.input(ENTER); page.input(ENTER);
     assert.match(page.text(), /再按 Enter 确认/);
     assert.equal(h.state()!.settings.mode, "readonly");
     page.input(ESC);
@@ -431,12 +593,12 @@ test("RPC: clearing readonly over a direct default requires approval, even in a 
   withHarness({ mode: "rpc", hasUI: true, useCompatibilityDefaults: false }, async (h, root) => {
     const other = await createHarness({ cwd: root, sessionId: "other", mode: "rpc", hasUI: true, useCompatibilityDefaults: false });
     try {
-      other.choices.push("模式", "readonly（只读）");
+      other.choices.push("工作区默认模式", "readonly（只读）");
       await other.command("workspace-history", "settings");
       assert.equal((await config(h)).mode, "readonly");
       for (const target of ["default（按 settings.json）", "direct（直接执行）"]) {
         h.confirms.push(false);
-        h.choices.push("模式", target);
+        h.choices.push("工作区默认模式", target);
         await h.command("workspace-history", "settings");
         assert.equal((await config(h)).mode, "readonly");
         assert.equal(h.confirms.length, 0);
@@ -447,7 +609,7 @@ test("RPC: clearing readonly over a direct default requires approval, even in a 
 test("RPC: a changed default between selection and save fails closed", async () =>
   withHarness({ mode: "rpc", hasUI: true, useCompatibilityDefaults: false }, async (h, root) => {
     h.ctx.ui.select = async (_title, options) => {
-      if (options.includes("模式")) return "模式";
+      if (options.includes("工作区默认模式")) return "工作区默认模式";
       await write(root, ".pi/settings.json", JSON.stringify({ workspaceHistoryForPi: { mode: "direct" } }));
       return "default（按 settings.json）";
     };
@@ -460,11 +622,11 @@ test("改为 readonly 后当前会话立即停止写入，/diff 仍可用", asyn
   await h.runTurn("edit", () => write(root, "a.c", "agent\n"));
   const page = h.mountCustom();
   await h.command("workspace-history", "settings");
-  page.input("\x1b[B"); page.input("\r"); // Open the mode menu on default.
+  page.input(DOWN); page.input(DOWN); page.input(ENTER); // Open the mode menu on default.
   page.input("\x1b[A"); page.input("\x1b[A"); page.input("\x1b[A"); page.input("\r"); // Apply readonly.
   await until(async () => (await config(h)).mode === "readonly", "mode flag");
-  await shows(page, /→ 模式\s+readonly（只读）/);
-  assert.equal(h.status, "⟲ wh:readonly");
+  await shows(page, /→ 工作区默认模式\s+readonly（只读）/);
+  assert.equal(h.status, "⟲ wh:readonly · 1 ↷0");
   await h.command("undo", "--files-only");
   assert.match(logs(h), /readonly 模式只允许记录、diff 和 dry-run/);
   assert.equal(await read(root, "a.c"), "agent\n");

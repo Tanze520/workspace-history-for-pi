@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
-import type { Store } from "./store.ts";
+import { FileActivityConflict, type Store } from "./store.ts";
 import { validatePendingLink } from "./store-records.ts";
 import { changeOrigin, ROOT_FILES_REL, type Conflict, type Content, type FileChange, type FileOp, type PlanStep, type Project, type RestoreJournal, type RestoreSummary, type Scope, type TurnRecord } from "./types.ts";
 import { getLang, t } from "./i18n.ts";
@@ -197,6 +197,19 @@ async function current(op: Address, scope: Scope, pin?: PendingLink): Promise<St
   return fingerprint(op, abs, st);
 }
 
+/** Read only authenticated historical paths and avoid hashing replacements of a different size. */
+export async function matchesSnapshot(scope: Scope, project: string, file: FileChange, before: boolean): Promise<boolean> {
+  const op = { project, path: file.path };
+  const ref = before ? file.before : file.after;
+  const expected = stateOf(ref, before ? file.beforeType : file.afterType, before ? file.modeBefore : file.modeAfter);
+  const abs = await checkedAbs(op, scope);
+  const st = await statLeaf(abs);
+  if (!st) return expected === null;
+  if (st.nlink !== 1n || (!st.isFile() && !st.isSymbolicLink())) throw conflict(op);
+  if (!ref || (st.isFile() && st.size !== BigInt(ref.size))) return false;
+  return same(await fingerprint(op, abs, st), expected);
+}
+
 async function fingerprint(op: Address, abs: string, st: BigIntStats): Promise<NonNullable<State>> {
   let value: State;
   if (st.isSymbolicLink()) {
@@ -306,6 +319,20 @@ async function inspect(ops: Op[], scope: Scope, done: number, policy: "strict" |
     conflicts.push({ project: p.op.project, path: p.op.path, reason: mismatch(cur, p.frontier) });
   }
   return conflicts;
+}
+
+/** Check before moving the conversation as well as inside the final write lock. */
+export async function assertIdleTargets(store: Store, scope: Scope, steps: PlanStep[], git = false): Promise<void> {
+  if (!steps.length && !git) return;
+  return assertIdleOps(store, scope, stepOps(steps), git);
+}
+
+async function assertIdleOps(store: Store, scope: Scope, ops: Address[], git = false): Promise<void> {
+  try { await store.assertFilesIdle(ops.map(op => resolveOpAbs(op, scope)), git); }
+  catch (error) {
+    if (error instanceof FileActivityConflict) throw new Error(t("activity.conflict", { n: error.count }));
+    throw error;
+  }
 }
 
 export async function checkSteps(steps: PlanStep[], scope: Scope): Promise<Conflict[]> {
@@ -549,6 +576,7 @@ export async function applySteps(steps: PlanStep[], scope: Scope, store: Store, 
   return store.withWorkspaceWrite(async () => {
     if (await store.readJournal()) throw new Error(t("recover.pending"));
     const ops = stepOps(steps);
+    await assertIdleOps(store, scope, ops);
     await preflight(ops, scope, store, 0, options.allowAlreadyWritten ? "checkout" : "strict");
     if (!ops.length) return emptySummary();
     const journal: RestoreJournal = options.compensateOnFailure
@@ -581,9 +609,13 @@ export async function recoverJournal(store: Store, scope: Scope, commit?: FileCo
     if (j.version === 3) {
       if (!j.txId || (j.phase !== "apply" && j.phase !== "compensating") || ops.some((op) => op.rescue === undefined)) throw new Error(t("restore.legacyJournal"));
       await verifyBlobs(store, ops);
-      if (j.phase === "compensating") return compensate(store, scope, { ...j, ops }, ops);
+      if (j.phase === "compensating") {
+        await assertIdleOps(store, scope, ops);
+        return compensate(store, scope, { ...j, ops }, ops);
+      }
     }
     await preflight(ops, scope, store, j.done, "recovery", j.pendingLink);
+    await assertIdleOps(store, scope, ops);
     // A v2 journal without txId is safe only while this workspace lease stays held (no release/re-begin gap).
     return execute(store, scope, { ...j, ops }, ops, true, commit);
   });

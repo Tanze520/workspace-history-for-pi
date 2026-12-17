@@ -9,7 +9,7 @@
 - **独立控制 Git**：普通文件恢复不改变分支、提交或暂存区。Git 回退默认关闭。
 
 > [!IMPORTANT]
-> 默认 `readonly` 会保存历史，但不允许本扩展执行恢复。它不限制 Agent 使用 `edit`、`write` 或 shell 修改文件。快照不能替代备份。
+> 默认 `readonly` 保存历史，但不允许扩展执行恢复。它不是 Agent 的只读沙箱。文件活动登记失败时，扩展可能拒绝本次 `write` 或 `edit`；它不拦截 shell 和外部编辑器。快照不能替代备份。
 
 ## 目录
 
@@ -78,7 +78,7 @@ pi install /absolute/path/to/workspace-history-for-pi
 | 步骤 | 输入 | 预期结果 |
 | --- | --- | --- |
 | 1 | `/workspace-history status` | 确认记录已开启，范围是测试仓库 |
-| 2 | `/workspace-history settings` | 将模式改为 `direct` 并确认，退出设置页 |
+| 2 | `/workspace-history settings` | 将当前会话模式改为 `direct` 并确认，退出设置页 |
 | 3 | 请只把 `server.conf` 中的端口从 8080 改成 9090，不要提交。 | 等 Agent 完成本轮 |
 | 4 | `/diff` | 看到 `8080 → 9090` |
 | 5 | `/undo --files-only --dry-run` | 检查到一次文件替换，文件未变 |
@@ -143,13 +143,16 @@ pi install /absolute/path/to/workspace-history-for-pi
 
 ### 切换模式
 
-在 `/workspace-history settings` 中选择模式，当前会话立即生效。选择 `default` 是清除本地覆盖，不是第四种模式。优先级是**本地覆盖 → 工作区配置 → `readonly`**。旧名 `observer`、`restore`、`legacy` 分别对应 `readonly`、`review`、`direct`。
+在 `/workspace-history settings` 中，**当前会话模式**只影响本次会话，不写磁盘。选 `default` 继承工作区默认模式。退出、`/new`、切换会话、`/resume` 或 `/reload` 后重新读取默认值。恢复旧会话的历史不会恢复旧的临时授权。
 
-TUI 和 RPC 都按最终生效的模式确认权限：直接选择或清除覆盖后回落到 `direct`，都需再次确认。若菜单打开期间继承值改变，请重新选择。会话权限或项目范围与磁盘配置不一致时，扩展拒绝写入，请先 `/reload`。
+**工作区默认模式**供新会话和未设置临时模式的会话使用。优先级是 `config.json` → `.pi/settings.json` → `readonly`。这里的 `default` 只清除本地持久覆盖。旧名 `observer`、`restore`、`legacy` 分别对应 `readonly`、`review`、`direct`。
+
+- 例：工作区默认 `review`，终端 A 临时选 `direct`、B 临时选 `readonly`。A、B 的临时选择互不覆盖，新会话仍继承 `review`。工作区默认值不是权限上限，独立的记录开关、项目信任和恢复权限仍然有效。
+- TUI 和 RPC 直接选择或清除覆盖后回落到 `direct` 都要二次确认。其他终端更改默认值后，继承会话在新轮次、状态查询、导航或恢复前复核，切换到只读或暂停写入，不自动获得更高权限。即使默认值改回原值，也要在设置页重新选择会话模式或执行 `/reload` 才能解除暂停。
 
 ## 5. 命令参考
 
-**速查：** [`/diff`](#diff) · [`/undo`](#undo) · [`/redo`](#redo) · [`/tree`](#tree) · [设置](#workspace-history-settings) · [状态](#workspace-history-status) · [恢复中断事务](#workspace-history-recover)
+**速查：** [`/diff`](#diff) · [`/undo`](#undo) · [`/redo`](#redo) · [`/tree`](#tree) · [设置](#workspace-history-settings) · [状态](#workspace-history-status) · [一致性核验](#workspace-history-check) · [恢复中断事务](#workspace-history-recover)
 
 `/undo`、`/redo`、`/diff` 是独立命令，没有 `/workspace-history undo` 等长名称。`/tree` 由 Pi 提供。以下示例在 Pi 中输入，不是在 shell 中执行。
 
@@ -261,15 +264,23 @@ T1 ─┬─ T2 ─ T3    当前分支
 - RPC 和 print 没有此选择菜单。若触发导航且已开启联动，授权和检查通过后自动同步，冲突时提示并跳过文件恢复。
 - 导航取消时不写文件。若对话已移动而随后文件恢复失败，扩展会提示；对话和工作区可能暂时不一致。
 
+**跳转不等于检出。** 例如 T1 改 `a.c`、T2 改 `b.c`，只退对话到 T1 并不会撤回 `b.c`。扩展只标记相关路径，普通导航不增加确认框。后续恢复前按需核验；如发现其他路径不同步，仅允许交互确认后的目标文件恢复，不自动组合对话或 Git 操作。目标文件冲突、无法核验或跨越采集缺口时仍拒绝写入。
+
+从旧节点发起新一轮时，文件快照以真实磁盘为准。若已知的起点与对话分支不同，差异和预检会提示。撤销该轮恢复的是实际修改前的内容，不保证等于对话父节点。
+
 ### `/workspace-history settings`
 
 在 TUI 用 `Tab` 切换页面、↑↓ 选择、`Enter` 编辑、`Esc` 返回。高级设置中用 `r` 清除本地覆盖、`Ctrl+U` 清空输入。记录开关、模式、语言立即生效；高级设置保存后执行 `/reload`。RPC 使用选择和输入框，print 只能查看。
 
 ### `/workspace-history status`
 
-查看记录开关、实际模式、语言、未跟踪文件策略、树联动、仓库范围和根文件、状态目录、逻辑用量、分支记录数、警告及跳过的子仓。恢复前尤其要核对仓库范围。
+查看实际模式、工作区默认值、临时覆盖、记录开关、其他未关闭的会话、仓库范围、配额和最近警告。模式切换本身不会清空历史和重做；新的 Agent 轮次或成功的独立导航仍会使重做失效。
 
-状态栏：`⟲ wh:N` 表示当前分支有 N 轮变化，`⚠git` 表示最近一轮涉及 Git。`⟲ wh:readonly` 表示只读，`⟲ wh:off` 表示记录已关，`⟲ wh` 表示尚无变化记录。
+状态栏示例：`⟲ wh:direct* · 3 ↷1`。`*` 表示临时覆盖，数字分别为分支变化轮次和待重做数，`⚠` 表示继承写入暂停，`⚠git` 表示最近一轮涉及 Git，`⚠nav` 表示有历史路径待核验。`⟲ wh:off` 表示记录已关。
+
+### `/workspace-history check`
+
+只读核验本会话保留的文件路径，显示一致、不一致、未核验数量，以及活动冲突和未完成的恢复日志。核验考虑当前分支及已撤销的文件；重启后从保留记录重建候选范围。它受文件、路径、字节与时间预算限制，不是整个工程的完整性证明，也不会修复文件或移动对话。
 
 ### `/workspace-history recover`
 
@@ -279,7 +290,7 @@ T1 ─┬─ T2 ─ T3    当前分支
 
 ### 配置位置与生效时间
 
-1. **本地覆盖**：设置页将值写到工作区状态目录的 `config.json`，优先级最高，不改共享的 `.pi/settings.json`。
+1. **本地覆盖**：除临时会话模式外，设置页将值写到工作区状态目录的 `config.json`，优先级最高，不改共享的 `.pi/settings.json`。
 2. **工作区配置**：在 Git 仓库根或 `repo` 根的 `.pi/settings.json` 中编辑 `workspaceHistoryForPi`，即使从子目录启动也使用该根目录。手动修改后执行 `/reload`。
 3. **内置默认值**：未覆盖的项按下表生效。将示例合并进已有 JSON，不要覆盖其他 Pi 设置。
 
@@ -296,7 +307,7 @@ T1 ─┬─ T2 ─ T3    当前分支
 | 配置项 | 类型 | 默认值 | 可选值或上限 | 作用 |
 | --- | --- | --- | --- | --- |
 | `enabled` | 布尔值 | `true` | `true`、`false` | 记录新轮次；关闭后不能执行恢复 |
-| `mode` | 字符串 | `readonly` | `readonly`、`review`、`direct` | 扩展恢复权限，见[运行模式](#4-运行模式) |
+| `mode` | 字符串 | `readonly` | `readonly`、`review`、`direct` | 工作区默认模式，见[运行模式](#4-运行模式) |
 | `language` | 字符串 | 自动 | `zh`、`zh-Hant`、`en` | 扩展界面语言 |
 | `log` | 布尔值 | `false` | `true`、`false` | 写入 `logs/workspace-history.log`（最多 1 MiB） |
 
@@ -502,6 +513,11 @@ workspace-history-for-pi/
 
 `/new` 创建独立会话；`/resume` 回到旧会话可查看保留的历史。启动清理时按 `retainSessions` 保留会话，跳过仍在使用的目录。
 
+**多个终端**共享工作区文件，但各自维护会话历史。启用记录时，扩展将工作区内 Pi `write`、`edit` 触及的路径摘要登记到已有 `lease.json`，不保存活动文件名或内容，不创建 `session-config.json`。登记持续至轮次结算；异常退出后不得按时间删除租约，参见下方离线维护。
+
+- 其他会话正在使用目标文件时，恢复会被拒绝；不相交的文件可独立恢复。Git 回退可能影响计划外路径，因此任何已登记的其他会话写入都会阻止它。观察到的工具重叠按混合修改记录。
+- 恢复锁忙、路径不安全、配额不足或租约异常可能导致工具登记失败，先核对提示再重试。只有使用兼容版本的协作会话才能相互感知；这不能识别所有 Bash、编辑器或外部进程的写入，也不是文件系统隔离。
+
 > [!WARNING]
 > 状态目录可能包含未提交的源码和敏感内容。不要共享、提交或允许不可信用户写入它和上级目录。目录自带忽略所有内容的 `.gitignore`，清理被 Git 忽略的文件也可能删掉历史。
 
@@ -562,7 +578,7 @@ workspace-history-for-pi/
 
 | 问题 | 先检查什么 |
 | --- | --- |
-| `/undo` 提示只读？ | 用 `/workspace-history status` 查看实际模式。设置页的本地覆盖优先于项目配置。 |
+| `/undo` 提示只读？ | 用 `/workspace-history status` 查看实际模式。核对会话模式、工作区默认值和暂停提示。 |
 | 为什么文件撤销后对话还在？ | 仅文件撤销不移动对话。下次若想一起退回，用 `direct` 的 `/undo --with-conversation`。 |
 | `/diff` 和 `/diff --undo` 显示不同轮次？ | 前者按对话分支查历史，后者跳过已撤销的文件。见[端口示例](#diff)。 |
 | `/tree` 导航后文件没变？ | 检查 `direct`、`fileRestore`、`treeRestore` 和跨越的历史是否完整。仅开启 `conversationRestore` 不够。 |

@@ -5,6 +5,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { errno, optional, StoreFiles } from "./store-fs.ts";
+import { reserveSpace } from "./store-limits.ts";
+import { decode, SHA } from "./store-records.ts";
 
 /* Node >=22.19 ships SQLite. BEGIN EXCLUSIVE on a private empty file gives us an OS lock
  * with process-death release, no PID/mtime guesses and no stale-lock unlink race. No SQL
@@ -62,11 +64,12 @@ export async function metadata<T>(files: StoreFiles, fn: () => Promise<T>): Prom
   } finally { release(); if (queues.get(key) === current) queues.delete(key); }
 }
 
-interface WriteContext { key: string; active: boolean; legacy: Map<string, string>; child?: Promise<unknown> }
+interface WriteContext { files: StoreFiles; active: boolean; legacy: Map<string, string>; child?: Promise<unknown> }
 const writes = new AsyncLocalStorage<WriteContext>();
 export function writeContext(files: StoreFiles): WriteContext | undefined {
   const ctx = writes.getStore();
-  return ctx?.active && ctx.key === files.root ? ctx : undefined;
+  // Another session on the same async chain must not inherit the writer's admission.
+  return ctx?.active && ctx.files === files ? ctx : undefined;
 }
 
 async function inFrame<T>(ctx: WriteContext, fn: () => Promise<T>): Promise<T> {
@@ -82,18 +85,20 @@ export async function workspaceWrite<T>(files: StoreFiles, fn: () => Promise<T>)
   if (parent) {
     // A child may re-enter, but concurrent siblings are not one sequential transaction.
     if (parent.child) throw new Busy(`Workspace write lock busy in another async branch: ${files.root}`);
-    const frame: WriteContext = { key: parent.key, active: true, legacy: parent.legacy };
+    const frame: WriteContext = { files, active: true, legacy: parent.legacy };
     const task = Promise.resolve().then(() => inFrame(frame, fn));
     parent.child = task;
     try { return await task; } finally { delete parent.child; }
   }
   await files.directory(files.root);
   const guard = acquire(path.join(files.root, "workspace.lock"), true); // contention is an immediate refusal
-  try { return await inFrame({ key: files.root, active: true, legacy: new Map() }, fn); }
+  try { return await inFrame({ files, active: true, legacy: new Map() }, fn); }
   finally { guard.release(); }
 }
 
-interface Lease { version: 1; status: "open" | "closed"; token: string; guard: string; at: number }
+// Even a full list fits comfortably within the existing small metadata read limit.
+const MAX_ACTIVITY = 4096;
+interface Lease { version: 1; status: "open" | "closed"; token: string; guard: string; at: number; activity?: string[] }
 const leaseFile = (dir: string) => path.join(dir, "lease.json");
 const guardFile = (dir: string) => path.join(dir, "lease.lock");
 
@@ -104,24 +109,54 @@ export async function inspectLease(files: StoreFiles, dir: string): Promise<Leas
   const id = await optional(async () => lockIdentity(guardFile(dir)));
   if (!data && !id) return null;
   if (!data) throw new Error(`Incomplete session lease: ${dir}; use recoverSessionLease()`);
-  const lease = JSON.parse(data.toString()) as Lease;
+  let lease: Lease;
+  try { lease = JSON.parse(decode(data)); }
+  catch { throw new Error(`Invalid session lease: ${dir}`); }
   if (!lease || lease.version !== 1 || !["open", "closed"].includes(lease.status) || typeof lease.token !== "string" ||
     !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(lease.token) || !id || lease.guard !== id || !Number.isSafeInteger(lease.at)) {
     throw new Error(`Invalid session lease: ${dir}`);
+  }
+  const hashes = lease.activity;
+  if (hashes !== undefined && (lease.status !== "open" || !Array.isArray(hashes) || hashes.length > MAX_ACTIVITY ||
+    hashes.some(h => typeof h !== "string" || !SHA.test(h)) || new Set(hashes).size !== hashes.length)) {
+    throw new Error(`Invalid session lease activity: ${dir}`);
   }
   return lease;
 }
 
 /** Call only under metadata(), which excludes lease admission, cleanup, publishing and GC. */
 export class SessionLease {
-  private held?: { guard: Guard; lease: Lease };
+  // Keep the original marker free of activity so close and clear always drop the entire list.
+  private held?: { guard: Guard; lease: Lease; activity?: string[] };
   get isOpen(): boolean { return !!this.held; }
+  get hasActivity(): boolean { return !!this.held?.activity?.length; }
   async assert(files: StoreFiles, dir: string): Promise<void> {
     if (!this.held) throw new Error(`Session lease not open: ${dir}`);
     const current = await inspectLease(files, dir);
     if (current?.status !== "open" || current.token !== this.held.lease.token || current.guard !== this.held.guard.id) {
       throw new Error(`Session lease changed: ${dir}`);
     }
+    this.held.activity = current.activity;
+  }
+  /** Store.owned has refreshed the list under this same metadata lock. */
+  async track(files: StoreFiles, dir: string, digest: string): Promise<void> {
+    const held = this.held;
+    if (!held || typeof digest !== "string" || !SHA.test(digest)) throw new Error(`Invalid session lease activity: ${dir}`);
+    const hashes = held.activity ?? [];
+    if (hashes.includes(digest)) return;
+    if (hashes.length >= MAX_ACTIVITY) throw new Error(`Session file activity limit exceeded (${MAX_ACTIVITY})`);
+    const activity = [...hashes, digest];
+    const data = JSON.stringify({ ...held.lease, activity });
+    await reserveSpace(files.root, Buffer.byteLength(data));
+    // A failed sync or accounting update may follow a successful rename. Do not skip clear.
+    held.activity = activity;
+    await files.replace(leaseFile(dir), data);
+  }
+  async clearActivity(files: StoreFiles, dir: string): Promise<void> {
+    const held = this.held;
+    if (!held?.activity?.length) return;
+    await files.replaceManagement(leaseFile(dir), JSON.stringify(held.lease));
+    delete held.activity;
   }
   async open(files: StoreFiles, dir: string): Promise<void> {
     if (this.held) return this.assert(files, dir);

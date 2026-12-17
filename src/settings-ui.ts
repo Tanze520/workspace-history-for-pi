@@ -31,7 +31,12 @@ export interface SettingsView {
   configPath: string;
   enabled: boolean; enabledFromFlag: boolean;
   language: Lang; languageFromFlag: boolean;
-  mode: Mode; modeFromFlag: boolean;
+  /** Effective mode for this session, including any in-memory override. */
+  mode: Mode;
+  sessionMode?: Mode;
+  /** Shared default and its config.json flag, independent of the session override. */
+  defaultMode?: Mode; modeFromFlag: boolean;
+  /** Mode inherited from settings.json when the shared flag is cleared. */
   workspaceMode?: Mode;
   /** Preview of the values that will apply on the next /reload, in display order. */
   file: SettingsFileRow[];
@@ -41,13 +46,16 @@ export interface SettingsModel {
   /** Each throws an Error whose message is meant for the user when refused or when the flag cannot be saved. */
   setEnabled(value: boolean): Promise<void>;
   setLanguage(value: Lang): Promise<void>;
+  /** undefined clears only the in-memory override, inheriting the shared default. */
+  setSessionMode?(value: Mode | undefined, confirmedDirect: boolean, inherited?: Mode): Promise<void>;
   /** undefined clears the flag written here and falls back to `mode` in settings.json. */
   setMode(value: Mode | undefined, confirmedDirect: boolean, inherited?: Mode): Promise<void>;
   /** Save a local override, or clear it to inherit the workspace value. */
   setFile?(key: string, value: string | undefined): Promise<void>;
 }
 
-type SwitchId = "enabled" | "mode" | "language";
+type ModeId = "sessionMode" | "mode";
+type SwitchId = "enabled" | ModeId | "language";
 interface SwitchRow { id: SwitchId; label: string; value: string; detail: string; source: string }
 
 const MODES: Mode[] = ["readonly", "review", "direct"];
@@ -69,28 +77,59 @@ const LANGUAGES: Lang[] = ["zh", "zh-Hant", "en"];
 
 export function languageLabel(language: Lang): string { return t(`settings.value.${language}`); }
 
-function switchRows(view: SettingsView): SwitchRow[] {
-  return [
+const defaultMode = (view: SettingsView): Mode => view.defaultMode ?? view.mode;
+const effectiveMode = (view: SettingsView): string => t("settings.effectiveMode", { mode: modeLabel(view.mode) });
+
+function switchRows(view: SettingsView, includeSession = true): SwitchRow[] {
+  const rows: SwitchRow[] = [
     { id: "enabled", label: t("settings.enabled"), value: view.enabled ? t("settings.value.on") : t("settings.value.off"), detail: t("settings.enabled.desc", { source: source(view.enabledFromFlag) }), source: source(view.enabledFromFlag) },
-    { id: "mode", label: t("settings.mode"), value: modeLabel(view.mode), detail: t("settings.mode.desc", { source: source(view.modeFromFlag) }), source: source(view.modeFromFlag) },
-    { id: "language", label: t("settings.language"), value: languageLabel(view.language), detail: t("settings.language.desc", { source: source(view.languageFromFlag) }), source: source(view.languageFromFlag) },
   ];
+  if (includeSession) {
+    const origin = view.sessionMode === undefined ? t("settings.inherited") : t("settings.temporary");
+    rows.push({
+      id: "sessionMode", label: t("settings.sessionMode"), value: modeLabel(view.mode),
+      detail: t("settings.sessionMode.desc", { source: origin }), source: origin,
+    });
+  }
+  rows.push(
+    { id: "mode", label: t("settings.mode"), value: modeLabel(defaultMode(view)), detail: t("settings.mode.desc", { source: source(view.modeFromFlag) }), source: source(view.modeFromFlag) },
+    { id: "language", label: t("settings.language"), value: languageLabel(view.language), detail: t("settings.language.desc", { source: source(view.languageFromFlag) }), source: source(view.languageFromFlag) },
+  );
+  return rows;
 }
 
-/** Choosing direct takes a second Enter on its own row, so no host dialog has to stack on the overlay.
- * `default` clears the flag written by this page and falls back to settings.json. */
+/** Snapshot the inheritance shown in the menu so the controller can recheck it at save time. */
+function modeTarget(id: ModeId, view: SettingsView, model: SettingsModel) {
+  const session = id === "sessionMode";
+  const inherited = session ? defaultMode(view) : view.workspaceMode ?? "readonly";
+  const current = session ? view.mode : defaultMode(view);
+  return {
+    label: t(`settings.${id}`),
+    current,
+    selected: session ? view.sessionMode : view.modeFromFlag ? current : undefined,
+    inherited,
+    defaultLabel: session ? t("settings.sessionDefault") : t("settings.modeDefault"),
+    defaultDetail: session ? t("settings.inherited") : t("settings.modeDefault.desc"),
+    requiresConfirmation: (mode: Mode | undefined) => (mode ?? inherited) === "direct",
+    save: (mode: Mode | undefined, confirmed: boolean) => session
+      ? model.setSessionMode!(mode, confirmed, inherited)
+      : model.setMode(mode, confirmed, inherited),
+  };
+}
+
+/** Choosing direct takes a second Enter on its own row, including via either default. */
 class ModeMenu {
   private readonly kit: Kit;
   private readonly theme: ThemeLike;
   private list: SelectList;
   private confirming?: string;
-  private readonly inherited: Mode;
+  private readonly target: ReturnType<typeof modeTarget>;
   onSelect?: (mode: Mode | undefined, confirmed: boolean) => void;
   onCancel?: () => void;
-  constructor(kit: Kit, theme: ThemeLike, current: Mode, fromFlag: boolean, inherited: Mode) {
-    this.inherited = inherited;
+  constructor(kit: Kit, theme: ThemeLike, target: ReturnType<typeof modeTarget>) {
+    this.target = target;
     this.kit = kit; this.theme = theme;
-    this.list = this.build(fromFlag ? current : "default");
+    this.list = this.build(target.selected ?? "default");
   }
   private items(): SelectItem[] {
     return [...MODES.map((mode) => ({
@@ -99,8 +138,8 @@ class ModeMenu {
       description: this.confirming === mode ? t("settings.modeConfirm.desc") : t(`settings.modeDesc.${mode}`),
     })), {
       value: "default",
-      label: this.confirming === "default" ? t("settings.modeConfirm") : t("settings.modeDefault"),
-      description: `${this.inherited} · ${t("settings.modeDefault.desc")}`,
+      label: this.confirming === "default" ? t("settings.modeConfirm") : this.target.defaultLabel,
+      description: `${modeLabel(this.target.inherited)} · ${this.target.defaultDetail}`,
     }];
   }
   private selected(): string { return this.list.getSelectedItem()?.value ?? "readonly"; }
@@ -111,7 +150,7 @@ class ModeMenu {
     list.setSelectedIndex(Math.max(0, items.findIndex((item) => item.value === selected)));
     list.onSelect = (item) => {
       const mode = item.value === "default" ? undefined : item.value as Mode;
-      if ((mode ?? this.inherited) === "direct" && this.confirming !== item.value) {
+      if (this.target.requiresConfirmation(mode) && this.confirming !== item.value) {
         this.confirming = item.value;
         this.list = this.build(item.value);
         return;
@@ -125,7 +164,7 @@ class ModeMenu {
   }
   handleInput(data: string): void { this.list.handleInput(data); }
   render(width: number): string[] {
-    return [strong(this.theme, safe(t("settings.modeMenu.title"))), ...this.list.render(width), paint(this.theme, "dim", safe(t("settings.modeMenu.hint")))];
+    return [strong(this.theme, safe(`${t("settings.modeMenu.title")} · ${this.target.label}`)), ...this.list.render(width), paint(this.theme, "dim", safe(t("settings.modeMenu.hint")))];
   }
   invalidate(): void { this.list.invalidate(); }
 }
@@ -283,10 +322,10 @@ class SettingsPage {
 
   private async activate(id: SwitchId): Promise<void> {
     if (this.busy) return;
-    if (id === "mode") {
-      const inherited = this.view.workspaceMode ?? "readonly";
-      const menu = new ModeMenu(this.kit, this.theme, this.view.mode, this.view.modeFromFlag, inherited);
-      menu.onSelect = (mode, confirmed) => { this.menu = undefined; void this.apply(() => this.model.setMode(mode, confirmed, inherited)); };
+    if (id === "mode" || id === "sessionMode") {
+      const target = modeTarget(id, this.view, this.model);
+      const menu = new ModeMenu(this.kit, this.theme, target);
+      menu.onSelect = (mode, confirmed) => { this.menu = undefined; void this.apply(() => target.save(mode, confirmed)); };
       menu.onCancel = () => { this.menu = undefined; this.root = this.rebuild(); };
       this.menu = menu;
       this.root = this.rebuild();
@@ -406,7 +445,7 @@ class SettingsPage {
     if (this.tab === 1) { this.filePage(root, tabs); return root; }
     const text = (value: string) => new kit.Text(value, 0, 0); // The surrounding box already adds padding.
     root.addChild(text(strong(theme, paint(theme, "accent", safe(t("settings.title"))))));
-    root.addChild(text(""));
+    root.addChild(text(safe(effectiveMode(this.view))));
     root.addChild(text(tabs));
     root.addChild(text(paint(theme, "dim", safe(t("settings.hint")))));
     if (this.error) root.addChild(text(paint(theme, "error", safe(this.error))));
@@ -414,8 +453,11 @@ class SettingsPage {
     if (this.menu) {
       root.addChild(this.menu);
     } else {
-      const rows = switchRows(this.view);
-      const items = rows.map((row) => ({ value: row.id, label: row.label, description: row.value }));
+      const rows = switchRows(this.view, !!this.model.setSessionMode);
+      const items = rows.map((row) => ({
+        value: row.id, label: row.label,
+        description: row.id === "sessionMode" ? `${row.value} · ${row.source}` : row.value,
+      }));
       const list = new kit.SelectList(items, items.length, listTheme(theme));
       list.setSelectedIndex(Math.max(0, rows.findIndex((row) => row.id === this.selectedId)));
       list.onSelect = (item) => void this.activate(item.value as SwitchId);
@@ -443,6 +485,7 @@ async function loadKit(): Promise<Kit | undefined> {
 function summary(view: SettingsView): string {
   return [
     t("settings.summary.header"),
+    effectiveMode(view),
     ...switchRows(view).map((row) => `${row.label}：${row.value}（${row.source}）`),
     "",
     t("settings.summary.file", { lines: view.file.map((row) => `${row.key}=${row.value}`).join(", ") }),
@@ -479,9 +522,10 @@ async function fileDialog(ctx: CtxLike, model: SettingsModel, row: SettingsFileR
 
 /** RPC and other clients with dialogs but no custom components: pick a setting, then a value. */
 async function dialogFlow(ctx: CtxLike, model: SettingsModel, view: SettingsView): Promise<void> {
-  const rows = switchRows(view);
+  const rows = switchRows(view, !!model.setSessionMode);
   const files = model.setFile ? view.file : [];
-  const picked = await selectChoice(ctx, t("settings.title"), [...rows.map((row) => row.label), ...files.map((row) => row.key)]);
+  const title = `${t("settings.title")} · ${effectiveMode(view)}`;
+  const picked = await selectChoice(ctx, title, [...rows.map((row) => row.label), ...files.map((row) => row.key)]);
   try {
     const file = files.find((candidate) => candidate.key === picked);
     if (file) return await fileDialog(ctx, model, file);
@@ -492,17 +536,22 @@ async function dialogFlow(ctx: CtxLike, model: SettingsModel, view: SettingsView
       const on = t("settings.value.on");
       value = await selectChoice(ctx, t("settings.pickValue", { name: row.label }), [on, t("settings.value.off")]);
       if (value) await model.setEnabled(value === on);
-    } else if (row.id === "mode") {
-      const labels = [...MODES.map(modeLabel), t("settings.modeDefault")];
-      value = await selectChoice(ctx, t("settings.pickValue", { name: row.label }), labels);
+    } else if (row.id === "mode" || row.id === "sessionMode") {
+      const target = modeTarget(row.id, view, model);
+      const labels = [...MODES.map(modeLabel), target.defaultLabel];
+      const prompt = `${t("settings.pickValue", { name: row.label })} · ${row.value} · ${row.source} · ${target.defaultLabel} → ${modeLabel(target.inherited)}`;
+      value = await selectChoice(ctx, prompt, labels);
       if (!value) return;
-      const mode = MODES[labels.indexOf(value)];
-      const direct = (mode ?? view.workspaceMode) === "direct";
-      if (direct && !(await confirmAction(ctx, t("mode.directTitle"), t("mode.directConfirm")))) {
-        notify(ctx, t("mode.kept", { mode: view.mode, name: t(`mode.name.${view.mode}`) }));
+      const mode = value === target.defaultLabel ? undefined : MODES[labels.indexOf(value)];
+      const direct = target.requiresConfirmation(mode);
+      if (direct && !(await confirmAction(ctx, `${row.label} · ${t("mode.directTitle")}`, `${value}\n${t("mode.directConfirm")}`))) {
+        notify(ctx, `${row.label} · ${t("mode.kept", { mode: target.current, name: t(`mode.name.${target.current}`) })}`);
         return;
       }
-      await model.setMode(mode, direct, view.workspaceMode);
+      await target.save(mode, direct);
+      const updated = await model.view();
+      notify(ctx, `${t("settings.applied", { name: row.label, value })}\n${effectiveMode(updated)}`);
+      return;
     } else {
       const labels = LANGUAGES.map(languageLabel);
       value = await selectChoice(ctx, t("settings.pickValue", { name: row.label }), labels);

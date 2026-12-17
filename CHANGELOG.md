@@ -11,10 +11,13 @@
 - Scripts and key bindings that call `/workspace-history undo`, `/workspace-history redo` or `/workspace-history diff` must switch to the standalone commands. Check for command name collisions after upgrading.
 - The settings page replaces the old recording and language commands. Non-interactive clients cannot use the old commands to change settings.
 - File undo no longer silently skips to an earlier turn after an interruption, Q&A or prior file undo. Confirm the numbered target interactively, even in `review`. Non-interactive cross-turn writes are blocked; previews remain available.
+- Refuse restores overlapping known active peer edits. Close older sessions before upgrading; do not mix versions without activity tracking.
 
 ### Added
 
 - `/workspace-history settings` edits all 23 settings with local overrides, validation and confirmation. Recording, mode and language take effect immediately; advanced settings require `/reload`.
+- In-memory session modes and a persistent workspace default. Revision checks prevent inherited writes from silently resuming after a mode cycle.
+- Added `/workspace-history check`, post-navigation file verification, actual baseline warnings and cross-session tool activity safeguards.
 - Traditional Chinese (`zh-Hant`) joins Simplified Chinese (`zh`) and English (`en`). The settings page cycles through those languages in the order Simplified → Traditional → English.
 - `fileRestore`, `conversationRestore` and `undoDefault` separate file permission, conversation navigation and the default action of `/undo`. Pure Q&A can be undone as conversation only.
 - `projects` narrows the Android `repo` scope. `/undo --files-only` accepts `--path` or `--project` for one turn. Redo replays only the selected subset.
@@ -49,12 +52,12 @@
 ### Removed
 
 - The `shortCommands` setting and the long forms of undo, redo and diff. The extension always registers `/undo`, `/redo` and `/diff`.
-- The `on`, `off`, `lang` and `language` subcommands. `/workspace-history` now accepts `settings`, `status` and `recover`.
+- The `on`, `off`, `lang` and `language` subcommands. `/workspace-history` now accepts `settings`, `status`, `check` and `recover`.
 
 ### Migration notes
 
 1. **Before switching versions**, inspect pending restores in the original session. Back up the workspace and state directory and close old sessions. Do not run writers with incompatible lease support together or downgrade while a journal contains `pendingLink`.
-2. **Update shortcuts and configuration** using the table below. Local overrides take precedence over project settings. Select `default` to clear a mode override.
+2. **Update shortcuts and configuration** using the table below. Local overrides take precedence over project settings. Session mode is independent. Each mode selector has its own `default` to clear that override.
 3. **Verify the effective settings** with `/workspace-history status`. Check scope and permissions before using `/diff --undo` and `/undo --files-only --dry-run` on an eligible turn.
 
 | Previous setting or command | Current equivalent |

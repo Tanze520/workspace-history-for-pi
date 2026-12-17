@@ -180,13 +180,21 @@ async function writeConfig(storage: Storage, patch: Record<string, unknown>): Pr
   });
 }
 
-/** Read only the local mode override. An absent or unknown value lets the workspace mode take effect. */
-export async function readModeFlag(configPath: string): Promise<OperationMode | undefined> {
-  return canonicalMode((await readConfig(configPath)).mode);
+/** Read the default and its revision together; older config files have no revision. */
+export async function readModePolicy(configPath: string): Promise<{ mode?: OperationMode; epoch?: string }> {
+  const data = await readConfig(configPath);
+  if (data.modeEpoch !== undefined && typeof data.modeEpoch !== "string") throw new Error("Invalid mode epoch");
+  return { mode: canonicalMode(data.mode), epoch: data.modeEpoch };
 }
 
-export async function setModeFlag(storage: Storage, mode: OperationMode | undefined): Promise<void> {
-  await writeConfig(storage, { mode });
+export async function readModeFlag(configPath: string): Promise<OperationMode | undefined> {
+  return (await readModePolicy(configPath)).mode;
+}
+
+export async function setModeFlag(storage: Storage, mode: OperationMode | undefined): Promise<string> {
+  const modeEpoch = randomUUID();
+  await writeConfig(storage, { mode, modeEpoch });
+  return modeEpoch;
 }
 
 /** Advanced overrides share config.json with the live switches but take effect on reload. */
@@ -199,9 +207,10 @@ export async function setOption(storage: Storage, key: OptionKey, value: Setting
 }
 
 /** Apply the mode flag written by /workspace-history settings on top of the settings.json value. */
-export async function applyModeFlag(storage: Storage): Promise<void> {
-  const flag = await readModeFlag(storage.configPath);
-  if (flag) storage.settings.mode = flag;
+export async function applyModeFlag(storage: Storage): Promise<string | undefined> {
+  const { mode, epoch } = await readModePolicy(storage.configPath);
+  if (mode) storage.settings.mode = mode;
+  return epoch;
 }
 
 /** Read both fields from the same atomic config snapshot. Old files have no epoch. */

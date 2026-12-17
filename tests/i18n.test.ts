@@ -80,9 +80,10 @@ async function settled(h: H, condition: () => Promise<boolean>): Promise<void> {
   assert.ok(await condition(), "settings change was not saved");
 }
 
-/** Move down twice to the language row, then advance one language. */
+/** Move past recording and both mode rows, then advance one language. */
 function toggleLanguage(page: { input(data: string): void }): void {
-  page.input("\x1b[B"); page.input("\x1b[B"); page.input("\r");
+  for (let i = 0; i < 3; i++) page.input("\x1b[B");
+  page.input("\r");
 }
 
 test("设置页切换语言：简体 → 繁体 → 英文，立即生效并写入项目 config.json；重启后保持", async () => {

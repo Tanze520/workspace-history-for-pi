@@ -50,6 +50,7 @@ export function verifyGcTurn(t: TurnRecord, session: string): void {
         [p.headBefore, p.headAfter].some(h => !h || typeof h.ref !== "string" || (h.sha !== null && typeof h.sha !== "string"))) fail();
     for (const files of [p.files, p.preTurnDirtyFiles ?? []]) {
       for (const f of files) if (!["snapshot", "absent", "headBefore", "index"].includes(f.beforeSource) ||
+          (f.divergentBase !== undefined && f.divergentBase !== true) ||
           ![f.beforeType, f.afterType].every(s => s === "file" || s === "symlink") || !mode(f.modeBefore) || !mode(f.modeAfter) || typeof f.binary !== "boolean") fail();
     }
   }
